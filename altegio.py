@@ -8,7 +8,6 @@
 import os
 from dataclasses import dataclass
 
-import aiohttp
 
 BASE = "https://api.alteg.io/api/v1"
 LOCATION_ID = int(os.getenv("ALTEGIO_LOCATION_ID", "785553"))
@@ -26,8 +25,18 @@ class Appointment:
     service_title: str
 
 
+@dataclass
+class Prepared:
+    """Результат read-only проверок перед первым изменением."""
+    team_member_id: int
+    service: str | None
+    dt: object
+    uses_waiting_list: bool = False
+
+
 class Altegio:
     def __init__(self):
+        self.location_id = LOCATION_ID
         self.headers = {
             "Authorization": f"Bearer {os.getenv('ALTEGIO_PARTNER_TOKEN')}, User {os.getenv('ALTEGIO_USER_TOKEN')}",
             "Accept": "application/vnd.api.v2+json",
@@ -35,6 +44,7 @@ class Altegio:
         }
 
     async def _request(self, method: str, path: str, **kw):
+        import aiohttp
         async with aiohttp.ClientSession(headers=self.headers) as s:
             async with s.request(method, f"{BASE}{path}", **kw) as r:
                 data = await r.json()
@@ -43,6 +53,25 @@ class Altegio:
                 return data
 
     # ---- методы, которые нужно реализовать ----
+    async def prepare_execution(self, appt: Appointment, plan) -> Prepared:
+        """Только чтение, НИКАКИХ изменений.
+
+        До любых списаний проверить принадлежность записи филиалу/клиенту, её статус,
+        актуальную цену услуг, достаточный депозит, однозначный активный абонемент
+        и доступный визит. Для set_promo подтвердить первый визит по акции.
+        Разрешить точные ID услуг, касс, сертификата и сотрудника «Лист ожидания».
+        Даты плана заданы в BUSINESS_TIMEZONE; преобразовать в формат API явно.
+        Выбрать того же мастера при свободном окне полной длительности, иначе
+        «Лист ожидания»; проверить возможность создания записи и вернуть Prepared.
+        Если нужны уточнения или возможности API не хватает — ошибка до записи.
+        При реализации операций использовать подготовленные и проверенные ID.
+        """
+        raise NotImplementedError("Altegio API ещё не подключён: изменения запрещены.")
+
+    async def mark_attended(self, appt: Appointment) -> None:
+        """Поставить «пришла». НЕ передавать/изменять комментарий текущей записи."""
+        raise NotImplementedError
+
     async def find_appointment(self, client: str, day, time: str) -> Appointment:
         """Найти запись клиента на дату и время. Если найдено 0 или несколько, бросить ошибку."""
         raise NotImplementedError
@@ -64,7 +93,10 @@ class Altegio:
         raise NotImplementedError
 
     async def create_certificate(self, client_id: int, amount: int, method: str) -> None:
-        """Оформить сертификат на сумму залога."""
+        """Оформить и оплатить сертификат на сумму залога указанным способом.
+
+        Эта сумма НЕ должна повторно попадать в оплату услуг текущей записи.
+        """
         raise NotImplementedError
 
     async def is_master_free(self, team_member_id: int, service: str | None, dt) -> bool:

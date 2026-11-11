@@ -1,7 +1,9 @@
-"""Проверка бизнес-правил на реальных отчётах. Запуск: python test_rules.py"""
-from datetime import date
+"""Регрессии бизнес-правил: python -m unittest discover -v."""
+import copy
+import unittest
+from datetime import date, datetime
 
-from rules import build_plan
+from rules import build_plan, next_datetime
 
 TODAY = date(2026, 11, 2)
 
@@ -22,14 +24,124 @@ SYMBAT = {"client": "Сымбат", "time": "9:00", "report_date": None, "main_s
           "pledge": 0, "next_service": None,
           "next_visit": {"day": 31, "month": 1, "time": "09:00"}, "total": None, "questions": []}
 
-for name, rep in [("Дурдона", DURDONA), ("Ойгуль", OYGUL), ("Сымбат", SYMBAT)]:
-    plan = build_plan(rep, TODAY)
-    assert not plan.questions, (name, plan.questions)
-    print(name)
-    for s in plan.steps:
-        print("  -", s.text)
 
-# акция с маленьким залогом должна вернуть вопрос
-bad = dict(OYGUL, pledge=100000, total=650000)
-assert build_plan(bad, TODAY).questions
-print("OK")
+class RuleTests(unittest.TestCase):
+    def plan(self, report, **changes):
+        return build_plan(dict(copy.deepcopy(report), **changes), TODAY)
+
+    def blocked(self, report, **changes):
+        plan = self.plan(report, **changes)
+        self.assertTrue(plan.questions)
+        self.assertEqual(plan.steps, [])
+
+    def test_three_reports(self):
+        for report in (DURDONA, OYGUL, SYMBAT):
+            with self.subTest(client=report["client"]):
+                self.assertFalse(self.plan(report).questions)
+
+    def test_durdona_allocations(self):
+        steps = self.plan(DURDONA).steps
+        self.assertEqual([s.kind for s in steps], ["pay_deposit", "pay_account", "create_certificate", "mark_attended", "create_next"])
+        self.assertEqual(steps[0].args["amount"], 300000)
+        self.assertEqual(steps[1].args, {"amount": 386000, "method": "transfer"})
+        self.assertEqual(steps[2].args, {"amount": 888000, "method": "transfer"})
+        self.assertEqual(steps[-1].args["comment_template"], "пред 888к")
+        self.assertEqual(steps[-1].args["service"], "ЛЭ Комплекс 1")
+
+    def test_promo_allocations(self):
+        steps = self.plan(OYGUL).steps
+        self.assertEqual(steps[0].kind, "set_promo")
+        self.assertEqual(steps[0].args["price"], 550000)
+        self.assertEqual(steps[1].args["amount"], 550000)
+        self.assertEqual(steps[2].args["amount"], 200000)
+        self.assertEqual(steps[-1].args["comment_template"], "пред 200к")
+
+    def test_membership_next_year(self):
+        steps = self.plan(SYMBAT).steps
+        self.assertEqual([s.kind for s in steps], ["pay_membership", "mark_attended", "create_next"])
+        self.assertEqual(steps[-1].args["dt"], datetime(2027, 1, 31, 9))
+        self.assertEqual(steps[-1].args["comment_template"], "{balance}")
+        self.assertEqual(steps[-1].args["status"], "waiting")
+
+    def test_low_pledge(self):
+        self.blocked(OYGUL, pledge=100000, total=650000)
+
+    def test_inconsistent_total_including_zero(self):
+        for value in (0, 1, 1274001):
+            with self.subTest(value=value):
+                self.blocked(DURDONA, total=value)
+
+    def test_missing_total(self):
+        self.blocked(DURDONA, total=None)
+
+    def test_inconsistent_services(self):
+        self.blocked(DURDONA, deposit_used=300001)
+
+    def test_questions_block_everything(self):
+        self.blocked(DURDONA, questions=["Какой клиент?"])
+
+    def test_no_next_visit(self):
+        self.blocked(DURDONA, next_visit=None)
+
+    def test_bad_calendar_dates(self):
+        for month, day in ((2, 30), (4, 31), (13, 1), (1, 0)):
+            with self.subTest(month=month, day=day):
+                self.blocked(SYMBAT, next_visit={"day": day, "month": month, "time": "09:00"})
+
+    def test_leap_year(self):
+        dt = next_datetime({"day": 29, "month": 2, "time": "9:00"}, TODAY)
+        self.assertEqual(dt, datetime(2028, 2, 29, 9))
+
+    def test_explicit_year_preserved(self):
+        plan = self.plan(SYMBAT, next_visit={"day": 31, "month": 1, "year": 2029, "time": "09:00"})
+        self.assertEqual(plan.steps[-1].args["dt"].year, 2029)
+
+    def test_explicit_past_year(self):
+        self.blocked(SYMBAT, next_visit={"day": 31, "month": 1, "year": 2025, "time": "09:00"})
+
+    def test_next_before_current(self):
+        self.blocked(SYMBAT, next_visit={"day": 2, "month": 11, "time": "08:00"})
+
+    def test_bad_report_date(self):
+        self.blocked(SYMBAT, report_date={"day": 31, "month": 4})
+
+    def test_report_date_at_new_year(self):
+        plan = build_plan(dict(SYMBAT, report_date={"day": 31, "month": 12}), date(2027, 1, 1))
+        self.assertEqual(plan.visit_date, date(2026, 12, 31))
+
+    def test_bad_schema(self):
+        for changes in ({"deposit_used": -1}, {"pledge": True}, {"total": "1274000"}, {"time": "25:00"}, {"promo": "false"}, {"unknown_rule": 1}, {"payments": [{"method": "card", "amount": 386000}]}):
+            with self.subTest(changes=changes):
+                self.blocked(DURDONA, **changes)
+
+    def test_missing_required_fields(self):
+        self.assertTrue(build_plan({"client": "А"}, TODAY).questions)
+
+    def test_non_object(self):
+        self.assertTrue(build_plan([], TODAY).questions)
+
+    def test_mixed_membership_and_money(self):
+        self.blocked(SYMBAT, deposit_used=1)
+
+    def test_multiple_promo_services(self):
+        self.blocked(OYGUL, main_services=[{"name": "Акция", "price": 500000}, {"name": "Доп", "price": 50000}])
+
+    def test_pledge_with_two_payment_methods_needs_allocation(self):
+        payments = [{"method": "cash", "amount": 300000}, {"method": "transfer", "amount": 86000}]
+        self.blocked(DURDONA, payments=payments)
+        self.assertFalse(self.plan(DURDONA, payments=payments, pledge_method="transfer").questions)
+
+    def test_pledge_without_money_for_services(self):
+        self.blocked(DURDONA, deposit_used=686000, payments=[], total=888000)
+        self.assertFalse(self.plan(DURDONA, deposit_used=686000, payments=[], total=888000, pledge_method="cash").questions)
+
+    def test_pledge_requires_next_service(self):
+        self.blocked(DURDONA, next_service=None)
+
+    def test_pledge_remainder_is_not_lost(self):
+        plan = self.plan(DURDONA, pledge=888500, total=1274500)
+        self.assertEqual(plan.steps[-1].args["comment_template"], "пред 888500 ₸")
+
+
+if __name__ == "__main__":
+    unittest.main()

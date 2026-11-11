@@ -1,14 +1,18 @@
-"""Шаг 2. Обычный код (без ИИ): проверки сумм и бизнес-правила -> план действий."""
+"""Проверки и план. Этот модуль не вызывает ИИ или Altegio."""
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
-PROMO_MIN_PLEDGE = 200_000  # залог от этой суммы обнуляет акцию
+from pydantic import ValidationError
+
+from schemas import Report
+
+PROMO_MIN_PLEDGE = 200_000
 
 
 @dataclass
 class Step:
-    kind: str  # set_promo | pay_deposit | pay_account | pay_membership | create_certificate | create_next
-    text: str  # строка для подтверждения косметологом
+    kind: str
+    text: str
     args: dict = field(default_factory=dict)
 
 
@@ -17,8 +21,8 @@ class Plan:
     client: str
     time: str
     visit_date: date
-    steps: list = field(default_factory=list)
-    questions: list = field(default_factory=list)
+    steps: list[Step] = field(default_factory=list)
+    questions: list[str] = field(default_factory=list)
 
 
 def money(n: int) -> str:
@@ -26,78 +30,116 @@ def money(n: int) -> str:
 
 
 def norm_time(t: str) -> str:
-    h, m = t.split(":")
-    return f"{int(h):02d}:{m}"
+    return datetime.strptime(t, "%H:%M").strftime("%H:%M")
 
 
 def next_datetime(nv: dict, today: date) -> datetime:
-    """Год не указывают, берём ближайшую будущую дату."""
-    h, m = norm_time(nv["time"]).split(":")
-    dt = datetime(today.year, nv["month"], nv["day"], int(h), int(m))
-    if dt.date() < today:
-        dt = dt.replace(year=today.year + 1)
-    return dt
+    """Без года — ближайшая календарная дата, включая сегодня; учитываем 29 февраля."""
+    hour, minute = map(int, norm_time(nv["time"]).split(":"))
+    years = [nv["year"]] if nv.get("year") else range(today.year, today.year + 9)
+    for year in years:
+        try:
+            dt = datetime(year, nv["month"], nv["day"], hour, minute)
+        except ValueError:
+            continue
+        if dt.date() >= today:
+            return dt
+    raise ValueError("Уточните дату следующего визита: она неверна или уже прошла.")
 
 
 def build_plan(p: dict, today: date) -> Plan:
-    rd = p.get("report_date")
-    visit_date = date(today.year, rd["month"], rd["day"]) if rd else today
-    plan = Plan(p["client"], norm_time(p["time"]), visit_date)
+    plan = Plan("", "", today)
+    try:
+        r = Report.model_validate(p)
+    except ValidationError as exc:
+        fields = sorted({".".join(map(str, e["loc"])) or "отчёт" for e in exc.errors()})
+        plan.questions.append("Уточните отсутствующие или некорректные поля: " + ", ".join(fields))
+        return plan
+
+    plan.client, plan.time = r.client.strip(), norm_time(r.time)
     q = plan.questions
-    q.extend(p.get("questions") or [])
+    q.extend(r.questions)
+    if not plan.client:
+        q.append("Укажите имя клиента.")
+    if r.report_date:
+        rd = r.report_date
+        try:
+            if rd.year:
+                plan.visit_date = date(rd.year, rd.month, rd.day)
+            else:
+                candidates = []
+                for year in range(today.year - 8, today.year + 1):
+                    try:
+                        candidates.append(date(year, rd.month, rd.day))
+                    except ValueError:
+                        continue
+                plan.visit_date = max(d for d in candidates if d <= today)
+            if plan.visit_date > today:
+                q.append("Дата закрываемого визита ещё не наступила. Уточните дату отчёта.")
+        except ValueError:
+            q.append("Уточните дату отчёта: такой даты нет в календаре.")
 
-    services = p.get("main_services") or []
-    payments = p.get("payments") or []
-    deposit = p.get("deposit_used") or 0
-    pledge = p.get("pledge") or 0
-    membership = bool(p.get("membership_visit"))
-    promo = bool(p.get("promo"))
-    cash_like = [x for x in payments if x["method"] in ("cash", "transfer")]
-    paid_new = sum(x["amount"] for x in cash_like)
-
-    # --- проверки сумм ---
-    if not membership:
-        expected = sum(s["price"] for s in services)
-        if expected != deposit + paid_new:
-            q.append(f"Услуги {money(expected)}, а оплачено {money(deposit + paid_new)}. Что не так?")
-    if p.get("total") and p["total"] != paid_new + pledge:
-        q.append(f"«Итого» {money(p['total'])}, а оплаты + залог = {money(paid_new + pledge)}.")
-    if pledge and not cash_like:
-        q.append("Чем оплачен залог (наличные или перевод)?")
-    if not p.get("next_visit"):
-        q.append("Не указана дата следующей записи.")
-    if promo and pledge < PROMO_MIN_PLEDGE:
-        q.append(f"Акция, но залог меньше {money(PROMO_MIN_PLEDGE)}. Как оформить?")
+    paid_new = sum(x.amount for x in r.payments)
+    cost = sum(s.price for s in r.main_services)
+    if r.membership_visit:
+        if r.main_services or r.deposit_used or r.payments or r.pledge or r.promo:
+            q.append("Совмещены абонемент и денежные операции. Уточните, что оплачивается отдельно.")
+    elif not r.main_services:
+        q.append("Не указаны услуги текущего визита и их стоимость.")
+    elif cost != r.deposit_used + paid_new:
+        q.append(f"Услуги {money(cost)}, а депозит + оплата услуг = {money(r.deposit_used + paid_new)}. Уточните суммы.")
+    monetary = bool(r.main_services or r.deposit_used or r.payments or r.pledge or r.promo)
+    if monetary and r.total is None:
+        q.append("Укажите «Итого» или «Общ» для проверки сумм.")
+    if r.total is not None and r.total != paid_new + r.pledge:
+        q.append(f"«Итого» {money(r.total)}, а наличные + перевод за услуги + залог = {money(paid_new + r.pledge)}.")
+    if any(x.amount == 0 for x in r.payments):
+        q.append("Уточните оплату: указана нулевая сумма.")
+    methods = {x.method for x in r.payments}
+    pledge_method = r.pledge_method
+    if r.pledge and pledge_method is None:
+        if len(methods) == 1:
+            pledge_method = next(iter(methods))
+        else:
+            q.append("Чем оплачен залог: наличными или переводом? Укажите отдельно от оплаты услуг.")
+    if r.promo:
+        if r.pledge < PROMO_MIN_PLEDGE:
+            q.append(f"Для акции залог должен быть от {money(PROMO_MIN_PLEDGE)}. Как оформить этот визит?")
+        if len(r.main_services) != 1 or cost == 0:
+            q.append("Уточните одну акционную услугу и её ненулевую цену.")
+    if r.pledge and not r.next_service:
+        q.append("Какой комплекс ЛЭ поставить в следующую запись? Например, «1/3» — «ЛЭ Комплекс 1».")
+    nv = None
+    if r.next_visit is None:
+        q.append("Не указаны дата и время следующей записи.")
+    else:
+        try:
+            nv = next_datetime(r.next_visit.model_dump(), today)
+            current = datetime.combine(plan.visit_date, datetime.strptime(plan.time, "%H:%M").time())
+            if nv <= current:
+                q.append("Следующая запись должна быть позже закрываемого визита. Уточните дату и время.")
+        except ValueError as exc:
+            q.append(str(exc))
     if q:
-        return plan  # пока есть вопросы, ничего не делаем
+        return plan
 
-    # --- шаги ---
-    if promo:
-        price = services[0]["price"]
-        plan.steps.append(Step("set_promo", f"Акцию обнулить, добавить «+предоплата» {money(price)}",
-                               {"price": price}))
-    if deposit:
-        plan.steps.append(Step("pay_deposit", f"Списать с депозита {money(deposit)}", {"amount": deposit}))
-    for x in cash_like:
-        label = "наличные" if x["method"] == "cash" else "перевод"
-        plan.steps.append(Step("pay_account", f"Оплата: {label} {money(x['amount'])}",
-                               {"method": x["method"], "amount": x["amount"]}))
-    if membership:
-        plan.steps.append(Step("pay_membership", "Списать визит с абонемента", {}))
-    pay_method = cash_like[0]["method"] if cash_like else None
-    if pledge:
-        plan.steps.append(Step("create_certificate", f"Сертификат на залог {money(pledge)}",
-                               {"amount": pledge, "method": pay_method}))
-
-    nv = next_datetime(p["next_visit"], today)
-    parts = []
-    if membership:
-        parts.append("{balance}")  # остаток абонемента подставит executor после списания
-    if pledge:
-        parts.append(f"пред {pledge // 1000}к")
-    plan.steps.append(Step(
-        "create_next",
-        f"След. запись {nv:%d.%m %H:%M}, услуга: {p.get('next_service') or 'та же'}, статус «ожидает»",
-        {"dt": nv, "service": p.get("next_service"), "comment_template": " ".join(parts)},
-    ))
+    if r.promo:
+        plan.steps.append(Step("set_promo", f"Проверить первый визит по акции; обнулить акционную услугу, добавить «+предоплата» {money(cost)}", {"price": cost}))
+    if r.deposit_used:
+        plan.steps.append(Step("pay_deposit", f"Списать с депозита {money(r.deposit_used)}", {"amount": r.deposit_used}))
+    for payment in r.payments:
+        label = "наличные" if payment.method == "cash" else "перевод"
+        plan.steps.append(Step("pay_account", f"Оплата текущих услуг: {label} {money(payment.amount)}", payment.model_dump()))
+    if r.membership_visit:
+        plan.steps.append(Step("pay_membership", "Списать один визит с абонемента", {}))
+    if r.pledge:
+        label = "наличные" if pledge_method == "cash" else "перевод"
+        plan.steps.append(Step("create_certificate", f"Оформить сертификат на залог {money(r.pledge)} ({label})", {"amount": r.pledge, "method": pledge_method}))
+    plan.steps.append(Step("mark_attended", "Текущий визит: «пришла», комментарий сохранить"))
+    parts = ["{balance}"] if r.membership_visit else []
+    if r.pledge:
+        amount = f"{r.pledge // 1000}к" if r.pledge % 1000 == 0 else f"{r.pledge} ₸"
+        parts.append(f"пред {amount}")
+    comment = " ".join(parts)
+    plan.steps.append(Step("create_next", f"Следующая запись {nv:%d.%m.%Y %H:%M}: {r.next_service or 'та же услуга'}, «ожидает»; тот же мастер, если занят — «Лист ожидания»; комментарий: {comment or 'пустой'}", {"dt": nv, "service": r.next_service, "comment_template": comment, "status": "waiting"}))
     return plan
