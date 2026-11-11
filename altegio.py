@@ -1,0 +1,77 @@
+"""Шаг 3. Обёртка над Altegio API. Здесь заглушки: их заполняем по документации Altegio.
+
+Авторизация (из документации): заголовки
+  Authorization: Bearer <partner_token>, User <user_token>
+  Accept: application/vnd.api.v2+json
+Базовый адрес: https://api.alteg.io/api/v1
+"""
+import os
+from dataclasses import dataclass
+
+import aiohttp
+
+BASE = "https://api.alteg.io/api/v1"
+LOCATION_ID = int(os.getenv("ALTEGIO_LOCATION_ID", "785553"))
+WAITING_LIST_ID = os.getenv("WAITING_LIST_TEAM_MEMBER_ID")
+
+
+@dataclass
+class Appointment:
+    id: int
+    client_id: int
+    client_name: str
+    phone: str
+    team_member_id: int
+    service_id: int
+    service_title: str
+
+
+class Altegio:
+    def __init__(self):
+        self.headers = {
+            "Authorization": f"Bearer {os.getenv('ALTEGIO_PARTNER_TOKEN')}, User {os.getenv('ALTEGIO_USER_TOKEN')}",
+            "Accept": "application/vnd.api.v2+json",
+            "Content-Type": "application/json",
+        }
+
+    async def _request(self, method: str, path: str, **kw):
+        async with aiohttp.ClientSession(headers=self.headers) as s:
+            async with s.request(method, f"{BASE}{path}", **kw) as r:
+                data = await r.json()
+                if r.status >= 400:
+                    raise RuntimeError(f"Altegio {r.status}: {data}")
+                return data
+
+    # ---- методы, которые нужно реализовать ----
+    async def find_appointment(self, client: str, day, time: str) -> Appointment:
+        """Найти запись клиента на дату и время. Если найдено 0 или несколько, бросить ошибку."""
+        raise NotImplementedError
+
+    async def set_promo_prices(self, appt: Appointment, price: int) -> None:
+        """Цену акционной услуги обнулить, добавить услугу «+предоплата» с ценой акции."""
+        raise NotImplementedError
+
+    async def pay_with_deposit(self, appt: Appointment, amount: int) -> None:
+        """Списать amount с депозита клиента."""
+        raise NotImplementedError
+
+    async def pay_with_account(self, appt: Appointment, method: str, amount: int) -> None:
+        """Оплата кассой: method = cash (Наличные) или transfer (Каспи перевод / QR)."""
+        raise NotImplementedError
+
+    async def pay_with_membership(self, appt: Appointment) -> str:
+        """Найти активный абонемент клиента, списать визит. Вернуть остаток, например '2/7'."""
+        raise NotImplementedError
+
+    async def create_certificate(self, client_id: int, amount: int, method: str) -> None:
+        """Оформить сертификат на сумму залога."""
+        raise NotImplementedError
+
+    async def is_master_free(self, team_member_id: int, service: str | None, dt) -> bool:
+        """Свободен ли мастер на дату и время (поиск свободных окон)."""
+        raise NotImplementedError
+
+    async def create_appointment(self, appt: Appointment, team_member_id: int, service: str | None,
+                                 dt, comment: str, status: str = "waiting") -> None:
+        """Создать запись. service=None значит та же услуга, что в appt."""
+        raise NotImplementedError
