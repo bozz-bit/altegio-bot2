@@ -1,17 +1,18 @@
-"""Шаг 1. Claude превращает свободный текст отчёта в JSON. Больше он ничего не делает."""
-import json
+"""Шаг 1. OpenAI извлекает проверенный JSON. Никаких действий в Altegio."""
 import os
 from schemas import Report
 
-MODEL = os.getenv("CLAUDE_MODEL", "claude-haiku-5-5")
+MODEL = os.getenv("OPENAI_MODEL", "gpt-6-luna")
 _client = None
 
 
 def client():
-    from anthropic import AsyncAnthropic
+    from openai import AsyncOpenAI
     global _client
     if _client is None:
-        _client = AsyncAnthropic()  # ключ берётся из ANTHROPIC_API_KEY
+        if not os.getenv("OPENAI_API_KEY", "").strip():
+            raise ValueError("Добавьте OPENAI_API_KEY в локальный .env.")
+        _client = AsyncOpenAI(timeout=45.0, max_retries=1)
     return _client
 
 
@@ -75,14 +76,17 @@ JSON: {"client":"Сымбат","time":"09:00","report_date":null,"main_services"
 async def parse_report(text: str) -> dict:
     if not isinstance(text, str) or not text.strip() or len(text) > 12000:
         raise ValueError("Пришлите непустой отчёт по одному клиенту (до 12 000 символов).")
-    resp = await client().messages.create(
+    resp = await client().responses.parse(
         model=MODEL,
-        max_tokens=2500,
-        system=SYSTEM + "\nСтрогая JSON Schema:\n" + json.dumps(Report.model_json_schema(), ensure_ascii=False),
-        messages=[{"role": "user", "content": text}],
+        instructions=SYSTEM,
+        input=[{"role": "user", "content": text}],
+        text_format=Report,
+        max_output_tokens=4000,
+        reasoning={"effort": "low"},
+        store=False,
     )
-    if resp.stop_reason != "end_turn":
+    if resp.status != "completed":
         raise ValueError("Ответ ИИ не завершён. Пришлите отчёт заново.")
-    raw = "".join(b.text for b in resp.content if b.type == "text").strip()
-    # Не принимаем Markdown, строки вместо чисел, неизвестные поля и частичный JSON.
-    return Report.model_validate_json(raw).model_dump()
+    if not isinstance(resp.output_parsed, Report):
+        raise ValueError("ИИ не вернул отчёт нужного формата. Уточните исходный текст.")
+    return resp.output_parsed.model_dump()

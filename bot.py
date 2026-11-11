@@ -114,6 +114,8 @@ async def main():
     global store
     if not ALLOWED:
         raise RuntimeError("Заполните ALLOWED_USER_IDS: без списка разрешённых пользователей бот не запускается.")
+    if not os.getenv("OPENAI_API_KEY", "").strip():
+        raise RuntimeError("Добавьте OPENAI_API_KEY в локальный .env.")
     logging.basicConfig(level=logging.INFO)
     # Не логируем отчёты, телефон клиента и сырые ответы внешних API.
     store = Store(os.getenv("BOT_DB_PATH", "data/bot.sqlite3"))
