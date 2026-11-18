@@ -44,6 +44,7 @@ class DialogueTests(unittest.IsolatedAsyncioTestCase):
         self.store = Store(self.path)
         self.store.set_location(OWNER, CHAT, FIRST)
         self.patches = [patch.object(bot, "store", self.store), patch.object(bot, "ALLOWED", {OWNER}),
+                        patch.object(bot, "match_report", new=AsyncMock(return_value=None)),
                         patch.object(bot, "locks", {}), patch.object(bot, "local_day", return_value=TODAY),
                         patch.object(Message, "answer", new=AsyncMock())]
         for p in self.patches:

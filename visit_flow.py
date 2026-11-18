@@ -1,9 +1,50 @@
 """Привязка отчёта к явно выбранной записи; без внешних вызовов."""
 import copy
 import re
-from datetime import datetime
+from datetime import date, datetime
 
-from altegio import Appointment, same_name
+from altegio import Altegio, AltegioError, Appointment, same_name
+from schemas import Report
+
+
+async def match_report(parsed: dict, alt: Altegio, today: date) -> Appointment | None:
+    """Имя/дата/время из проверенной схемы → единственная подтверждённая запись.
+
+    ИИ не выбирает ID клиента и не получает весь список клиентов.
+    Без имени поиск не выполняется; неоднозначность никогда не разрешается наугад.
+    """
+    report = Report.model_validate(parsed)
+    if not report.client:
+        return None
+    day = today
+    if report.report_date:
+        rd = report.report_date
+        try:
+            if rd.year:
+                day = date(rd.year, rd.month, rd.day)
+            else:
+                days = []
+                for year in range(today.year - 8, today.year + 1):
+                    try:
+                        candidate = date(year, rd.month, rd.day)
+                    except ValueError:
+                        continue
+                    if candidate <= today:
+                        days.append(candidate)
+                day = max(days)
+        except ValueError:
+            raise AltegioError("Уточните дату текущего визита: такой даты нет в календаре.") from None
+    if day > today:
+        raise AltegioError("Дата текущего визита ещё не наступила. Уточните дату отчёта.")
+    rows = await alt.list_confirmed_appointments(day)
+    found = [row for row in rows if same_name(row.client_name, report.client)
+             and (not report.time or row.dt.strftime("%H:%M") == datetime.strptime(report.time, "%H:%M").strftime("%H:%M"))]
+    if not found:
+        raise AltegioError(f"За {day:%d.%m.%Y} не найдена подходящая подтверждённая запись. Уточните имя, дату текущего визита или филиал.")
+    if len(found) != 1:
+        options = "; ".join(f"{row.dt:%H:%M} — {row.team_member_name or 'мастер не указан'}" for row in found[:5])
+        raise AltegioError(f"Найдено несколько записей: {options}. Укажите время текущего визита; при совпадении времени выберите запись через «Записи за день».")
+    return found[0]
 
 
 def is_no_show_command(text: str) -> bool:

@@ -15,7 +15,7 @@ from aiogram import Bot, Dispatcher, F  # noqa: E402
 from aiogram.filters import Command, CommandStart  # noqa: E402
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup  # noqa: E402
 
-from altegio import Altegio, AltegioError, Appointment  # noqa: E402
+from altegio import Altegio, AltegioError, Appointment, same_name  # noqa: E402
 from executor import execute, execute_no_show  # noqa: E402
 from report_parser import ReportInputError, parse_report, report_messages  # noqa: E402
 from clarifications import questions_for_user  # noqa: E402
@@ -23,7 +23,7 @@ from rules import build_plan  # noqa: E402
 from storage import Store  # noqa: E402
 from locations import LOCATIONS, LOCATION_IDS, PAGE_COUNT, PAGE_SIZE, short_title  # noqa: E402
 from appointment_menu import keyboard as appointments_keyboard, card as appointment_card  # noqa: E402
-from visit_flow import appointment_context, bind_report, is_no_show_command  # noqa: E402
+from visit_flow import bind_report, is_no_show_command, match_report  # noqa: E402
 
 ALLOWED = {int(x.strip()) for x in os.getenv("ALLOWED_USER_IDS", "").split(",") if x.strip()}
 LOCAL_TZ = ZoneInfo(os.getenv("BUSINESS_TIMEZONE", "Asia/Qyzylorda"))
@@ -287,7 +287,20 @@ async def handle_report(m: Message):
     history = store.get_draft(m.from_user.id, m.chat.id, location_id, today) or []
     try:
         messages = report_messages(m.text, history)
-        parsed = await parse_report(m.text, history=history, context=appointment_context(appointment) if appointment else None)
+        # Имя из предыдущей карточки не должно попадать в новый отчёт через ИИ.
+        # Недостающие данные текущей записи подставляются кодом после поиска.
+        parsed = await parse_report(m.text, history=history)
+        if appointment and ((parsed.get("client") and not same_name(parsed["client"], appointment.client_name))
+                            or (parsed.get("time") and datetime.strptime(parsed["time"], "%H:%M").strftime("%H:%M") != appointment.dt.strftime("%H:%M"))):
+            store.clear_selected_appointment(m.from_user.id, m.chat.id)
+            appointment = None
+        if appointment is None and parsed.get("client"):
+            try:
+                appointment = await match_report(parsed, Altegio(location_id=location_id), today)
+                if appointment:
+                    store.select_appointment(m.from_user.id, m.chat.id, location_id, asdict(appointment))
+            except AltegioError as exc:
+                parsed = dict(parsed, questions=[*parsed.get("questions", []), str(exc)])
         if appointment:
             parsed = bind_report(parsed, appointment)
         plan = build_plan(parsed, today, location_id=location_id)
