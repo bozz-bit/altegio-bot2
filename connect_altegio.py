@@ -3,7 +3,10 @@ import json
 import html
 import secrets
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
+import os
+import tempfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 from pathlib import Path
 
@@ -57,13 +60,14 @@ def save_user_token(path: Path, token: str):
         raise ConnectionError("Не удалось записать .env. Проверьте доступ к папке проекта.") from None
 
 
-class SetupServer(HTTPServer):
+class SetupServer(ThreadingHTTPServer):
     def __init__(self, env_path: Path, state_path: Path | None = None):
         self.env_path, self.state_path = env_path, state_path
         self.code = secrets.token_urlsafe(32)
         self.completed = False
         self.connected_at = None
         self.attempts = 0
+        self.auth_lock = threading.Lock()
         super().__init__(("127.0.0.1", 0), SetupHandler)
         self.timeout = 1
         self.origin = f"http://127.0.0.1:{self.server_address[1]}"
@@ -73,7 +77,17 @@ class SetupServer(HTTPServer):
     def write_state(self, status):
         if self.state_path:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
-            self.state_path.write_text(json.dumps({"status": status, "url": self.url}), encoding="utf-8")
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.state_path.parent, delete=False) as target:
+                json.dump({"status": status, "url": self.url}, target)
+                temporary = target.name
+            os.replace(temporary, self.state_path)
+
+    def get_request(self):
+        connection, address = super().get_request()
+        # Браузер может заранее открыть пустое TCP-соединение. Оно не должно
+        # блокировать остальные запросы или оставаться открытым бесконечно.
+        connection.settimeout(15)
+        return connection, address
 
 
 class SetupHandler(BaseHTTPRequestHandler):
@@ -142,6 +156,10 @@ class SetupHandler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeError):
             self.reply(400, "Неверный запрос. Вернитесь на страницу подключения.")
             return
+        with self.server.auth_lock:
+            self.authorize_submission(values)
+
+    def authorize_submission(self, values):
         if self.server.completed:
             self.reply(303, redirect=True)
             return

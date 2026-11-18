@@ -2,6 +2,7 @@ import http.client
 import json
 import tempfile
 import threading
+import socket
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -128,6 +129,41 @@ class LocalSetupPageTests(unittest.TestCase):
             result = self.request("POST", "/connect", self.form(), Origin="null", **{"Content-Type": "application/x-www-form-urlencoded"})
             self.assertEqual(result[0], 303)
             auth.assert_called_once()
+
+    def test_browser_preconnected_idle_socket_does_not_block_form(self):
+        with closing(socket.create_connection(self.server.server_address, timeout=2)):
+            status, _, body = self.request("GET", "/?session=" + self.server.code)
+        self.assertEqual(status, 200)
+        self.assertIn("Подключение Altegio", body)
+
+    def test_concurrent_submits_authorize_once_while_get_remains_responsive(self):
+        entered, release = threading.Event(), threading.Event()
+        results = []
+
+        def slow_auth(*args):
+            entered.set()
+            release.wait(3)
+            return "user-test-token"
+
+        def submit():
+            results.append(self.request("POST", "/connect", self.form(), Origin=self.server.origin,
+                                        **{"Content-Type": "application/x-www-form-urlencoded"})[0])
+
+        with patch("connect_altegio.authorize", side_effect=slow_auth) as auth:
+            first = threading.Thread(target=submit)
+            second = threading.Thread(target=submit)
+            first.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                second.start()
+                self.assertEqual(self.request("GET", "/?session=" + self.server.code)[0], 200)
+            finally:
+                release.set()
+                first.join(timeout=4)
+                if second.ident:
+                    second.join(timeout=4)
+            self.assertEqual(sorted(results), [303, 303])
+            self.assertEqual(auth.call_count, 1)
 
 
 if __name__ == "__main__":
