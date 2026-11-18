@@ -168,5 +168,5 @@ def build_plan(p: dict, today: date, location_id: int = 785553) -> Plan:
         amount = f"{r.pledge // 1000}к" if r.pledge % 1000 == 0 else f"{r.pledge} ₸"
         parts.append(f"пред {amount}")
     comment = " ".join(parts)
-    plan.steps.append(Step("create_next", f"Следующая запись {nv:%d.%m.%Y %H:%M}: {r.next_service or 'та же услуга'}, «ожидает»; тот же мастер, если занят — «Лист ожидания»; комментарий: {comment or 'пустой'}", {"dt": nv, "service": r.next_service, "comment_template": comment, "status": "waiting"}))
+    plan.steps.append(Step("create_next", f"Следующая запись {nv:%d.%m.%Y %H:%M}: {r.next_service or 'та же услуга'}, «ожидает»; тот же мастер, иначе другой свободный, иначе «Лист ожидания»; комментарий: {comment or 'пустой'}", {"dt": nv, "service": r.next_service, "comment_template": comment, "status": "waiting"}))
     return plan

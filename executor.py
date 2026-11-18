@@ -24,6 +24,7 @@ async def execute(plan: Plan, alt: Altegio, store: Store) -> str:
                 raise ValueError("Выбранная запись изменилась.")
         else:
             appt = await alt.find_appointment(plan.client, plan.visit_date, plan.time)
+        appt = await alt.validate_actionable(appt)
         prepared = await alt.prepare_execution(appt, plan)
         next_step = plan.steps[-1]
         if prepared.dt != next_step.args["dt"] or prepared.service != next_step.args["service"] or prepared.team_member_id <= 0:
@@ -57,7 +58,7 @@ async def execute(plan: Plan, alt: Altegio, store: Store) -> str:
                 comment = args["comment_template"].replace("{balance}", balance).strip()
                 await alt.create_appointment(appt, prepared.team_member_id, prepared.service, prepared.dt, comment, "waiting")
                 if prepared.uses_waiting_list:
-                    text += " (мастер занят: Лист ожидания)"
+                    text += " (нет подходящего свободного мастера: Лист ожидания)"
             store.event(alt.location_id, appt.id, number, step.kind, "done")
             done.append("✅ " + text)
         store.finish(alt.location_id, appt.id, "done")

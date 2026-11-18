@@ -47,6 +47,7 @@ class VisitMenuTests(unittest.IsolatedAsyncioTestCase):
         self.store = Store(str(Path(self.tmp.name) / "bot.sqlite3"))
         self.store.set_location(OWNER, CHAT, FIRST)
         self.patches = [patch.object(bot, "store", self.store), patch.object(bot, "ALLOWED", {OWNER}),
+                        patch.object(bot.Altegio, "working_masters", new=AsyncMock(return_value={30: "Мастер"})),
                         patch.object(bot, "locks", {}), patch.object(bot, "local_day", return_value=TODAY),
                         patch.object(Message, "answer", new=AsyncMock()),
                         patch.object(Message, "edit_reply_markup", new=AsyncMock())]
@@ -72,6 +73,12 @@ class VisitMenuTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(bot.Altegio, "get_appointment", new=AsyncMock(return_value=selected)):
             await bot.on_appointment(callback(f"select:{key}:0"))
         self.assertEqual(self.store.get_selected_appointment(OWNER, CHAT, FIRST)["id"], selected.id)
+
+    async def test_menu_uses_confirmed_working_columns_filter(self):
+        with patch.object(bot.Altegio, "list_confirmed_appointments", new=AsyncMock(return_value=[appointment()])) as read, patch.object(bot.Altegio, "list_appointments", new=AsyncMock(side_effect=AssertionError("Обход фильтра"))):
+            await bot.show_appointments(message(), OWNER, TODAY)
+        read.assert_awaited_once_with(TODAY)
+        self.assertIn("Подтверждённые записи", Message.answer.await_args.args[0])
 
     async def test_other_owner_or_branch_cannot_use_menu(self):
         key = self.store.put_context(OWNER + 1, CHAT, FIRST, "menu", {"day": "2020-01-02", "appointments": [asdict(appointment())]})

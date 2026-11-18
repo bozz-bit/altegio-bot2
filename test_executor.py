@@ -31,6 +31,9 @@ class FakeAltegio(Altegio):
         a = plan.steps[-1].args
         return Prepared(99 if self.waiting else appt.team_member_id, a["service"], a["dt"], self.waiting)
 
+    async def validate_actionable(self, appt):
+        return appt
+
     async def record(self, kind, *args):
         self.calls.append((kind, args))
         if self.fail == kind:
@@ -136,9 +139,18 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stub_cannot_mutate(self):
         alt = Altegio()
-        with patch.object(alt, "find_appointment", new=AsyncMock(return_value=Appointment(10, 20, "Клиент", "", 30, 40, "Услуга"))):
+        appt = Appointment(10, 20, "Клиент", "", 30, 40, "Услуга")
+        with patch.object(alt, "find_appointment", new=AsyncMock(return_value=appt)), patch.object(alt, "validate_actionable", new=AsyncMock(return_value=appt)), patch.object(alt, "_request", new=AsyncMock(side_effect=AssertionError("Настоящий API запрещён в тесте"))):
             result = await execute(build_plan(SYMBAT, TODAY), alt, self.store)
         self.assertIn("Ничего не изменено", result)
+
+    async def test_changed_status_or_master_blocks_all_writes(self):
+        alt = FakeAltegio()
+        with patch.object(alt, "validate_actionable", new=AsyncMock(side_effect=ValueError("Запись вне фильтра"))), patch.object(alt, "prepare_execution", new=AsyncMock()) as prepare:
+            result = await execute(build_plan(SYMBAT, TODAY), alt, self.store)
+        self.assertIn("Ничего не изменено", result)
+        prepare.assert_not_awaited()
+        self.assertEqual(alt.calls, [])
 
     async def test_owner_and_chat_and_one_use(self):
         key = self.store.put(1, 2, "Отчёт", build_plan(SYMBAT, TODAY), TODAY)

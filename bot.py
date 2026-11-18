@@ -137,7 +137,7 @@ async def show_appointments(message: Message, owner: int, day: date):
         await message.answer("Сначала выберите филиал.", reply_markup=MAIN_MENU)
         return
     try:
-        appointments = await Altegio(location_id=location).list_appointments(day)
+        appointments = await Altegio(location_id=location).list_confirmed_appointments(day)
     except AltegioError as exc:
         await message.answer(str(exc), reply_markup=MAIN_MENU)
         return
@@ -147,7 +147,7 @@ async def show_appointments(message: Message, owner: int, day: date):
         return
     rows = [asdict(a) for a in appointments]
     key = store.put_context(owner, message.chat.id, location, "menu", {"day": day.isoformat(), "appointments": rows}, ttl=600)
-    text = f"Филиал: {short_title(location)}\nЗаписи за {day:%d.%m.%Y}: {len(rows)}.\n" + ("Выберите клиента и время." if rows else "На этот день записей нет.")
+    text = f"Филиал: {short_title(location)}\nПодтверждённые записи за {day:%d.%m.%Y}: {len(rows)}.\n" + ("Выберите клиента и время." if rows else "Подходящих подтверждённых записей нет.")
     await message.answer(text, reply_markup=appointments_keyboard(rows, key))
 
 
@@ -214,9 +214,7 @@ async def on_appointment(c: CallbackQuery):
                 if index < 0 or index >= len(body["appointments"]):
                     raise ValueError
                 expected = Appointment(**body["appointments"][index])
-                current = await Altegio(location_id=location).get_appointment(expected.id)
-                if current.deleted or (current.client_id, current.dt, current.team_member_id) != (expected.client_id, expected.dt, expected.team_member_id):
-                    raise AltegioError("Запись изменилась. Обновите список и выберите её заново.")
+                current = await Altegio(location_id=location).validate_actionable(expected)
                 store.select_appointment(owner, chat, location, asdict(current))
                 card_key = store.put_context(owner, chat, location, "card", {"appointment": asdict(current)})
                 kb = InlineKeyboardMarkup(inline_keyboard=[[

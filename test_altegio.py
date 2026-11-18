@@ -20,7 +20,7 @@ def raw_appointment(record_id=10):
             "client": {"id": 20, "name": "Тестовая", "surname": "Клиентка", "phone": "private", "email": "private"},
             "staff": {"id": 30, "name": "Мастер"}, "date": "2020-01-02 09:00:00",
             "services": [{"id": 40, "title": "ЛЭ Комплекс 1", "cost": 100000}],
-            "attendance": 0, "visit_id": 50, "deleted": False,
+            "attendance": 2, "visit_id": 50, "deleted": False,
             "finance_transactions": [], "loyalty_transactions": [], "is_sale_bill_printed": False}
 
 
@@ -68,7 +68,7 @@ class AltegioReadTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_same_name_and_time_require_explicit_selection(self):
         alt = Altegio(LOCATION)
-        with patch.object(alt, "list_appointments", new=AsyncMock(return_value=[appointment(), replace(appointment(), id=11)])):
+        with patch.object(alt, "list_confirmed_appointments", new=AsyncMock(return_value=[appointment(), replace(appointment(), id=11)])):
             with self.assertRaises(AltegioError):
                 await alt.find_appointment("Тестовая", DAY, "09:00")
 
@@ -80,6 +80,11 @@ class AltegioReadTests(unittest.IsolatedAsyncioTestCase):
 
 
 class NoShowTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        mock = patch.object(Altegio, "working_masters", new=AsyncMock(return_value={30: "Мастер"}))
+        mock.start()
+        self.addCleanup(mock.stop)
+
     async def test_prepare_is_read_only_and_checks_group(self):
         alt, expected = Altegio(LOCATION), appointment()
         with patch.object(alt, "get_appointment", new=AsyncMock(return_value=expected)), patch.object(alt, "_request", new=AsyncMock(return_value={"data": [{"id": "10"}]})) as request:
@@ -91,7 +96,7 @@ class NoShowTests(unittest.IsolatedAsyncioTestCase):
         expected = appointment()
         future = (datetime.now() + timedelta(days=2)).isoformat()
         for current in (replace(expected, has_payments=True), replace(expected, payment_check_complete=False),
-                        replace(expected, receipt_printed=True), replace(expected, attendance=1),
+                        replace(expected, receipt_printed=True), replace(expected, attendance=1), replace(expected, attendance=0),
                         replace(expected, attendance=-1), replace(expected, deleted=True),
                         replace(expected, client_id=21), replace(expected, starts_at=future)):
             with self.subTest(current=current):

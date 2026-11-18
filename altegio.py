@@ -1,4 +1,4 @@
-"""Шаг 3. Обёртка над Altegio API. Здесь заглушки: их заполняем по документации Altegio.
+"""Altegio: чтение записей/расписания и неявка; финансовое закрытие пока заглушка.
 
 Авторизация (из документации): заголовки
   Authorization: Bearer <partner_token>, User <user_token>
@@ -168,12 +168,73 @@ class Altegio:
             raise AltegioError("Altegio вернул другую запись. Ничего не изменено.")
         return appointment
 
-    async def prepare_no_show(self, expected: Appointment) -> Appointment:
+    async def team_members(self) -> dict[int, str]:
+        """Справочник филиала, без контактов и кадровых данных."""
+        payload = await self._request("GET", f"/locations/{self.location_id}/team_members", api_version=2,
+                                      params={"filter[deleted]": 0, "filter[fired]": 0})
+        try:
+            rows = payload["data"]
+            if not isinstance(rows, list) or payload.get("links", {}).get("next"):
+                raise ValueError
+            result = {}
+            for row in rows:
+                key, name = int(row["id"]), row["attributes"]["name"]
+                if key <= 0 or not isinstance(name, str) or not name.strip() or key in result:
+                    raise ValueError
+                result[key] = name.strip()
+            return result
+        except (KeyError, TypeError, ValueError, AttributeError):
+            raise AltegioError("Не удалось проверить список мастеров филиала. Список клиентов не расширяю.") from None
+
+    @staticmethod
+    def is_waiting_list(name: str) -> bool:
+        return " ".join(name.casefold().replace("ё", "е").split()) == "лист ожидания"
+
+    async def working_masters(self, day: date) -> dict[int, str]:
+        members = await self.team_members()
+        payload = await self._request("GET", f"/locations/{self.location_id}/team_members/schedule",
+                                      params={"start_date": day.isoformat(), "end_date": day.isoformat()})
+        try:
+            if not isinstance(payload["data"], list):
+                raise ValueError
+            result = {}
+            for row in payload["data"]:
+                if row["date"] != day.isoformat():
+                    raise ValueError
+                key, slots = int(row["staff_id"]), row["slots"]
+                if key not in members or not isinstance(slots, list):
+                    raise ValueError
+                for slot in slots:
+                    start = datetime.strptime(slot["from"], "%H:%M")
+                    # Конец смены в полночь API может вернуть как 24:00.
+                    end = datetime.strptime(slot["to"].replace("24:00", "00:00"), "%H:%M")
+                    if start == end and slot["to"] != "24:00":
+                        raise ValueError
+                if slots and not self.is_waiting_list(members[key]):
+                    result[key] = members[key]
+            return result
+        except (KeyError, TypeError, ValueError):
+            raise AltegioError("Не удалось проверить рабочие колонки за день. Список клиентов не расширяю.") from None
+
+    async def list_confirmed_appointments(self, day: date) -> list[Appointment]:
+        masters = await self.working_masters(day)
+        return [a for a in await self.list_appointments(day)
+                if a.attendance == 2 and (not masters or a.team_member_id in masters)]
+
+    async def validate_actionable(self, expected: Appointment) -> Appointment:
+        """Перечитать статус и расписание; старые кнопки не обходят фильтр."""
         current = await self.get_appointment(expected.id)
         if expected.location_id != self.location_id or (current.client_id, current.dt, current.team_member_id) != (expected.client_id, expected.dt, expected.team_member_id):
             raise AltegioError("Запись изменилась. Обновите список клиентов и выберите её заново.")
-        if current.deleted or current.attendance not in (0, 2):
-            raise AltegioError("Статус этой записи уже изменён. Проверьте её в Altegio.")
+        if current.deleted or current.attendance != 2:
+            raise AltegioError("Запись больше не имеет статуса «подтвердили». Обновите список клиентов.")
+        masters = await self.working_masters(current.dt.date())
+        if masters and current.team_member_id not in masters:
+            raise AltegioError("Эта запись вне рабочих колонок мастеров. Обновите список клиентов.")
+        return current
+
+    async def prepare_no_show(self, expected: Appointment) -> Appointment:
+        current = await self.validate_actionable(expected)
         now = datetime.now(ZoneInfo(os.getenv("BUSINESS_TIMEZONE", "Asia/Qyzylorda"))).replace(tzinfo=None)
         if current.dt > now:
             raise AltegioError("Время визита ещё не наступило. Неявка не отмечена.")
@@ -203,8 +264,10 @@ class Altegio:
         и доступный визит. Для set_promo подтвердить первый визит по акции.
         Разрешить точные ID услуг, касс, сертификата и сотрудника «Лист ожидания».
         Даты плана заданы в BUSINESS_TIMEZONE; преобразовать в формат API явно.
-        Выбрать того же мастера при свободном окне полной длительности, иначе
-        «Лист ожидания»; проверить возможность создания записи и вернуть Prepared.
+        Использовать choose_next_master: тот же мастер при свободном окне полной
+        длительности и подходящей услуге, иначе другой свободный рабочий мастер,
+        иначе «Лист ожидания» данного филиала. Ошибки API не означают отсутствие окон.
+        Проверить возможность создания записи и вернуть Prepared.
         Если нужны уточнения или возможности API не хватает — ошибка до записи.
         При реализации операций использовать подготовленные и проверенные ID.
         """
@@ -216,7 +279,7 @@ class Altegio:
 
     async def find_appointment(self, client: str, day, time: str) -> Appointment:
         """Найти запись клиента на дату и время. Если найдено 0 или несколько, бросить ошибку."""
-        found = [a for a in await self.list_appointments(day) if same_name(a.client_name, client) and a.dt.strftime("%H:%M") == time]
+        found = [a for a in await self.list_confirmed_appointments(day) if same_name(a.client_name, client) and a.dt.strftime("%H:%M") == time]
         if len(found) != 1:
             raise AltegioError("Найдена не одна запись клиента. Выберите нужную запись из списка за день.")
         return found[0]
@@ -245,8 +308,23 @@ class Altegio:
         raise NotImplementedError
 
     async def is_master_free(self, team_member_id: int, service: str | None, dt) -> bool:
-        """Свободен ли мастер на дату и время (поиск свободных окон)."""
+        """Проверить услугу, полную длительность, рабочее окно и занятость; ошибка API — исключение."""
         raise NotImplementedError
+
+    async def choose_next_master(self, appt: Appointment, service: str | None, dt) -> Prepared:
+        """Приоритет следующего визита. Только чтение, создание пока не подключено."""
+        masters = await self.working_masters(dt.date())
+        candidates = sorted(masters, key=lambda key: (key != appt.team_member_id, key))
+        for key in candidates:
+            available = await self.is_master_free(key, service, dt)
+            if type(available) is not bool:
+                raise AltegioError("Не удалось проверить свободное время мастера.")
+            if available:
+                return Prepared(key, service, dt)
+        waiting = [key for key, name in (await self.team_members()).items() if self.is_waiting_list(name)]
+        if len(waiting) != 1:
+            raise AltegioError("В филиале не найден однозначный сотрудник «Лист ожидания».")
+        return Prepared(waiting[0], service, dt, uses_waiting_list=True)
 
     async def create_appointment(self, appt: Appointment, team_member_id: int, service: str | None,
                                  dt, comment: str, status: str = "waiting") -> None:
