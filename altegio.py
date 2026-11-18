@@ -35,8 +35,10 @@ class Prepared:
 
 
 class Altegio:
-    def __init__(self):
-        self.location_id = LOCATION_ID
+    def __init__(self, location_id: int | None = None):
+        self.location_id = LOCATION_ID if location_id is None else location_id
+        if type(self.location_id) is not int or self.location_id <= 0:
+            raise ValueError("Некорректный филиал Altegio.")
         self.headers = {
             "Authorization": f"Bearer {os.getenv('ALTEGIO_PARTNER_TOKEN')}, User {os.getenv('ALTEGIO_USER_TOKEN')}",
             "Accept": "application/vnd.api.v2+json",

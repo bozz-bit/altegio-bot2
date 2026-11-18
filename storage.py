@@ -28,14 +28,31 @@ class Store:
             CREATE TABLE IF NOT EXISTS events (
                 location INTEGER, appointment INTEGER, step INTEGER, kind TEXT, state TEXT
             );
+            CREATE TABLE IF NOT EXISTS user_locations (
+                owner INTEGER, chat INTEGER, location INTEGER,
+                PRIMARY KEY(owner, chat)
+            );
         """)
 
     def invalidate(self, owner: int, chat: int):
         with self.db:
             self.db.execute("UPDATE plans SET state='superseded' WHERE owner=? AND chat=? AND state='pending'", (owner, chat))
 
+    def get_location(self, owner: int, chat: int) -> int | None:
+        row = self.db.execute("SELECT location FROM user_locations WHERE owner=? AND chat=?", (owner, chat)).fetchone()
+        return row[0] if row else None
+
+    def set_location(self, owner: int, chat: int, location: int):
+        if type(location) is not int or location <= 0:
+            raise ValueError("Некорректный филиал.")
+        with self.db:
+            previous = self.get_location(owner, chat)
+            if previous != location:
+                self.db.execute("UPDATE plans SET state='superseded' WHERE owner=? AND chat=? AND state='pending'", (owner, chat))
+            self.db.execute("INSERT INTO user_locations VALUES (?,?,?) ON CONFLICT(owner,chat) DO UPDATE SET location=excluded.location", (owner, chat, location))
+
     def put(self, owner: int, chat: int, report: str, plan: Plan, day: date, ttl: int = 1800) -> str:
-        digest = hashlib.sha256(" ".join(report.split()).encode()).hexdigest()
+        digest = hashlib.sha256((str(plan.location_id) + "|" + " ".join(report.split())).encode()).hexdigest()
         key = uuid.uuid4().hex
         with self.db:
             # Повтор завершённого/начатого отчёта не исполняем даже после перезапуска.

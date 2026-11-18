@@ -32,8 +32,8 @@ class Payment(StrictModel):
 
 
 class Report(StrictModel):
-    client: Text
-    time: Annotated[str, Field(pattern=r"^(?:[01]?\d|2[0-3]):[0-5]\d$")]
+    client: Text | None
+    time: Annotated[str, Field(pattern=r"^(?:[01]?\d|2[0-3]):[0-5]\d$")] | None
     report_date: DayMonth | None
     main_services: Annotated[list[Service], Field(max_length=30)]
     promo: bool
@@ -45,4 +45,4 @@ class Report(StrictModel):
     next_service: Text | None
     next_visit: NextVisit | None
     total: Amount | None
-    questions: Annotated[list[Text], Field(max_length=20)]
+    questions: Annotated[list[Text], Field(max_length=20, description="Уточняющие вопросы косметологу только на русском языке. Если всё понятно — пустой список.")]

@@ -10,6 +10,8 @@ KINDS = {"set_promo", "pay_deposit", "pay_account", "pay_membership", "create_ce
 
 
 async def execute(plan: Plan, alt: Altegio, store: Store) -> str:
+    if plan.location_id != alt.location_id:
+        return "Филиал плана не совпадает с подключением Altegio. Ничего не выполнено."
     if plan.questions or not plan.steps:
         return "Нужны уточнения. Ничего не выполнено."
     kinds = [s.kind for s in plan.steps]

@@ -86,6 +86,13 @@ class ParserTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(plan.questions)
         self.assertFalse(plan.steps)
 
+    async def test_missing_client_and_time_are_representable_as_null(self):
+        partial = dict(SYMBAT, client=None, time=None, questions=["Укажите имя и время текущего визита."])
+        result, _ = await self.parse_fake(json.dumps(partial))
+        self.assertIsNone(result["client"])
+        self.assertIsNone(result["time"])
+        self.assertFalse(build_plan(result, TODAY).steps)
+
     async def test_empty_or_oversized_input(self):
         with patch.object(report_parser, "client") as create:
             for text in ("", " ", "а" * 12001):

@@ -3,7 +3,7 @@ import copy
 import unittest
 from datetime import date, datetime
 
-from rules import build_plan, next_datetime
+from rules import QUESTION_LANGUAGE_FALLBACK, build_plan, next_datetime
 
 TODAY = date(2026, 11, 2)
 
@@ -137,6 +137,32 @@ class RuleTests(unittest.TestCase):
 
     def test_pledge_requires_next_service(self):
         self.blocked(DURDONA, next_service=None)
+
+    def test_partial_report_does_not_invent_client_or_time(self):
+        plan = self.plan(SYMBAT, client=None, time=None, membership_visit=False,
+                         payments=[{"method": "transfer", "amount": 2224000}], total=2224000,
+                         next_visit={"day": 7, "month": 12, "time": "10:00"})
+        self.assertEqual(plan.client, "")
+        self.assertEqual(plan.time, "")
+        self.assertIn("Укажите имя клиента.", plan.questions)
+        self.assertTrue(any("время текущего визита" in q for q in plan.questions))
+        self.assertEqual(plan.steps, [])
+
+    def test_foreign_questions_never_reach_user_or_allow_execution(self):
+        questions = [
+            "客户姓名和本次就诊时间是什么？",
+            "本次服务及价格是什么？ «Посещ: 1/6»?",
+            "What does 2500000 mean?",
+        ]
+        plan = self.plan(DURDONA, questions=questions)
+        self.assertEqual(plan.questions, [QUESTION_LANGUAGE_FALLBACK])
+        self.assertEqual(plan.steps, [])
+
+    def test_russian_questions_preserve_the_specific_clarification(self):
+        questions = ["Что означает сумма 2500000?", "«Посещ: 1/6» — списание абонемента?"]
+        plan = self.plan(DURDONA, questions=questions)
+        self.assertEqual(plan.questions, questions)
+        self.assertEqual(plan.steps, [])
 
     def test_pledge_remainder_is_not_lost(self):
         plan = self.plan(DURDONA, pledge=888500, total=1274500)

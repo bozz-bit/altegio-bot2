@@ -1,12 +1,30 @@
 """Проверки и план. Этот модуль не вызывает ИИ или Altegio."""
 from dataclasses import dataclass, field
 from datetime import date, datetime
+import re
 
 from pydantic import ValidationError
 
 from schemas import Report
 
 PROMO_MIN_PLEDGE = 200_000
+QUESTION_LANGUAGE_FALLBACK = "Не удалось однозначно разобрать часть отчёта. Уточните смысл сумм и условия оплаты текущего визита."
+
+
+def russian_questions(questions: list[str]) -> list[str]:
+    """Не показываем чужой язык даже при нарушении моделью языковой инструкции.
+
+    Это защитная проверка, а не перевод: смысл неоднозначного отчёта не додумываем.
+    """
+    result = []
+    for question in questions:
+        has_russian = re.search(r"[А-Яа-яЁё]", question)
+        has_east_asian = re.search(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\U00020000-\U0003134f]", question)
+        if has_russian and not has_east_asian:
+            result.append(question)
+        elif QUESTION_LANGUAGE_FALLBACK not in result:
+            result.append(QUESTION_LANGUAGE_FALLBACK)
+    return result
 
 
 @dataclass
@@ -23,6 +41,7 @@ class Plan:
     visit_date: date
     steps: list[Step] = field(default_factory=list)
     questions: list[str] = field(default_factory=list)
+    location_id: int | None = None
 
 
 def money(n: int) -> str:
@@ -47,8 +66,11 @@ def next_datetime(nv: dict, today: date) -> datetime:
     raise ValueError("Уточните дату следующего визита: она неверна или уже прошла.")
 
 
-def build_plan(p: dict, today: date) -> Plan:
-    plan = Plan("", "", today)
+def build_plan(p: dict, today: date, location_id: int = 785553) -> Plan:
+    plan = Plan("", "", today, location_id=location_id)
+    if type(location_id) is not int or location_id <= 0:
+        plan.questions.append("Выберите филиал перед обработкой отчёта.")
+        return plan
     try:
         r = Report.model_validate(p)
     except ValidationError as exc:
@@ -56,11 +78,14 @@ def build_plan(p: dict, today: date) -> Plan:
         plan.questions.append("Уточните отсутствующие или некорректные поля: " + ", ".join(fields))
         return plan
 
-    plan.client, plan.time = r.client.strip(), norm_time(r.time)
+    plan.client = r.client.strip() if r.client else ""
+    plan.time = norm_time(r.time) if r.time else ""
     q = plan.questions
-    q.extend(r.questions)
+    q.extend(russian_questions(r.questions))
     if not plan.client:
         q.append("Укажите имя клиента.")
+    if not plan.time:
+        q.append("Укажите время текущего визита. Время следующей записи его не заменяет.")
     if r.report_date:
         rd = r.report_date
         try:
@@ -115,8 +140,8 @@ def build_plan(p: dict, today: date) -> Plan:
     else:
         try:
             nv = next_datetime(r.next_visit.model_dump(), today)
-            current = datetime.combine(plan.visit_date, datetime.strptime(plan.time, "%H:%M").time())
-            if nv <= current:
+            current = datetime.combine(plan.visit_date, datetime.strptime(plan.time, "%H:%M").time()) if plan.time else None
+            if current and nv <= current:
                 q.append("Следующая запись должна быть позже закрываемого визита. Уточните дату и время.")
         except ValueError as exc:
             q.append(str(exc))
