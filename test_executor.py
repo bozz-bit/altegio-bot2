@@ -1,6 +1,7 @@
 import copy
 import tempfile
 import unittest
+from unittest.mock import AsyncMock, patch
 from datetime import timedelta
 from pathlib import Path
 
@@ -134,7 +135,9 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(alt.calls), 3)
 
     async def test_stub_cannot_mutate(self):
-        result = await execute(build_plan(SYMBAT, TODAY), Altegio(), self.store)
+        alt = Altegio()
+        with patch.object(alt, "find_appointment", new=AsyncMock(return_value=Appointment(10, 20, "Клиент", "", 30, 40, "Услуга"))):
+            result = await execute(build_plan(SYMBAT, TODAY), alt, self.store)
         self.assertIn("Ничего не изменено", result)
 
     async def test_owner_and_chat_and_one_use(self):

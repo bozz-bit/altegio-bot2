@@ -6,12 +6,24 @@
 Базовый адрес: https://api.alteg.io/api/v1
 """
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
+from zoneinfo import ZoneInfo
 
 
 BASE = "https://api.alteg.io/api/v1"
 LOCATION_ID = int(os.getenv("ALTEGIO_LOCATION_ID", "785553"))
 WAITING_LIST_ID = os.getenv("WAITING_LIST_TEAM_MEMBER_ID")
+
+
+class AltegioError(RuntimeError):
+    """Сообщение без токенов, контактов и сырого ответа API; можно показать в боте."""
+
+
+def same_name(first: str, second: str) -> bool:
+    first, second = " ".join(first.casefold().split()), " ".join(second.casefold().split())
+    return bool(first and second) and (first == second or first.startswith(second + " ") or second.startswith(first + " "))
 
 
 @dataclass
@@ -23,6 +35,20 @@ class Appointment:
     team_member_id: int
     service_id: int
     service_title: str
+    location_id: int = 0
+    starts_at: str = ""
+    team_member_name: str = ""
+    services: list[dict] = field(default_factory=list)
+    attendance: int | None = None
+    visit_id: int = 0
+    deleted: bool = False
+    has_payments: bool = False
+    receipt_printed: bool = False
+    payment_check_complete: bool = False
+
+    @property
+    def dt(self):
+        return datetime.fromisoformat(self.starts_at).replace(tzinfo=None)
 
 
 @dataclass
@@ -47,12 +73,126 @@ class Altegio:
 
     async def _request(self, method: str, path: str, **kw):
         import aiohttp
-        async with aiohttp.ClientSession(headers=self.headers) as s:
-            async with s.request(method, f"{BASE}{path}", **kw) as r:
-                data = await r.json()
-                if r.status >= 400:
-                    raise RuntimeError(f"Altegio {r.status}: {data}")
-                return data
+        if not self.configured():
+            raise AltegioError("Доступ бота к Altegio ещё не настроен. После подключения здесь появятся реальные записи.")
+        version = kw.pop("api_version", 1)
+        if version not in (1, 2):
+            raise AltegioError("Неподдерживаемая версия API.")
+        base = BASE if version == 1 else "https://api.alteg.io/api/v2"
+        try:
+            async with aiohttp.ClientSession(headers=self.headers, timeout=aiohttp.ClientTimeout(total=25)) as s:
+                async with s.request(method, f"{base}{path}", allow_redirects=False, **kw) as response:
+                    if response.status in (401, 403):
+                        raise AltegioError("Altegio не разрешил доступ. Проверьте ключи и права на выбранный филиал.")
+                    if response.status >= 300:
+                        raise AltegioError(f"Altegio вернул ошибку {response.status}. Повтор автоматически не выполняется.")
+                    data = await response.json()
+        except (aiohttp.ClientError, TimeoutError, ValueError):
+            raise AltegioError("Не удалось получить подтверждённый ответ Altegio. Проверьте результат в Altegio перед повтором изменения.") from None
+        if not isinstance(data, dict) or data.get("success") is False or "data" not in data:
+            raise AltegioError("Altegio вернул неподтверждённый или неподдерживаемый ответ.")
+        return data
+
+    @staticmethod
+    def configured():
+        return bool(os.getenv("ALTEGIO_PARTNER_TOKEN", "").strip() and os.getenv("ALTEGIO_USER_TOKEN", "").strip())
+
+    def _appointment(self, raw: dict) -> Appointment:
+        try:
+            if int(raw.get("company_id", raw.get("location_id", 0))) != self.location_id:
+                raise ValueError
+            client = raw.get("client") or {}
+            staff = raw.get("staff", raw.get("team_member")) or {}
+            name = client.get("display_name") or " ".join(str(client.get(k) or "").strip() for k in ("name", "surname", "middle_name")).strip()
+            services = []
+            for service in raw.get("services") or []:
+                price = None
+                try:
+                    value = Decimal(str(service["cost"]))
+                    if value.is_finite() and value >= 0 and value == value.to_integral_value():
+                        price = int(value)
+                except (KeyError, InvalidOperation):
+                    pass
+                services.append({"id": int(service["id"]), "name": str(service.get("title") or "Услуга"), "price": price})
+            starts = datetime.fromisoformat(raw.get("datetime") or raw["date"])
+            record_id = int(raw["id"])
+            if record_id <= 0:
+                raise ValueError
+            attendance = raw.get("attendance", raw.get("visit_attendance"))
+            if type(attendance) is not int or attendance not in (-1, 0, 1, 2):
+                attendance = None
+            return Appointment(record_id, int(client.get("id") or 0), str(name or "Клиент без имени"), "",
+                               int(raw.get("staff_id", raw.get("team_member_id")) or staff.get("id") or 0),
+                               services[0]["id"] if services else 0, services[0]["name"] if services else "",
+                               location_id=self.location_id, starts_at=starts.isoformat(),
+                               team_member_name=str(staff.get("name") or ""), services=services,
+                               attendance=attendance, visit_id=int(raw.get("visit_id") or 0), deleted=bool(raw.get("deleted")),
+                               has_payments=bool(raw.get("finance_transactions") or raw.get("loyalty_transactions") or raw.get("prepaid_confirmed")),
+                               receipt_printed=bool(raw.get("is_sale_bill_printed")),
+                               payment_check_complete=isinstance(raw.get("finance_transactions"), list) and isinstance(raw.get("loyalty_transactions"), list))
+        except (KeyError, TypeError, ValueError):
+            raise AltegioError("Не удалось проверить данные записи Altegio. Ничего не изменено.") from None
+
+    async def list_appointments(self, day: date) -> list[Appointment]:
+        result = {}
+        for page in range(1, 101):
+            payload = await self._request("GET", f"/locations/{self.location_id}/appointments", params={
+                "start_date": day.isoformat(), "end_date": day.isoformat(), "page": page, "count": 100, "with_deleted": 0})
+            rows = payload["data"]
+            if not isinstance(rows, list):
+                raise AltegioError("Не удалось прочитать список записей Altegio.")
+            if not rows:
+                break
+            appointments = [self._appointment(row) for row in rows]
+            if all(a.id in result for a in appointments):
+                raise AltegioError("Altegio повторяет страницу записей; неполный список не показываю.")
+            for appointment in appointments:
+                result[appointment.id] = appointment
+            meta = payload.get("meta") or {}
+            total = meta.get("total_count") if isinstance(meta, dict) else None
+            if type(total) is not int:
+                total = None
+            if (isinstance(total, int) and len(result) >= total) or (total is None and len(rows) < 100):
+                break
+        else:
+            raise AltegioError("Слишком много записей за день; список не загружен полностью.")
+        return sorted((a for a in result.values() if not a.deleted and a.dt.date() == day), key=lambda a: (a.starts_at, a.id))
+
+    async def get_appointment(self, appointment_id: int) -> Appointment:
+        if type(appointment_id) is not int or appointment_id <= 0:
+            raise AltegioError("Некорректный номер записи.")
+        data = await self._request("GET", f"/locations/{self.location_id}/appointments/{appointment_id}",
+                                   params={"include_finance_transactions": 1, "include_loyalty_transactions": 1})
+        appointment = self._appointment(data["data"])
+        if appointment.id != appointment_id:
+            raise AltegioError("Altegio вернул другую запись. Ничего не изменено.")
+        return appointment
+
+    async def prepare_no_show(self, expected: Appointment) -> Appointment:
+        current = await self.get_appointment(expected.id)
+        if expected.location_id != self.location_id or (current.client_id, current.dt, current.team_member_id) != (expected.client_id, expected.dt, expected.team_member_id):
+            raise AltegioError("Запись изменилась. Обновите список клиентов и выберите её заново.")
+        if current.deleted or current.attendance not in (0, 2):
+            raise AltegioError("Статус этой записи уже изменён. Проверьте её в Altegio.")
+        now = datetime.now(ZoneInfo(os.getenv("BUSINESS_TIMEZONE", "Asia/Qyzylorda"))).replace(tzinfo=None)
+        if current.dt > now:
+            raise AltegioError("Время визита ещё не наступило. Неявка не отмечена.")
+        if not current.payment_check_complete or current.has_payments or current.receipt_printed:
+            raise AltegioError("У записи есть оплаты/списания/чек либо они не проверены. Измените статус вручную в Altegio.")
+        group = await self._request("GET", f"/locations/{self.location_id}/attendances/record_{current.id}/appointments", api_version=2)
+        rows = group["data"]
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict) or str(rows[0].get("id")) != str(current.id):
+            raise AltegioError("Статус затрагивает несколько связанных записей. Проверьте такой визит вручную в Altegio.")
+        return current
+
+    async def mark_no_show(self, expected: Appointment) -> None:
+        current = await self.prepare_no_show(expected)
+        result = await self._request("POST", f"/locations/{self.location_id}/appointments/{current.id}/attendance", json={"attendance": -1})
+        if not isinstance(result["data"], dict) or result["data"].get("attendance") != -1:
+            raise AltegioError("Altegio не подтвердил статус «не пришёл». Проверьте результат вручную.")
+        verified = await self.get_appointment(current.id)
+        if verified.attendance != -1:
+            raise AltegioError("Повторная проверка статуса не пройдена. Проверьте Altegio вручную.")
 
     # ---- методы, которые нужно реализовать ----
     async def prepare_execution(self, appt: Appointment, plan) -> Prepared:
@@ -76,7 +216,10 @@ class Altegio:
 
     async def find_appointment(self, client: str, day, time: str) -> Appointment:
         """Найти запись клиента на дату и время. Если найдено 0 или несколько, бросить ошибку."""
-        raise NotImplementedError
+        found = [a for a in await self.list_appointments(day) if same_name(a.client_name, client) and a.dt.strftime("%H:%M") == time]
+        if len(found) != 1:
+            raise AltegioError("Найдена не одна запись клиента. Выберите нужную запись из списка за день.")
+        return found[0]
 
     async def set_promo_prices(self, appt: Appointment, price: int) -> None:
         """Цену акционной услуги обнулить, добавить услугу «+предоплата» с ценой акции."""

@@ -32,6 +32,18 @@ class Store:
                 owner INTEGER, chat INTEGER, location INTEGER,
                 PRIMARY KEY(owner, chat)
             );
+            CREATE TABLE IF NOT EXISTS drafts (
+                owner INTEGER, chat INTEGER, location INTEGER, history TEXT,
+                expires REAL, day TEXT, PRIMARY KEY(owner,chat)
+            );
+            CREATE TABLE IF NOT EXISTS contexts (
+                id TEXT PRIMARY KEY, owner INTEGER, chat INTEGER, location INTEGER,
+                kind TEXT, body TEXT, expires REAL, state TEXT
+            );
+            CREATE TABLE IF NOT EXISTS selected_appointments (
+                owner INTEGER, chat INTEGER, location INTEGER, body TEXT, expires REAL,
+                PRIMARY KEY(owner,chat)
+            );
         """)
 
     def invalidate(self, owner: int, chat: int):
@@ -49,7 +61,64 @@ class Store:
             previous = self.get_location(owner, chat)
             if previous != location:
                 self.db.execute("UPDATE plans SET state='superseded' WHERE owner=? AND chat=? AND state='pending'", (owner, chat))
+                self.db.execute("DELETE FROM drafts WHERE owner=? AND chat=?", (owner, chat))
+                self.db.execute("DELETE FROM selected_appointments WHERE owner=? AND chat=?", (owner, chat))
+                self.db.execute("UPDATE contexts SET state='expired' WHERE owner=? AND chat=?", (owner, chat))
             self.db.execute("INSERT INTO user_locations VALUES (?,?,?) ON CONFLICT(owner,chat) DO UPDATE SET location=excluded.location", (owner, chat, location))
+
+    def get_draft(self, owner: int, chat: int, location: int, day: date) -> list[dict] | None:
+        with self.db:
+            self.db.execute("DELETE FROM drafts WHERE expires<=? OR day<>?", (time.time(), day.isoformat()))
+            row = self.db.execute("SELECT history FROM drafts WHERE owner=? AND chat=? AND location=?", (owner, chat, location)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def save_draft(self, owner: int, chat: int, location: int, history: list[dict], day: date, ttl: int = 1800):
+        with self.db:
+            self.db.execute("INSERT INTO drafts VALUES (?,?,?,?,?,?) ON CONFLICT(owner,chat) DO UPDATE SET location=excluded.location,history=excluded.history,expires=excluded.expires,day=excluded.day", (owner, chat, location, json.dumps(history, ensure_ascii=False), time.time() + ttl, day.isoformat()))
+
+    def clear_draft(self, owner: int, chat: int):
+        with self.db:
+            self.db.execute("DELETE FROM drafts WHERE owner=? AND chat=?", (owner, chat))
+
+    def put_context(self, owner: int, chat: int, location: int, kind: str, body: dict, ttl: int = 900) -> str:
+        key = uuid.uuid4().hex
+        with self.db:
+            self.db.execute("DELETE FROM contexts WHERE expires<=?", (time.time(),))
+            self.db.execute("INSERT INTO contexts VALUES (?,?,?,?,?,?,?,'open')", (key, owner, chat, location, kind, json.dumps(body, ensure_ascii=False), time.time() + ttl))
+        return key
+
+    def context(self, key: str, owner: int, chat: int, location: int, kind: str, claim: bool = False) -> dict | None:
+        with self.db:
+            row = self.db.execute("SELECT body FROM contexts WHERE id=? AND owner=? AND chat=? AND location=? AND kind=? AND state='open' AND expires>?", (key, owner, chat, location, kind, time.time())).fetchone()
+            if row is None:
+                return None
+            if claim:
+                changed = self.db.execute("UPDATE contexts SET state='claimed' WHERE id=? AND state='open' AND expires>?", (key, time.time())).rowcount
+                if changed != 1:
+                    return None
+        return json.loads(row[0])
+
+    def select_appointment(self, owner: int, chat: int, location: int, body: dict):
+        with self.db:
+            self.db.execute("UPDATE plans SET state='superseded' WHERE owner=? AND chat=? AND state='pending'", (owner, chat))
+            self.db.execute("DELETE FROM drafts WHERE owner=? AND chat=?", (owner, chat))
+            self.db.execute("UPDATE contexts SET state='expired' WHERE owner=? AND chat=? AND kind IN ('card','no_show')", (owner, chat))
+            self.db.execute("INSERT INTO selected_appointments VALUES (?,?,?,?,?) ON CONFLICT(owner,chat) DO UPDATE SET location=excluded.location,body=excluded.body,expires=excluded.expires", (owner, chat, location, json.dumps(body, ensure_ascii=False), time.time() + 1800))
+
+    def get_selected_appointment(self, owner: int, chat: int, location: int) -> dict | None:
+        with self.db:
+            self.db.execute("DELETE FROM selected_appointments WHERE expires<=?", (time.time(),))
+            row = self.db.execute("SELECT body FROM selected_appointments WHERE owner=? AND chat=? AND location=?", (owner, chat, location)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def clear_selected_appointment(self, owner: int, chat: int):
+        with self.db:
+            self.db.execute("DELETE FROM selected_appointments WHERE owner=? AND chat=?", (owner, chat))
+            self.db.execute("UPDATE contexts SET state='expired' WHERE owner=? AND chat=? AND kind IN ('card','no_show')", (owner, chat))
+
+    def invalidate_no_show(self, owner: int, chat: int):
+        with self.db:
+            self.db.execute("UPDATE contexts SET state='expired' WHERE owner=? AND chat=? AND kind='no_show'", (owner, chat))
 
     def put(self, owner: int, chat: int, report: str, plan: Plan, day: date, ttl: int = 1800) -> str:
         digest = hashlib.sha256((str(plan.location_id) + "|" + " ".join(report.split())).encode()).hexdigest()

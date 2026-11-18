@@ -42,6 +42,8 @@ class Plan:
     steps: list[Step] = field(default_factory=list)
     questions: list[str] = field(default_factory=list)
     location_id: int | None = None
+    appointment_id: int | None = None
+    client_id: int | None = None
 
 
 def money(n: int) -> str:

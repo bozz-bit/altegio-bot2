@@ -2,7 +2,9 @@
 import asyncio
 import logging
 import os
-from datetime import datetime
+import json
+from datetime import date, datetime, timedelta
+from dataclasses import asdict
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
@@ -13,12 +15,15 @@ from aiogram import Bot, Dispatcher, F  # noqa: E402
 from aiogram.filters import Command, CommandStart  # noqa: E402
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup  # noqa: E402
 
-from altegio import Altegio  # noqa: E402
-from executor import execute  # noqa: E402
-from report_parser import parse_report  # noqa: E402
+from altegio import Altegio, AltegioError, Appointment  # noqa: E402
+from executor import execute, execute_no_show  # noqa: E402
+from report_parser import ReportInputError, parse_report, report_messages  # noqa: E402
+from clarifications import questions_for_user  # noqa: E402
 from rules import build_plan  # noqa: E402
 from storage import Store  # noqa: E402
 from locations import LOCATIONS, LOCATION_IDS, PAGE_COUNT, PAGE_SIZE, short_title  # noqa: E402
+from appointment_menu import keyboard as appointments_keyboard, card as appointment_card  # noqa: E402
+from visit_flow import appointment_context, bind_report, is_no_show_command  # noqa: E402
 
 ALLOWED = {int(x.strip()) for x in os.getenv("ALLOWED_USER_IDS", "").split(",") if x.strip()}
 LOCAL_TZ = ZoneInfo(os.getenv("BUSINESS_TIMEZONE", "Asia/Qyzylorda"))
@@ -28,7 +33,9 @@ store = None
 # ответ ИИ по старому отчёту не восстановил устаревшее подтверждение.
 locks = {}
 CHOOSE_LOCATION = "🏥 Выбрать филиал"
-MAIN_MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=CHOOSE_LOCATION)]], resize_keyboard=True)
+NEW_REPORT = "📝 Новый отчёт"
+APPOINTMENTS = "📋 Записи за день"
+MAIN_MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=CHOOSE_LOCATION), KeyboardButton(text=APPOINTMENTS)], [KeyboardButton(text=NEW_REPORT)]], resize_keyboard=True)
 
 
 def locations_keyboard(owner: int, chat: int, page: int = 0):
@@ -74,7 +81,7 @@ async def reply_chunks(message, text: str):
 async def start(m: Message):
     if not allowed(m.from_user):
         return
-    await m.answer("Выберите филиал, затем пришлите отчёт по одному клиенту. Покажу план и попрошу подтверждение. Для смены филиала используйте кнопку внизу.", reply_markup=MAIN_MENU)
+    await m.answer("Выберите филиал, затем пришлите отчёт по одному клиенту. На уточнения можно отвечать коротко — отчёт запомню. Для другого клиента нажмите «Новый отчёт».", reply_markup=MAIN_MENU)
     await show_locations(m)
 
 
@@ -83,6 +90,18 @@ async def start(m: Message):
 async def choose_location(m: Message):
     if allowed(m.from_user):
         await show_locations(m)
+
+
+@dp.message(Command("new"))
+@dp.message(F.text == NEW_REPORT)
+async def new_report(m: Message):
+    if not allowed(m.from_user):
+        return
+    async with locks.setdefault((m.from_user.id, m.chat.id), asyncio.Lock()):
+        store.clear_draft(m.from_user.id, m.chat.id)
+        store.invalidate(m.from_user.id, m.chat.id)
+        store.clear_selected_appointment(m.from_user.id, m.chat.id)
+        await m.answer("Начнём новый отчёт. Пришлите данные по одному клиенту.", reply_markup=MAIN_MENU)
 
 
 @dp.callback_query(F.data.startswith(("branch:", "branches:")))
@@ -112,6 +131,125 @@ async def on_location(c: CallbackQuery):
         await c.message.answer("Теперь пришлите отчёт по одному клиенту. Для смены филиала используйте кнопку внизу.", reply_markup=MAIN_MENU)
 
 
+async def show_appointments(message: Message, owner: int, day: date):
+    location = store.get_location(owner, message.chat.id)
+    if location not in LOCATIONS:
+        await message.answer("Сначала выберите филиал.", reply_markup=MAIN_MENU)
+        return
+    try:
+        appointments = await Altegio(location_id=location).list_appointments(day)
+    except AltegioError as exc:
+        await message.answer(str(exc), reply_markup=MAIN_MENU)
+        return
+    except Exception as exc:
+        logging.warning("Appointment list failed: %s", type(exc).__name__)
+        await message.answer("Не удалось загрузить записи. Попробуйте обновить список позже.", reply_markup=MAIN_MENU)
+        return
+    rows = [asdict(a) for a in appointments]
+    key = store.put_context(owner, message.chat.id, location, "menu", {"day": day.isoformat(), "appointments": rows}, ttl=600)
+    text = f"Филиал: {short_title(location)}\nЗаписи за {day:%d.%m.%Y}: {len(rows)}.\n" + ("Выберите клиента и время." if rows else "На этот день записей нет.")
+    await message.answer(text, reply_markup=appointments_keyboard(rows, key))
+
+
+@dp.message(Command("appointments", "clients"))
+@dp.message(F.text == APPOINTMENTS)
+async def appointments_command(m: Message):
+    if not allowed(m.from_user):
+        return
+    day = local_day()
+    if m.text.startswith("/") and " " in m.text:
+        value = m.text.partition(" ")[2].strip()
+        parsed = None
+        for fmt in ("%d.%m.%Y", "%Y-%m-%d", "%d.%m"):
+            try:
+                parsed = datetime.strptime(value, fmt).date()
+                if fmt == "%d.%m":
+                    parsed = parsed.replace(year=day.year)
+                break
+            except ValueError:
+                pass
+        if parsed is None:
+            await m.answer("Укажите дату, например: /appointments 17.11.2026")
+            return
+        day = parsed
+    async with locks.setdefault((m.from_user.id, m.chat.id), asyncio.Lock()):
+        await show_appointments(m, m.from_user.id, day)
+
+
+async def offer_no_show(message: Message, owner: int, location: int, expected: Appointment):
+    current = await Altegio(location_id=location).prepare_no_show(expected)
+    store.invalidate(owner, message.chat.id)
+    store.clear_draft(owner, message.chat.id)
+    key = store.put_context(owner, message.chat.id, location, "no_show", {"appointment": asdict(current)}, ttl=600)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Подтвердить неявку", callback_data=f"absok:{key}"),
+        InlineKeyboardButton(text="Отмена", callback_data=f"absno:{key}")]])
+    await message.answer(f"Филиал: {short_title(location)}\n{appointment_card(current)}\n\nПоставить «не пришёл»? Отчёт для этого не нужен.", reply_markup=kb)
+
+
+@dp.callback_query(F.data.startswith(("apage:", "aday:", "select:", "report:", "miss:", "absok:", "absno:")))
+async def on_appointment(c: CallbackQuery):
+    if not allowed(c.from_user) or not isinstance(c.message, Message):
+        await c.answer("Действие недоступно.", show_alert=True)
+        return
+    await c.answer()
+    owner, chat = c.from_user.id, c.message.chat.id
+    async with locks.setdefault((owner, chat), asyncio.Lock()):
+        parts = c.data.split(":")
+        action, key = parts[0], parts[1]
+        location = store.get_location(owner, chat)
+        kind = "menu" if action in ("apage", "aday", "select") else "no_show" if action in ("absok", "absno") else "card"
+        body = store.context(key, owner, chat, location, kind, claim=action in ("absok", "absno"))
+        if body is None or location not in LOCATIONS:
+            await c.message.answer("Список или подтверждение устарели. Откройте «Записи за день» заново.")
+            return
+        try:
+            if action == "apage":
+                await c.message.edit_reply_markup(reply_markup=appointments_keyboard(body["appointments"], key, int(parts[2])))
+            elif action == "aday":
+                day = local_day() if parts[2] == "today" else date.fromisoformat(body["day"]) + timedelta(days=int(parts[2]))
+                await show_appointments(c.message, owner, day)
+            elif action == "select":
+                index = int(parts[2])
+                if index < 0 or index >= len(body["appointments"]):
+                    raise ValueError
+                expected = Appointment(**body["appointments"][index])
+                current = await Altegio(location_id=location).get_appointment(expected.id)
+                if current.deleted or (current.client_id, current.dt, current.team_member_id) != (expected.client_id, expected.dt, expected.team_member_id):
+                    raise AltegioError("Запись изменилась. Обновите список и выберите её заново.")
+                store.select_appointment(owner, chat, location, asdict(current))
+                card_key = store.put_context(owner, chat, location, "card", {"appointment": asdict(current)})
+                kb = InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="📝 Отчёт по визиту", callback_data=f"report:{card_key}"),
+                    InlineKeyboardButton(text="Не пришёл", callback_data=f"miss:{card_key}")]])
+                await c.message.answer(f"Филиал: {short_title(location)}\n{appointment_card(current)}\n\nПришлите отчёт или отметьте неявку.", reply_markup=kb)
+            elif action == "absno":
+                await c.message.edit_reply_markup(reply_markup=None)
+                await c.message.answer("Отменено. Статус не изменён.")
+            else:
+                expected = Appointment(**body["appointment"])
+                selected = store.get_selected_appointment(owner, chat, location)
+                if selected is None or selected["id"] != expected.id:
+                    raise AltegioError("Уже выбрана другая запись. Откройте нужную карточку заново.")
+                if action == "report":
+                    await c.message.answer("Пришлите отчёт для выбранной записи. Имя, время и услуги возьму из Altegio, если их нет в тексте.", reply_markup=MAIN_MENU)
+                elif action == "miss":
+                    await offer_no_show(c.message, owner, location, expected)
+                elif action == "absok":
+                    await c.message.edit_reply_markup(reply_markup=None)
+                    result = await execute_no_show(expected, Altegio(location_id=location), store)
+                    await c.message.answer(f"Филиал: {short_title(location)}\n{expected.client_name}, {expected.dt:%d.%m.%Y %H:%M}\n\n{result}")
+                    if result.startswith("✅"):
+                        store.clear_selected_appointment(owner, chat)
+        except AltegioError as exc:
+            await c.message.answer(str(exc))
+        except (ValueError, IndexError, KeyError, TypeError):
+            await c.message.answer("Не удалось проверить выбранную запись. Обновите список клиентов.")
+        except Exception as exc:
+            logging.warning("Appointment action failed: %s", type(exc).__name__)
+            await c.message.answer("Не удалось завершить действие. Проверьте запись в Altegio перед повтором.")
+
+
 @dp.message(F.text)
 async def on_report(m: Message):
     if not allowed(m.from_user):
@@ -128,18 +266,52 @@ async def handle_report(m: Message):
         await show_locations(m)
         return
     today = local_day()
+    selected = store.get_selected_appointment(m.from_user.id, m.chat.id, location_id)
+    appointment = Appointment(**selected) if selected else None
+    if is_no_show_command(m.text):
+        if appointment is None:
+            await m.answer("Сначала выберите клиента в «Записи за день».", reply_markup=MAIN_MENU)
+        else:
+            try:
+                await offer_no_show(m, m.from_user.id, location_id, appointment)
+            except AltegioError as exc:
+                await m.answer(str(exc))
+        return
+    if " ".join(m.text.strip(" .!?\n").casefold().replace("ё", "е").split()) in {"нет отчета", "отчета нет"}:
+        if appointment is None:
+            await m.answer("Сначала выберите клиента в «Записи за день».", reply_markup=MAIN_MENU)
+        else:
+            card_key = store.put_context(m.from_user.id, m.chat.id, location_id, "card", {"appointment": asdict(appointment)})
+            kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Не пришёл", callback_data=f"miss:{card_key}")]])
+            await m.answer("Без отчёта запись оставляю без изменений. Если клиент не пришёл, нажмите кнопку ниже; если отчёт будет позже — пришлите его позже.", reply_markup=kb)
+        return
+    store.invalidate_no_show(m.from_user.id, m.chat.id)
+    history = store.get_draft(m.from_user.id, m.chat.id, location_id, today) or []
     try:
-        parsed = await parse_report(m.text)
+        messages = report_messages(m.text, history)
+        parsed = await parse_report(m.text, history=history, context=appointment_context(appointment) if appointment else None)
+        if appointment:
+            parsed = bind_report(parsed, appointment)
         plan = build_plan(parsed, today, location_id=location_id)
+        if appointment:
+            plan.appointment_id, plan.client_id = appointment.id, appointment.client_id
+    except ReportInputError as exc:
+        await m.answer(str(exc), reply_markup=MAIN_MENU)
+        return
     except Exception as exc:
         logging.warning("Report parsing stopped: %s", type(exc).__name__)
-        await m.answer("Не удалось получить корректный разбор. Ничего не выполнено. Проверьте отчёт и доступ к ИИ, затем пришлите полный отчёт ещё раз.")
+        await m.answer("Не удалось разобрать сообщение. Ничего не выполнено. Повторите его чуть позже; предыдущие уточнения сохранены. Чтобы начать заново, нажмите «Новый отчёт».", reply_markup=MAIN_MENU)
         return
     if plan.questions:
-        await reply_chunks(m, f"Филиал: {short_title(location_id)}\nНужно уточнить, ничего не делаю:\n- " + "\n- ".join(plan.questions) + "\nПришлите полный исправленный отчёт.")
+        questions = questions_for_user(plan)
+        question_text = "\n".join(f"{index}. {question}" for index, question in enumerate(questions, 1))
+        store.save_draft(m.from_user.id, m.chat.id, location_id,
+                         messages + [{"role": "assistant", "content": question_text}], today)
+        await m.answer(f"Филиал: {short_title(location_id)}\nНужно уточнить:\n{question_text}\n\nОтветьте одним сообщением — повторять отчёт не нужно. Для другого клиента нажмите «Новый отчёт».", reply_markup=MAIN_MENU)
         return
+    store.clear_draft(m.from_user.id, m.chat.id)
     try:
-        key = store.put(m.from_user.id, m.chat.id, m.text, plan, today)
+        key = store.put(m.from_user.id, m.chat.id, json.dumps(messages, ensure_ascii=False), plan, today)
     except ValueError as exc:
         await m.answer(str(exc))
         return

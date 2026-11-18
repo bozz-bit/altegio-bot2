@@ -2,7 +2,7 @@
 import logging
 import re
 
-from altegio import Altegio
+from altegio import Altegio, AltegioError, Appointment, same_name
 from rules import Plan
 from storage import Store
 
@@ -18,7 +18,12 @@ async def execute(plan: Plan, alt: Altegio, store: Store) -> str:
     if any(k not in KINDS for k in kinds) or kinds[-2:] != ["mark_attended", "create_next"] or kinds.count("create_next") != 1 or kinds.count("mark_attended") != 1:
         return "Некорректный план. Ничего не выполнено."
     try:
-        appt = await alt.find_appointment(plan.client, plan.visit_date, plan.time)
+        if plan.appointment_id is not None:
+            appt = await alt.get_appointment(plan.appointment_id)
+            if appt.client_id != plan.client_id or appt.dt.date() != plan.visit_date or appt.dt.strftime("%H:%M") != plan.time or not same_name(appt.client_name, plan.client):
+                raise ValueError("Выбранная запись изменилась.")
+        else:
+            appt = await alt.find_appointment(plan.client, plan.visit_date, plan.time)
         prepared = await alt.prepare_execution(appt, plan)
         next_step = plan.steps[-1]
         if prepared.dt != next_step.args["dt"] or prepared.service != next_step.args["service"] or prepared.team_member_id <= 0:
@@ -62,3 +67,26 @@ async def execute(plan: Plan, alt: Altegio, store: Store) -> str:
         done.append(f"❌ Остановился на шаге {number}: {step.text}")
         done.append("Результат этого шага может быть неизвестен. Проверьте Altegio и журнал; автоматически повторять нельзя.")
     return "\n".join(done)
+
+
+async def execute_no_show(expected: Appointment, alt: Altegio, store: Store) -> str:
+    if expected.location_id != alt.location_id:
+        return "Филиал записи не совпадает. Ничего не выполнено."
+    try:
+        current = await alt.prepare_no_show(expected)
+    except AltegioError as exc:
+        return str(exc)
+    except Exception:
+        return "Не удалось проверить запись Altegio. Статус не изменён."
+    if not store.begin_execution(alt.location_id, current.id):
+        return "Эту запись уже обрабатывали. Проверьте результат в Altegio; автоматический повтор запрещён."
+    try:
+        store.event(alt.location_id, current.id, 1, "no_show", "started")
+        await alt.mark_no_show(current)
+        store.event(alt.location_id, current.id, 1, "no_show", "done")
+        store.finish(alt.location_id, current.id, "done")
+        return "✅ В Altegio установлен и проверен статус «не пришёл»."
+    except Exception as exc:
+        logging.warning("No-show outcome requires review: %s", type(exc).__name__)
+        store.finish(alt.location_id, current.id, "needs_review")
+        return "Результат изменения статуса не подтверждён. Проверьте Altegio вручную; автоматически повторять нельзя."
