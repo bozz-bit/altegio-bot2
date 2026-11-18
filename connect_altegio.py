@@ -124,7 +124,10 @@ class SetupHandler(BaseHTTPRequestHandler):
         self.reply(200, self.page())
 
     def do_POST(self):
-        if not self.valid_host() or self.headers.get("Origin") != self.server.origin or self.path != "/connect":
+        # Некоторые встроенные браузеры не передают Origin либо передают null.
+        # Это допускается только вместе с секретным кодом формы, проверяемым ниже.
+        origin = self.headers.get("Origin")
+        if not self.valid_host() or origin not in (None, "", "null", self.server.origin) or self.path != "/connect":
             self.reply(403, "Запрос отклонён. Откройте страницу подключения из чата.")
             return
         try:

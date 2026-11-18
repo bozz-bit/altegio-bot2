@@ -111,6 +111,24 @@ class LocalSetupPageTests(unittest.TestCase):
         self.assertNotIn("test-password", self.env.read_text())
         self.assertNotIn("owner@example.test", self.env.read_text())
 
+    def test_embedded_browser_without_origin_accepts_valid_secret_code(self):
+        with patch("connect_altegio.authorize", return_value="user-test-token") as auth:
+            result = self.request("POST", "/connect", self.form(), **{"Content-Type": "application/x-www-form-urlencoded"})
+            self.assertEqual(result[0], 303)
+            auth.assert_called_once()
+
+    def test_null_origin_still_rejects_wrong_code(self):
+        with patch("connect_altegio.authorize") as auth:
+            result = self.request("POST", "/connect", self.form("wrong"), Origin="null", **{"Content-Type": "application/x-www-form-urlencoded"})
+            self.assertEqual(result[0], 400)
+            auth.assert_not_called()
+
+    def test_null_origin_with_valid_code_connects(self):
+        with patch("connect_altegio.authorize", return_value="user-test-token") as auth:
+            result = self.request("POST", "/connect", self.form(), Origin="null", **{"Content-Type": "application/x-www-form-urlencoded"})
+            self.assertEqual(result[0], 303)
+            auth.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
