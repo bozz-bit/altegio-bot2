@@ -6,6 +6,7 @@
 Базовый адрес: https://api.alteg.io/api/v1
 """
 import os
+import asyncio
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
@@ -191,9 +192,10 @@ class Altegio:
         return " ".join(name.casefold().replace("ё", "е").split()) == "лист ожидания"
 
     async def working_masters(self, day: date) -> dict[int, str]:
-        members = await self.team_members()
-        payload = await self._request("GET", f"/locations/{self.location_id}/team_members/schedule",
-                                      params={"start_date": day.isoformat(), "end_date": day.isoformat()})
+        members, payload = await asyncio.gather(
+            self.team_members(),
+            self._request("GET", f"/locations/{self.location_id}/team_members/schedule",
+                          params={"start_date": day.isoformat(), "end_date": day.isoformat()}))
         try:
             if not isinstance(payload["data"], list):
                 raise ValueError
@@ -217,8 +219,10 @@ class Altegio:
             raise AltegioError("Не удалось проверить рабочие колонки за день. Список клиентов не расширяю.") from None
 
     async def list_confirmed_appointments(self, day: date) -> list[Appointment]:
-        masters = await self.working_masters(day)
-        return [a for a in await self.list_appointments(day)
+        # Независимые чтения выполняются одновременно; ошибка любого чтения
+        # по-прежнему запрещает возврат непроверенного/расширенного списка.
+        masters, appointments = await asyncio.gather(self.working_masters(day), self.list_appointments(day))
+        return [a for a in appointments
                 if a.attendance == 2 and (not masters or a.team_member_id in masters)]
 
     async def validate_actionable(self, expected: Appointment) -> Appointment:

@@ -1,5 +1,6 @@
 """Фильтр рабочих колонок и приоритет следующего мастера, без реального API."""
 import unittest
+import asyncio
 from dataclasses import replace
 from datetime import datetime
 from unittest.mock import AsyncMock, patch
@@ -41,7 +42,30 @@ class ScheduleTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(alt, "working_masters", new=AsyncMock(side_effect=AltegioError("Недоступно"))), patch.object(alt, "list_appointments", new=AsyncMock()) as read:
             with self.assertRaises(AltegioError):
                 await alt.list_confirmed_appointments(DAY)
-            read.assert_not_awaited()
+            # Чтение записей может начаться параллельно, но результат не выдаётся.
+            read.assert_awaited_once()
+
+    async def test_day_reads_start_together_instead_of_waiting_for_each_other(self):
+        alt = Altegio(LOCATION)
+        started = {name: asyncio.Event() for name in ("members", "schedule", "appointments")}
+
+        async def read(name, result):
+            started[name].set()
+            await asyncio.gather(*(event.wait() for event in started.values()))
+            return result
+
+        async def members():
+            return await read("members", {30: "Анастасия"})
+
+        async def schedule(*args, **kwargs):
+            return await read("schedule", {"data": [{"staff_id": 30, "date": DAY.isoformat(), "slots": [{"from": "09:00", "to": "22:00"}]}]})
+
+        async def appointments(day):
+            return await read("appointments", [appointment()])
+
+        with patch.object(alt, "team_members", new=members), patch.object(alt, "_request", new=schedule), patch.object(alt, "list_appointments", new=appointments):
+            result = await asyncio.wait_for(alt.list_confirmed_appointments(DAY), timeout=2)
+        self.assertEqual([row.id for row in result], [appointment().id])
 
     async def test_stale_status_and_waiting_column_cannot_be_processed(self):
         alt, expected = Altegio(LOCATION), appointment()
