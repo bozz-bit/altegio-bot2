@@ -21,7 +21,7 @@ from report_parser import ReportInputError, parse_report, report_messages  # noq
 from clarifications import questions_for_user  # noqa: E402
 from rules import build_plan  # noqa: E402
 from storage import Store  # noqa: E402
-from locations import LOCATIONS, LOCATION_IDS, PAGE_COUNT, PAGE_SIZE, short_title  # noqa: E402
+from locations import LOCATIONS, LOCATION_IDS, PAGE_COUNT, short_title  # noqa: E402
 from appointment_menu import keyboard as appointments_keyboard, card as appointment_card  # noqa: E402
 from visit_flow import bind_report, is_no_show_command, match_report  # noqa: E402
 
@@ -41,22 +41,33 @@ MAIN_MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=CHOOSE_LOCATION),
 def locations_keyboard(owner: int, chat: int, page: int = 0):
     if page < 0 or page >= PAGE_COUNT:
         raise ValueError("Нет такой страницы филиалов.")
-    rows = [[InlineKeyboardButton(text=short_title(location), callback_data=f"branch:{owner}:{chat}:{location}")]
-            for location in LOCATION_IDS[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]]
-    navigation = []
-    if page:
-        navigation.append(InlineKeyboardButton(text="⬅ Назад", callback_data=f"branches:{owner}:{chat}:{page - 1}"))
-    if page + 1 < PAGE_COUNT:
-        navigation.append(InlineKeyboardButton(text="Далее ➡", callback_data=f"branches:{owner}:{chat}:{page + 1}"))
-    if navigation:
-        rows.append(navigation)
+    selected = store.get_location(owner, chat)
+    ordered = sorted(LOCATION_IDS, key=lambda location: location != selected)
+    rows, pair = [], []
+    for location in ordered:
+        title = short_title(location)
+        button = InlineKeyboardButton(text=("✅ " if location == selected else "") + title,
+                                      callback_data=f"branch:{owner}:{chat}:{location}")
+        # Длинные адреса оставляем в полную ширину, короткие названия — по два.
+        if len(title) > 30 or location == selected:
+            if pair:
+                rows.append(pair)
+                pair = []
+            rows.append([button])
+        else:
+            pair.append(button)
+            if len(pair) == 2:
+                rows.append(pair)
+                pair = []
+    if pair:
+        rows.append(pair)
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def locations_prompt(owner: int, chat: int, page: int = 0):
     selected = store.get_location(owner, chat)
     prefix = f"Сейчас выбран: {short_title(selected)}.\n" if selected in LOCATIONS else ""
-    return prefix + f"Выберите филиал для отчётов. Страница {page + 1} из {PAGE_COUNT}."
+    return prefix + "Выберите филиал для отчётов. Все филиалы ниже — прокрутите список."
 
 
 async def show_locations(message: Message):
@@ -80,6 +91,10 @@ async def reply_chunks(message, text: str):
 @dp.message(CommandStart())
 async def start(m: Message):
     if not allowed(m.from_user):
+        return
+    selected = store.get_location(m.from_user.id, m.chat.id)
+    if selected in LOCATIONS:
+        await m.answer(f"Выбран филиал: {short_title(selected)}.\nПришлите отчёт с именем клиента — запись найду сам. Для другого филиала нажмите «Выбрать филиал».", reply_markup=MAIN_MENU)
         return
     await m.answer("Выберите филиал, затем пришлите отчёт по одному клиенту. На уточнения можно отвечать коротко — отчёт запомню. Для другого клиента нажмите «Новый отчёт».", reply_markup=MAIN_MENU)
     await show_locations(m)

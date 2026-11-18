@@ -71,6 +71,28 @@ class LocationTests(unittest.IsolatedAsyncioTestCase):
             parse.assert_not_awaited()
         self.assertIn("Сначала выберите филиал", Message.answer.call_args_list[0].args[0])
 
+    async def test_saved_branch_start_does_not_reopen_selection(self):
+        self.store.set_location(OWNER, CHAT, FIRST)
+        with patch.object(bot, "show_locations", new=AsyncMock()) as menu:
+            await bot.start(message())
+        menu.assert_not_awaited()
+        Message.answer.assert_awaited_once()
+        self.assertIn("Пришлите отчёт с именем", Message.answer.await_args.args[0])
+
+    async def test_first_start_still_offers_branch_selection(self):
+        with patch.object(bot, "show_locations", new=AsyncMock()) as menu:
+            await bot.start(message())
+        menu.assert_awaited_once()
+
+    async def test_all_branches_are_visible_and_selected_is_first(self):
+        self.store.set_location(OWNER, CHAT, SECOND)
+        rows = bot.locations_keyboard(OWNER, CHAT).inline_keyboard
+        buttons = [button for row in rows for button in row]
+        self.assertEqual(len(buttons), len(LOCATIONS))
+        self.assertTrue(all(button.callback_data.startswith("branch:") for button in buttons))
+        self.assertEqual(buttons[0].callback_data, f"branch:{OWNER}:{CHAT}:{SECOND}")
+        self.assertNotIn("Страница", bot.locations_prompt(OWNER, CHAT))
+
     async def test_selection_saved_and_changes_cancel_pending_plans(self):
         self.store.set_location(OWNER, CHAT, FIRST)
         key = self.store.put(OWNER, CHAT, "отчёт", build_plan(SYMBAT, TODAY, FIRST), TODAY)

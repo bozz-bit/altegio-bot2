@@ -25,5 +25,6 @@ def short_title(location_id):
 
 
 LOCATION_IDS = sorted(LOCATIONS, key=lambda key: short_title(key).casefold())
-PAGE_SIZE = 8
-PAGE_COUNT = (len(LOCATION_IDS) + PAGE_SIZE - 1) // PAGE_SIZE
+# Единый список: прокрутка Telegram не требует запросов «Далее/Назад».
+PAGE_SIZE = len(LOCATION_IDS)
+PAGE_COUNT = 1
