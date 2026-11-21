@@ -3,6 +3,7 @@ import asyncio
 import logging
 import os
 import json
+import hashlib
 from datetime import date, datetime, timedelta
 from dataclasses import asdict
 from zoneinfo import ZoneInfo
@@ -24,6 +25,8 @@ from storage import Store  # noqa: E402
 from locations import LOCATIONS, LOCATION_IDS, PAGE_COUNT, short_title  # noqa: E402
 from appointment_menu import keyboard as appointments_keyboard, card as appointment_card  # noqa: E402
 from visit_flow import bind_report, is_no_show_command, match_report  # noqa: E402
+from learning import memory_context, save_learning  # noqa: E402
+from loyalty_view import is_loyalty_request, read_loyalty  # noqa: E402
 
 ALLOWED = {int(x.strip()) for x in os.getenv("ALLOWED_USER_IDS", "").split(",") if x.strip()}
 LOCAL_TZ = ZoneInfo(os.getenv("BUSINESS_TIMEZONE", "Asia/Qyzylorda"))
@@ -35,7 +38,8 @@ locks = {}
 CHOOSE_LOCATION = "🏥 Выбрать филиал"
 NEW_REPORT = "📝 Новый отчёт"
 APPOINTMENTS = "📋 Записи за день"
-MAIN_MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=CHOOSE_LOCATION), KeyboardButton(text=APPOINTMENTS)], [KeyboardButton(text=NEW_REPORT)]], resize_keyboard=True)
+MEMORY = "🧠 Память"
+MAIN_MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=CHOOSE_LOCATION), KeyboardButton(text=APPOINTMENTS)], [KeyboardButton(text=NEW_REPORT), KeyboardButton(text=MEMORY)]], resize_keyboard=True)
 
 
 def locations_keyboard(owner: int, chat: int, page: int = 0):
@@ -117,6 +121,68 @@ async def new_report(m: Message):
         store.invalidate(m.from_user.id, m.chat.id)
         store.clear_selected_appointment(m.from_user.id, m.chat.id)
         await m.answer("Начнём новый отчёт. Пришлите данные по одному клиенту.", reply_markup=MAIN_MENU)
+
+
+async def show_memory(message, owner):
+    location = store.get_location(owner, message.chat.id)
+    if location not in LOCATIONS:
+        await message.answer("Сначала выберите филиал.", reply_markup=MAIN_MENU)
+        return
+    records = store.memories(owner, location, limit=15)
+    if not records:
+        await message.answer(f"Память для филиала {short_title(location)} пока пуста. Общие пояснения в ответах на вопросы будут запоминаться автоматически; разовые данные клиента — нет.", reply_markup=MAIN_MENU)
+        return
+    key = store.put_context(owner, message.chat.id, location, "memory", {"ids": [row["id"] for row in records]}, ttl=600)
+    text = f"Память: {short_title(location)}. Последние правила:\n" + "\n".join(f"{index}. «{row['trigger']}»: {row['rule']}" for index, row in enumerate(records, 1))
+    text += "\nПамять сохраняется между отчётами и перезапусками. Очистить свои правила этого филиала: /forget all."
+    if len(text) > 3500:
+        await reply_chunks(message, text)
+        text = "Удалить отдельное правило:"
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"Удалить: {row['trigger']}"[:60], callback_data=f"forget:{key}:{row['id']}")] for row in records])
+    await message.answer(text, reply_markup=keyboard)
+
+
+@dp.message(Command("memory"))
+@dp.message(F.text == MEMORY)
+async def memory_command(m: Message):
+    if allowed(m.from_user):
+        await show_memory(m, m.from_user.id)
+
+
+@dp.message(Command("forget"))
+async def forget_command(m: Message):
+    if not allowed(m.from_user):
+        return
+    location = store.get_location(m.from_user.id, m.chat.id)
+    value = (m.text or "").partition(" ")[2].strip().casefold()
+    if location not in LOCATIONS or (value != "all" and not value.isdigit()):
+        await m.answer("Откройте «Память» для удаления правила. Очистить свои правила выбранного филиала: /forget all.")
+        return
+    async with locks.setdefault((m.from_user.id, m.chat.id), asyncio.Lock()):
+        count = store.forget(m.from_user.id, location, None if value == "all" else int(value))
+    await m.answer(f"Удалено правил: {count}.", reply_markup=MAIN_MENU)
+
+
+@dp.callback_query(F.data.startswith("forget:"))
+async def forget_button(c: CallbackQuery):
+    if not allowed(c.from_user) or not isinstance(c.message, Message):
+        await c.answer("Действие недоступно.", show_alert=True)
+        return
+    await c.answer()
+    owner, chat = c.from_user.id, c.message.chat.id
+    async with locks.setdefault((owner, chat), asyncio.Lock()):
+        try:
+            _, key, identity = c.data.split(":")
+            identity = int(identity)
+            location = store.get_location(owner, chat)
+            body = store.context(key, owner, chat, location, "memory")
+            if not body or identity not in body["ids"]:
+                raise ValueError
+            store.forget(owner, location, identity)
+            await c.message.edit_reply_markup(reply_markup=None)
+            await show_memory(c.message, owner)
+        except (ValueError, TypeError):
+            await c.message.answer("Меню памяти устарело. Откройте «Память» заново.")
 
 
 @dp.callback_query(F.data.startswith(("branch:", "branches:")))
@@ -300,11 +366,41 @@ async def handle_report(m: Message):
         return
     store.invalidate_no_show(m.from_user.id, m.chat.id)
     history = store.get_draft(m.from_user.id, m.chat.id, location_id, today) or []
+    if is_loyalty_request(m.text):
+        if appointment is None:
+            await m.answer("Сначала пришлите отчёт с именем клиента или выберите его запись. После этого смогу проверить лояльность в Altegio.")
+            return
+        try:
+            snapshot = await read_loyalty(Altegio(location_id=location_id), appointment)
+        except AltegioError as exc:
+            await m.answer("Проверка Altegio: " + str(exc))
+            return
+        except Exception as exc:
+            logging.warning("Loyalty read failed: %s", type(exc).__name__)
+            await m.answer("Не удалось получить лояльность из Altegio. Повторите проверку позже. Ничего не изменено.")
+            return
+        if history:
+            try:
+                updated_history = report_messages(m.text, history)
+            except ReportInputError as exc:
+                await m.answer(str(exc), reply_markup=MAIN_MENU)
+                return
+            store.save_draft(m.from_user.id, m.chat.id, location_id,
+                             updated_history + [{"role": "assistant", "content": snapshot}], today)
+            store.learn(m.from_user.id, location_id, "лояльность", "Просьба посмотреть лояльность означает проверку фактических остатков в Altegio, а не запрос сумм у пользователя.",
+                        "lookup_preference", hashlib.sha256(m.text.encode()).hexdigest())
+        await reply_chunks(m, snapshot)
+        return
     try:
         messages = report_messages(m.text, history)
         # Имя из предыдущей карточки не должно попадать в новый отчёт через ИИ.
         # Недостающие данные текущей записи подставляются кодом после поиска.
-        parsed = await parse_report(m.text, history=history)
+        memories = memory_context(store, m.from_user.id, location_id, m.text, history)
+        parsed = await parse_report(m.text, history=history, memories=memories)
+        learned = save_learning(store, m.from_user.id, location_id, parsed, m.text, history,
+                                names=[appointment.client_name, appointment.team_member_name] if appointment else [])
+        if learned:
+            await m.answer(f"🧠 Запомнил новых уточнений: {learned}. Их можно посмотреть и удалить кнопкой «Память».")
         if appointment and ((parsed.get("client") and not same_name(parsed["client"], appointment.client_name))
                             or (parsed.get("time") and datetime.strptime(parsed["time"], "%H:%M").strftime("%H:%M") != appointment.dt.strftime("%H:%M"))):
             store.clear_selected_appointment(m.from_user.id, m.chat.id)
@@ -327,6 +423,20 @@ async def handle_report(m: Message):
     except Exception as exc:
         logging.warning("Report parsing stopped: %s", type(exc).__name__)
         await m.answer("Не удалось разобрать сообщение. Ничего не выполнено. Повторите его чуть позже; предыдущие уточнения сохранены. Чтобы начать заново, нажмите «Новый отчёт».", reply_markup=MAIN_MENU)
+        return
+    if plan.unsupported_operation:
+        text = "Этот отчёт требует оформления или оплаты покупки нового абонемента. Эта операция ещё не подключена. Обычное списание посещения — отдельный уже работающий сценарий. Визит и оплаты не изменены."
+        if appointment:
+            try:
+                snapshot = await read_loyalty(Altegio(location_id=location_id), appointment)
+                text += "\n\n" + snapshot
+            except AltegioError as exc:
+                text += "\nПроверка Altegio: " + str(exc)
+            except Exception as exc:
+                logging.warning("Loyalty read failed: %s", type(exc).__name__)
+                text += "\nНе удалось получить лояльность из Altegio."
+        store.save_draft(m.from_user.id, m.chat.id, location_id, messages + [{"role": "assistant", "content": text}], today)
+        await reply_chunks(m, text)
         return
     if plan.questions:
         questions = questions_for_user(plan)

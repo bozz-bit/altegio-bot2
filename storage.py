@@ -48,6 +48,11 @@ class Store:
                 owner INTEGER, chat INTEGER, location INTEGER, body TEXT, expires REAL,
                 PRIMARY KEY(owner,chat)
             );
+            CREATE TABLE IF NOT EXISTS learned_rules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER, location INTEGER,
+                trigger TEXT, rule TEXT, kind TEXT, evidence_hash TEXT, updated REAL,
+                UNIQUE(owner, location, trigger)
+            );
         """)
 
     def invalidate(self, owner: int, chat: int):
@@ -83,6 +88,24 @@ class Store:
     def clear_draft(self, owner: int, chat: int):
         with self.db:
             self.db.execute("DELETE FROM drafts WHERE owner=? AND chat=?", (owner, chat))
+
+    def learn(self, owner: int, location: int, trigger: str, rule: str, kind: str, evidence_hash: str):
+        with self.db:
+            existing = self.db.execute("SELECT rule FROM learned_rules WHERE owner=? AND location=? AND trigger=?", (owner, location, trigger)).fetchone()
+            self.db.execute("INSERT INTO learned_rules(owner,location,trigger,rule,kind,evidence_hash,updated) VALUES (?,?,?,?,?,?,?) "
+                            "ON CONFLICT(owner,location,trigger) DO UPDATE SET rule=excluded.rule,kind=excluded.kind,evidence_hash=excluded.evidence_hash,updated=excluded.updated",
+                            (owner, location, trigger, rule, kind, evidence_hash, time.time()))
+        return existing is None or existing[0] != rule
+
+    def memories(self, owner: int, location: int, limit=100):
+        rows = self.db.execute("SELECT id,trigger,rule,kind FROM learned_rules WHERE owner=? AND location=? ORDER BY updated DESC,id DESC LIMIT ?", (owner, location, limit)).fetchall()
+        return [dict(zip(("id", "trigger", "rule", "kind"), row)) for row in rows]
+
+    def forget(self, owner: int, location: int, identity: int | None = None):
+        with self.db:
+            if identity is None:
+                return self.db.execute("DELETE FROM learned_rules WHERE owner=? AND location=?", (owner, location)).rowcount
+            return self.db.execute("DELETE FROM learned_rules WHERE owner=? AND location=? AND id=?", (owner, location, identity)).rowcount
 
     def put_context(self, owner: int, chat: int, location: int, kind: str, body: dict, ttl: int = 900) -> str:
         key = uuid.uuid4().hex

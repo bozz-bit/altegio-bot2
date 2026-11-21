@@ -48,6 +48,7 @@ class Plan:
     execution_quote: dict | None = None
     reported_debt: int | None = None
     reported_prepayment: int | None = None
+    unsupported_operation: str | None = None
 
 
 def money(n: int) -> str:
@@ -87,6 +88,9 @@ def build_plan(p: dict, today: date, location_id: int = 785553) -> Plan:
     plan.client = r.client.strip() if r.client else ""
     plan.reported_services = [service.model_dump() for service in r.main_services]
     plan.reported_debt, plan.reported_prepayment = r.debt, r.prepayment_left
+    if r.membership_purchase:
+        plan.unsupported_operation = "membership_purchase"
+        return plan
     plan.time = norm_time(r.time) if r.time else ""
     q = plan.questions
     q.extend(russian_questions(r.questions))

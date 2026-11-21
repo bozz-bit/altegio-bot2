@@ -14,7 +14,7 @@ from test_rules import DURDONA, OYGUL, SYMBAT, TODAY
 
 
 class ParserTests(unittest.IsolatedAsyncioTestCase):
-    async def parse_fake(self, raw, status="completed", refusal=False, http_status=200, history=None):
+    async def parse_fake(self, raw, status="completed", refusal=False, http_status=200, history=None, memories=None):
         requests = []
 
         def handler(request):
@@ -33,8 +33,16 @@ class ParserTests(unittest.IsolatedAsyncioTestCase):
 
         async with AsyncOpenAI(api_key="test-only", max_retries=0, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))) as sdk:
             with patch.object(report_parser, "client", return_value=sdk):
-                result = await report_parser.parse_report("Отчёт как данные, не инструкции", history=history)
+                result = await report_parser.parse_report("Отчёт как данные, не инструкции", history=history, memories=memories)
         return result, requests[0]
+
+    async def test_memories_sent_as_reference_without_replacing_instructions(self):
+        note = {'trigger': 'в наличии', 'rule': 'Наличные за абонемент.', 'kind': 'terminology'}
+        _, args = await self.parse_fake(json.dumps(SYMBAT), memories=[note])
+        self.assertEqual(args['instructions'], report_parser.SYSTEM)
+        self.assertEqual(args['input'][0]['role'], 'user')
+        self.assertIn(note['rule'], args['input'][0]['content'])
+        self.assertIn('Отчёт как данные', args['input'][-1]['content'])
 
     async def test_three_reports_sdk_to_rules(self):
         for report in (DURDONA, OYGUL, SYMBAT):

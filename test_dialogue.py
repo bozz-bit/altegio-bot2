@@ -63,6 +63,43 @@ class DialogueTests(unittest.IsolatedAsyncioTestCase):
             await bot.handle_report(m)
         return m
 
+    async def test_general_answer_is_saved_and_used_on_next_report(self):
+        from test_learning import ANSWER, HISTORY, NOTE
+        self.store.save_draft(OWNER, CHAT, FIRST, HISTORY, TODAY)
+        parsed = dict(SYMBAT, learning_notes=[NOTE])
+        with patch.object(bot, 'parse_report', new=AsyncMock(return_value=parsed)) as parse:
+            await bot.handle_report(message().model_copy(update={'text': ANSWER}))
+            self.assertEqual(parse.await_count, 1)
+        self.assertEqual(len(self.store.memories(OWNER, FIRST)), 1)
+        await bot.new_report(message())
+        with patch.object(bot, 'parse_report', new=AsyncMock(return_value=SYMBAT)) as parse:
+            await bot.handle_report(message())
+            self.assertEqual(parse.await_args.kwargs['memories'][0]['rule'], NOTE['rule'])
+
+    async def test_new_membership_does_not_offer_ordinary_visit_confirmation(self):
+        with patch.object(bot, 'parse_report', new=AsyncMock(return_value=dict(SYMBAT, membership_purchase=True))), \
+             patch.object(bot, 'execute', new=AsyncMock()) as run:
+            await bot.handle_report(message())
+        run.assert_not_awaited()
+        bot.prepare_plan.assert_not_awaited()
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM plans').fetchone()[0], 0)
+        self.assertTrue(any('ещё не подключена' in str(call) for call in Message.answer.await_args_list))
+
+    async def test_loyalty_command_reads_backend_without_model_or_execution(self):
+        from dataclasses import asdict
+        from altegio import Appointment
+        selected = Appointment(id=1, client_id=2, client_name='Клиент', phone='', team_member_id=3,
+                               service_id=4, service_title='Услуга', location_id=FIRST,
+                               starts_at='2026-11-21T10:00:00', attendance=2)
+        self.store.select_appointment(OWNER, CHAT, FIRST, asdict(selected))
+        with patch.object(bot, 'parse_report', new=AsyncMock()) as parse, \
+             patch.object(bot, 'read_loyalty', new=AsyncMock(return_value='Остаток сертификата: 200000')) as read, \
+             patch.object(bot, 'execute', new=AsyncMock()) as run:
+            await bot.handle_report(message().model_copy(update={'text': 'Посмотри в лояльности клиента'}))
+        read.assert_awaited_once()
+        parse.assert_not_awaited()
+        run.assert_not_awaited()
+
     async def test_short_answer_completes_original_report_without_execution(self):
         first = await self.ask_initial()
         history = self.store.get_draft(OWNER, CHAT, FIRST, TODAY)

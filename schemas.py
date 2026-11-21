@@ -31,6 +31,13 @@ class Payment(StrictModel):
     amount: Amount
 
 
+class LearningNote(StrictModel):
+    trigger: Annotated[str, Field(min_length=2, max_length=60)]
+    rule: Annotated[str, Field(min_length=12, max_length=300)]
+    evidence: Annotated[str, Field(min_length=12, max_length=500)]
+    kind: Literal["terminology", "format", "lookup_preference"]
+
+
 class Report(StrictModel):
     client: Text | None
     time: Annotated[str, Field(pattern=r"^(?:[01]?\d|2[0-3]):[0-5]\d$")] | None
@@ -47,4 +54,6 @@ class Report(StrictModel):
     total: Amount | None
     debt: Amount | None = None
     prepayment_left: Amount | None = None
+    membership_purchase: bool = False
+    learning_notes: Annotated[list[LearningNote], Field(max_length=3)] = Field(default_factory=list)
     questions: Annotated[list[Text], Field(max_length=20, description="Уточняющие вопросы косметологу только на русском языке. Если всё понятно — пустой список.")]
