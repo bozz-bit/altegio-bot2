@@ -55,5 +55,10 @@ class Report(StrictModel):
     debt: Amount | None = None
     prepayment_left: Amount | None = None
     membership_purchase: bool = False
+    membership_type_name: Text | None = None
+    membership_total_visits: Annotated[int, Field(ge=1, le=1000)] | None = None
+    membership_session: Annotated[int, Field(ge=1, le=1000)] | None = None
+    membership_price: Amount | None = None
+    certificate_used: Amount | None = None
     learning_notes: Annotated[list[LearningNote], Field(max_length=3)] = Field(default_factory=list)
     questions: Annotated[list[Text], Field(max_length=20, description="Уточняющие вопросы косметологу только на русском языке. Если всё понятно — пустой список.")]

@@ -60,9 +60,9 @@ class LoyaltyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(display_amount('200.50'), '200.5')
         self.assertEqual(display_amount(None), 'не указана')
 
-    def test_new_membership_is_explicitly_unsupported_before_any_actions(self):
+    def test_incomplete_membership_purchase_needs_fields_before_any_actions(self):
         plan = build_plan(dict(SYMBAT, membership_purchase=True), TODAY)
-        self.assertEqual(plan.unsupported_operation, 'membership_purchase')
+        self.assertIsNone(plan.unsupported_operation)
         self.assertFalse(plan.steps)
-        self.assertFalse(plan.questions)
+        self.assertTrue(plan.questions)
         self.assertIsNone(build_plan(SYMBAT, TODAY).unsupported_operation)

@@ -6,7 +6,8 @@ from altegio import Altegio, AltegioError, Appointment, same_name
 from rules import Plan
 from storage import Store
 
-KINDS = {"set_promo", "pay_deposit", "pay_account", "pay_membership", "create_certificate", "mark_attended", "create_next"}
+KINDS = {"set_promo", "pay_deposit", "pay_account", "pay_membership", "create_certificate", "mark_attended", "create_next",
+         "create_membership_document", "sell_membership", "pay_purchase_certificate", "pay_purchase_account"}
 
 
 async def prepare_plan(plan: Plan, alt: Altegio) -> list[str]:
@@ -30,6 +31,9 @@ async def prepare_plan(plan: Plan, alt: Altegio) -> list[str]:
         if len(memberships) == 1:
             payment = memberships[0]
             next_step.text = next_step.text.replace("{balance}", f"{payment['before'] - 1}/{payment['total']}")
+        if prepared.quote.get("purchase"):
+            purchase = prepared.quote["purchase"]
+            next_step.text = next_step.text.replace("{balance}", f"{purchase['total'] - 1}/{purchase['total']}")
     return prepared.summary
 
 
@@ -67,13 +71,26 @@ async def execute(plan: Plan, alt: Altegio, store: Store) -> str:
             alt.last_result = None
             store.event(alt.location_id, appt.id, number, step.kind, "started")
             args, text = step.args, step.text
-            if step.kind == "set_promo":
+            if step.kind in {"create_membership_document", "sell_membership", "pay_purchase_certificate", "pay_purchase_account"}:
+                from membership_purchase import document, sell, pay
+                if not plan.membership_purchase:
+                    raise AltegioError("Не подготовлен сценарий покупки абонемента.")
+                if step.kind == "create_membership_document":
+                    await document(alt, appt)
+                elif step.kind == "sell_membership":
+                    await sell(alt, appt)
+                else:
+                    await pay(alt, appt, certificate=step.kind == "pay_purchase_certificate", args=args)
+            elif step.kind == "set_promo":
                 await alt.set_promo_prices(appt, args["price"])
             elif step.kind == "pay_deposit":
                 await alt.pay_with_deposit(appt, args["amount"])
             elif step.kind == "pay_account":
                 await alt.pay_with_account(appt, args["method"], args["amount"])
             elif step.kind == "pay_membership":
+                if plan.membership_purchase:
+                    from membership_purchase import prepare_redemption
+                    await prepare_redemption(alt, appt)
                 balance = await alt.pay_with_membership(appt)
                 if not isinstance(balance, str) or not re.fullmatch(r"\d+/\d+", balance):
                     raise ValueError("API не вернул остаток абонемента.")
@@ -92,6 +109,11 @@ async def execute(plan: Plan, alt: Altegio, store: Store) -> str:
             done.append("✅ " + text)
         store.finish(alt.location_id, appt.id, "done")
     except Exception as exc:
+        if alt.last_result:
+            try:
+                store.result(alt.location_id, appt.id, number, alt.last_result)
+            except Exception:
+                logging.warning("Could not persist partial step result")
         logging.warning("Execution stopped on %s: %s%s", step.kind, type(exc).__name__, f": {exc}" if isinstance(exc, AltegioError) else "")
         store.finish(alt.location_id, appt.id, "needs_review")
         done.append(f"❌ Остановился на шаге {number}: {step.text}")

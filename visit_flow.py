@@ -75,6 +75,6 @@ def bind_report(parsed: dict, appointment: Appointment) -> dict:
         questions.append("Дата отчёта отличается от выбранной записи. Выберите правильный день.")
     else:
         result["report_date"] = actual_date
-    if not result.get("membership_visit") and not result.get("main_services") and appointment.services and all(s["price"] is not None for s in appointment.services):
+    if not result.get("membership_purchase") and not result.get("membership_visit") and not result.get("main_services") and appointment.services and all(s["price"] is not None for s in appointment.services):
         result["main_services"] = appointment_context(appointment)["main_services"]
     return result

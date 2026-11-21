@@ -84,7 +84,16 @@ class DialogueTests(unittest.IsolatedAsyncioTestCase):
         run.assert_not_awaited()
         bot.prepare_plan.assert_not_awaited()
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM plans').fetchone()[0], 0)
-        self.assertTrue(any('пока не подключено' in str(call) for call in Message.answer.await_args_list))
+        self.assertTrue(any('Укажите комплекс' in str(call) for call in Message.answer.await_args_list))
+
+    async def test_price_list_uses_selected_branch_without_parsing_report(self):
+        from unittest.mock import AsyncMock
+        with patch('membership_purchase.catalog', new=AsyncMock(return_value=[{'title': 'Комплекс 6 х9', 'cost': 7421400}])) as catalog, \
+             patch.object(bot, 'parse_report', new=AsyncMock()) as parse:
+            await bot.prices_command(message().model_copy(update={'text': '/prices 6'}))
+        self.assertEqual(catalog.await_args.args[0].location_id, FIRST)
+        parse.assert_not_awaited()
+        self.assertTrue(any('7 421 400' in str(call) for call in Message.answer.await_args_list))
 
     async def test_loyalty_command_reads_backend_without_model_or_execution(self):
         from dataclasses import asdict

@@ -1,0 +1,329 @@
+"""Новый абонемент: отдельная продажа, детализированные оплаты, затем первый сеанс.
+
+Все запросы до подтверждения — GET. Неизвестный результат POST не повторяется.
+Коды лояльности живут только в оперативном контексте, не в плане или журнале.
+"""
+import asyncio
+import copy
+import re
+from datetime import datetime
+from zoneinfo import ZoneInfo
+import os
+
+from loyalty_data import client_loyalty
+from financial_context import item_debt
+from visit_closing import digest, due, fail, integer, normalized, state_fingerprint
+
+
+def title_key(value):
+    return re.sub(r"^(?:абонемент|абнемент)\s+", "", normalized(value))
+
+
+def matches_type(kind, title, total):
+    name, wanted = title_key(kind.get("title", "")), title_key(title)
+    return (name == wanted or bool(re.match(re.escape(wanted) + r"\s+[хx×]\s*" + str(total) + r"\b", name))) and kind.get("united_balance_services_count") == total
+
+
+def certificate_valid(card):
+    now = datetime.now(ZoneInfo(os.getenv("BUSINESS_TIMEZONE", "Asia/Qyzylorda"))).replace(tzinfo=None)
+    expiration = card.get("expiration_date")
+    status = card.get("status") or {}
+    return (integer(card.get("balance")) > 0 and
+            (status.get("slug") == "active" or status.get("id", card.get("status_id")) == 2) and
+            (not expiration or datetime.fromisoformat(expiration).replace(tzinfo=None) > now) and
+            (card.get("type") or {}).get("item_type_id") in (0, 2, 4))
+
+
+def loyalty_stamp(data):
+    # Не сохраняем контакты, номера сертификатов и свободный текст карточек.
+    return digest({key: sorted(rows, key=lambda row: row["id"]) for key, rows in data.items() if key in ("abonements", "certificates")})
+
+
+async def catalog(alt):
+    kinds = []
+    for page in range(1, 101):
+        rows = (await alt._request("GET", f"/locations/{alt.location_id}/loyalty/membership_types/search",
+                                   params={"page": page, "page_size": 100}))["data"]
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            fail("Не удалось прочитать прайс абонементов Altegio.")
+        kinds.extend(rows)
+        if len(rows) < 100:
+            break
+    else:
+        fail("Прайс абонементов загружен не полностью.")
+    if len({integer(k.get('id'), positive=True) for k in kinds}) != len(kinds):
+        fail("Прайс абонементов содержит повторяющиеся позиции.")
+    return kinds
+
+
+async def products_catalog(alt):
+    products = []
+    for page in range(1, 101):
+        rows = (await alt._request("GET", f"/locations/{alt.location_id}/products", params={"page": page, "count": 100}))["data"]
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            fail("Не удалось загрузить товары абонементов.")
+        products.extend(rows)
+        if len(rows) < 100:
+            break
+    else:
+        fail("Каталог товаров загружен не полностью.")
+    if len({integer(p.get('good_id'), positive=True) for p in products}) != len(products):
+        fail("Каталог товаров содержит повторяющиеся позиции.")
+    return products
+
+
+async def purchase_offer(alt, appt, spec, loyalty):
+    kinds, products, storages, accounts = await asyncio.gather(
+        catalog(alt), products_catalog(alt),
+        alt._request("GET", f"/storages/{alt.location_id}"), alt._request("GET", f"/accounts/{alt.location_id}"))
+    if any(not isinstance(result.get("data"), list) for result in (storages, accounts)):
+        fail("Не получены товары, склад или кассы для продажи абонемента.")
+    stores = [row for row in storages["data"] if row.get("for_sale") == 1]
+    if len(stores) != 1:
+        fail("Для продажи нужен единственный склад товаров. Уточните склад в настройках филиала.")
+    valid_cards = [card for card in loyalty["certificates"] if certificate_valid(card)]
+    cash_total = sum(integer(row["amount"], positive=True) for row in spec["payments"])
+    offers = []
+    for kind in kinds:
+        if not matches_type(kind, spec["title"], spec["total"]):
+            continue
+        if kind.get("is_archived") or kind.get("is_united_balance") is not True or kind.get("is_united_balance_unlimited") is not False:
+            continue
+        price = integer(kind.get("cost"), positive=True)
+        if spec["price"] is not None and price != spec["price"]:
+            continue
+        goods = [row for row in products if str(row.get("loyalty_abonement_type_id")) == str(kind["id"])
+                 and not row.get("deleted") and not row.get("is_archived") and integer(row.get("cost")) == price]
+        if len(goods) != 1:
+            continue
+        gap = price - cash_total - spec["debt"]
+        if gap < 0 or (spec["certificate"] is not None and gap != spec["certificate"]):
+            continue
+        cards = [None] if gap == 0 else [card for card in valid_cards if integer(card["balance"]) == gap or
+                    (spec["certificate"] is not None and integer(card["balance"]) >= gap and (card.get("type") or {}).get("is_multi") is True)]
+        for card in cards:
+            offers.append((kind, goods[0], price, card, gap))
+    if len(offers) != 1:
+        fail("Не найден единственный абонемент из прайса, для которого цена = сегодняшняя оплата + сертификат + долг. Уточните название/число сеансов, цену или сумму сертификата; ничего не изменено.")
+    kind, product, price, card, gap = offers[0]
+    if any((row.get("type") or {}).get("id") == kind["id"] for row in loyalty["abonements"]):
+        fail("У клиента уже есть такой абонемент. Повторно продавать его нельзя: уточните, нужна ли доплата за существующий.")
+    detail = (await alt._request("GET", f"/chains/{integer(kind['salon_group_id'], positive=True)}/loyalty/membership_types/{kind['id']}"))["data"]
+    if not isinstance(detail, dict) or any(detail.get(key) != kind.get(key) for key in ("id", "cost", "is_united_balance", "is_united_balance_unlimited", "united_balance_services_count")) or detail.get("is_archived"):
+        fail("Прайс абонемента изменился во время проверки.")
+    if alt.location_id not in detail.get("attached_salon_ids", []):
+        fail("Абонемент не привязан к выбранному филиалу.")
+    links = (detail.get("balance_container") or {}).get("links", [])
+    services = {integer(row["service"]["id"], positive=True) for row in links if isinstance(row.get("service"), dict) and row["service"].get("is_category") is False}
+    if len(appt.services) != 1 or appt.services[0]["id"] not in services:
+        fail("Прайс не подтверждает покрытие текущей услуги новым абонементом. Нужна проверка услуги.")
+    payments = []
+    for payment in spec["payments"]:
+        slug = "cash" if payment["method"] == "cash" else "cashless"
+        choices = [row for row in accounts["data"] if row.get("type_slug") == slug and not row.get("is_acquiring")]
+        if len(choices) != 1:
+            fail("Не найдена единственная касса для оплаты покупки абонемента.")
+        payments.append({"amount": payment["amount"], "method": {"slug": "account", "account_id": integer(choices[0]["id"], positive=True)}, "cash": slug == "cash"})
+    if card and not str(card.get("number") or "").strip():
+        fail("Altegio не вернул код сертификата для детализированной оплаты.")
+    offer = {"type": kind["id"], "title": kind["title"], "product": integer(product.get("good_id"), positive=True),
+             "price": price, "total": spec["total"], "unit": integer(product.get("unit_id"), positive=True),
+             "storage": integer(stores[0]["id"], positive=True), "debt": spec["debt"],
+             "certificate": None if card is None else {"id": card["id"], "amount": gap, "before": integer(card["balance"])},
+             "payments": payments, "loyalty": loyalty_stamp(loyalty), "type_state": digest(detail)}
+    return offer, card
+
+
+async def prepare_purchase(alt, appt, plan, *, preview):
+    from visit_closing import VisitClosing
+    alt._purchase = None
+    # Общие проверки исходного визита и полной длительности следующего окна.
+    prepared = await VisitClosing.prepare_execution(alt, appt, plan, preview=True, _purchase_checks_only=True)
+    loyalty = await client_loyalty(alt, appt.client_id)
+    offer, card = await purchase_offer(alt, appt, plan.membership_purchase, loyalty)
+    if plan.reported_prepayment is not None:
+        after_balance = sum(integer(c["balance"]) for c in loyalty["certificates"] if certificate_valid(c)) - (offer["certificate"] or {}).get("amount", 0)
+        if after_balance != plan.reported_prepayment:
+            fail("Остаток сертификатов после покупки не совпадёт с предоплатой из отчёта.")
+    quote = dict(prepared.quote, version=3, purchase=offer)
+    if not preview and quote != plan.execution_quote:
+        fail("После подтверждения изменились цена, сертификат, касса, визит или следующее окно. Сформируйте новый план; ничего не изменено.")
+    prepared.quote = quote
+    prepared.summary = [f"Новый абонемент из прайса Altegio: {offer['title']}. Цена: {offer['price']:,}.".replace(",", " "),
+                        f"Сертификат в оплату покупки: {(offer['certificate'] or {}).get('amount', 0):,}.".replace(",", " "),
+                        f"Сегодня получено: {sum(p['amount'] for p in offer['payments']):,}. Долг после оплаты: {offer['debt']:,}.".replace(",", " "),
+                        f"После первого сеанса: ост {offer['total'] - 1}/{offer['total']}.", *prepared.summary]
+    alt._purchase = {"plan": plan, "appt": appt, "offer": offer, "card_number": str((card or {}).get("number") or ""),
+                     "base": copy.deepcopy(alt._closing), "prepared": prepared,
+                     "initial_loyalty": loyalty, "document": None, "item": None, "member": None,
+                     "sale": None, "paid_certificate": False, "paid_accounts": 0, "code": None}
+    return prepared
+
+
+def context(alt, appt):
+    ctx = getattr(alt, "_purchase", None)
+    if not ctx or ctx["appt"].id != appt.id or ctx["appt"].client_id != appt.client_id:
+        fail("Не подготовлена покупка абонемента для этого клиента.")
+    return ctx
+
+
+async def unchanged_visit(alt, ctx):
+    alt._closing = ctx["base"]
+    await alt._unchanged(allowed_attendance=(2,))
+
+
+async def document(alt, appt):
+    ctx = context(alt, appt)
+    if ctx["document"]:
+        fail("Документ продажи уже создан; повтор запрещён.")
+    await unchanged_visit(alt, ctx)
+    offer, _ = await purchase_offer(alt, appt, ctx["plan"].membership_purchase, await client_loyalty(alt, appt.client_id))
+    if offer != ctx["offer"]:
+        fail("Цена или остатки изменились непосредственно перед продажей. Ничего не создано.")
+    result = (await alt._request("GET", f"/loyalty/generate_code/{alt.location_id}/{offer['product']}"))["data"]
+    code = str(result.get("code") or "").strip() if isinstance(result, dict) else ""
+    if not code or len(code) > 200:
+        fail("Не удалось получить уникальный код нового абонемента.")
+    ctx["code"] = code
+    created = (await alt._request("POST", f"/storage_operations/documents/{alt.location_id}", json={
+        "type_id": 1, "storage_id": offer["storage"], "create_date": appt.dt.strftime("%Y-%m-%d %H:%M:%S"),
+        "comment": f"lalaser-membership-{alt.location_id}-{appt.id}"}))["data"]
+    identity = integer(created.get("id"), positive=True)
+    ctx["document"] = identity
+    alt.last_result = {"document": identity}
+    verified = (await alt._request("GET", f"/storage_operations/documents/{alt.location_id}/{identity}"))["data"]
+    if any(verified.get(key) != value for key, value in {"id": identity, "type_id": 1, "company_id": alt.location_id, "storage_id": offer["storage"]}.items()):
+        fail("Созданный документ продажи не подтверждён. Повтор запрещён.")
+
+
+async def validate_purchase_sale(alt, ctx):
+    sale = await alt._sale(ctx["document"])
+    items = sale["state"]["items"]
+    if len(items) != 1 or items[0].get("id") != ctx["item"] or items[0].get("good_id", items[0].get("product_id")) != ctx["offer"]["product"] or integer(items[0].get("cost_to_pay_total")) != ctx["offer"]["price"]:
+        fail("Состав или цена документа нового абонемента изменились.")
+    return sale
+
+
+async def sell(alt, appt):
+    ctx = context(alt, appt)
+    if not ctx["document"] or ctx["item"]:
+        fail("Нарушен порядок создания нового абонемента.")
+    await unchanged_visit(alt, ctx)
+    offer = ctx["offer"]
+    if loyalty_stamp(await client_loyalty(alt, appt.client_id)) != offer["loyalty"]:
+        fail("Лояльность клиента изменилась до продажи абонемента.")
+    created = (await alt._request("POST", f"/storage_operations/goods_transactions/{alt.location_id}", json={
+        "document_id": ctx["document"], "product_id": offer["product"], "amount": 1,
+        "cost_per_unit": offer["price"], "cost": offer["price"], "discount": 0,
+        "unit_id": offer["unit"], "team_member_id": appt.team_member_id, "client_id": appt.client_id,
+        "paid": False, "good_special_number": ctx["code"]}))["data"]
+    identity = integer(created.get("id"), positive=True)
+    ctx["item"] = identity
+    alt.last_result = {"document": ctx["document"], "item": identity}
+    transaction = (await alt._request("GET", f"/storage_operations/goods_transactions/{alt.location_id}/{identity}"))["data"]
+    expected = {"id": identity, "document_id": ctx["document"], "company_id": alt.location_id, "client_id": appt.client_id,
+                "good_id": offer["product"], "master_id": appt.team_member_id, "type_id": 1}
+    if any(transaction.get(key) != value for key, value in expected.items()) or transaction.get("deleted") or integer(transaction.get("cost")) != offer["price"] or transaction.get("amount") != -1:
+        fail("Принадлежность или сумма продажи нового абонемента не подтверждены.")
+    sale = await validate_purchase_sale(alt, ctx)
+    if sale["state"]["payment_transactions"] or sale["state"]["loyalty_transactions"] or due(sale) != offer["price"]:
+        fail("Новая покупка содержит неожиданные оплаты. Повтор запрещён.")
+    loyalty = await client_loyalty(alt, appt.client_id)
+    members = [m for m in loyalty["abonements"] if m.get("goods_transaction_id") == identity and (m.get("type") or {}).get("id") == offer["type"]]
+    before_ids = {m["id"] for m in ctx["initial_loyalty"]["abonements"]}
+    if len(members) != 1 or {m["id"] for m in loyalty["abonements"]} != before_ids | {members[0]["id"]}:
+        fail("Не подтверждён единственный новый абонемент клиента.")
+    member = members[0]
+    # В сводке API remaining называется united_balance_services_count.
+    remaining = member.get("united_balance", member.get("united_balance_services_count"))
+    if integer(remaining) != offer["total"] or str(member.get("number")) != ctx["code"] or member.get("is_frozen"):
+        fail("Не подтверждены код и начальный остаток нового абонемента.")
+    ctx.update(member=member["id"], sale=sale)
+    alt.last_result["membership"] = member["id"]
+
+
+async def pay(alt, appt, *, certificate=False, args=None):
+    ctx = context(alt, appt)
+    if not ctx["member"]:
+        fail("Новый абонемент ещё не подтверждён.")
+    offer = ctx["offer"]
+    if certificate:
+        if ctx["paid_certificate"]:
+            fail("Повторная оплата сертификатом запрещена.")
+        if not offer["certificate"]:
+            ctx["paid_certificate"] = True
+            return
+        source = offer["certificate"]
+        payment = {"method": {"slug": "loyalty_certificate", "loyalty_certificate_id": source["id"]},
+                   "amount": source["amount"], "number": ctx["card_number"]}
+    else:
+        if not ctx["paid_certificate"] or ctx["paid_accounts"] >= len(offer["payments"]):
+            fail("Нарушен порядок детализированных оплат абонемента.")
+        source = offer["payments"][ctx["paid_accounts"]]
+        if args != ctx["plan"].membership_purchase["payments"][ctx["paid_accounts"]]:
+            fail("Оплата не совпадает с подтверждённым отчётом.")
+        payment = {"method": source["method"], "amount": source["amount"]}
+    await unchanged_visit(alt, ctx)
+    before = await validate_purchase_sale(alt, ctx)
+    if state_fingerprint(before) != state_fingerprint(ctx["sale"]):
+        fail("Документ покупки изменился до оплаты.")
+    options = [m for m in before["payment_methods"] if m.get("is_applicable") is True and all(m.get(k) == v for k, v in payment["method"].items())]
+    if len(options) != 1 or integer(options[0].get("applicable_amount")) < payment["amount"] or (options[0].get("is_partial_allowed") is False and integer(options[0].get("applicable_amount")) != payment["amount"]):
+        fail("Выбранный способ детализированной оплаты больше недоступен.")
+    if not certificate and (options[0].get("account") or {}).get("is_cash") is not source["cash"]:
+        fail("Касса оплаты покупки изменилась.")
+    if certificate:
+        cards = (await client_loyalty(alt, appt.client_id))["certificates"]
+        matches = [c for c in cards if c["id"] == source["id"]]
+        if len(matches) != 1 or not certificate_valid(matches[0]) or integer(matches[0]["balance"]) != source["before"] or str(matches[0].get("number") or "") != ctx["card_number"]:
+            fail("Остаток или код сертификата изменился до оплаты.")
+    await alt._request("POST", f"/locations/{alt.location_id}/sale/{ctx['document']}/payment", json={"payment": payment})
+    after = await validate_purchase_sale(alt, ctx)
+    key = "loyalty_transactions" if certificate else "payment_transactions"
+    other = "payment_transactions" if certificate else "loyalty_transactions"
+    old = {r["id"]: r for r in before["state"][key]}
+    new = {r["id"]: r for r in after["state"][key]}
+    added = [r for identity, r in new.items() if identity not in old]
+    alt.last_result = {"document": ctx["document"], "transaction_ids": [r["id"] for r in added]}
+    if not added or any(new.get(identity) != row for identity, row in old.items()) or before["state"][other] != after["state"][other] or due(after) != due(before) - payment["amount"]:
+        fail("Оплата покупки не подтверждена чтением. Повтор запрещён.")
+    identity_key = "loyalty_certificate_id" if certificate else "account_id"
+    expected_id = payment["method"][identity_key]
+    if any(row.get(identity_key) != expected_id or row.get("document_id") != ctx["document"] or row.get("sale_item_id") not in (None, 0, ctx["item"]) or (certificate and row.get("type_id") != 8) for row in added) or sum(integer(row.get("amount"), positive=True) for row in added) != payment["amount"]:
+        fail("Сумма или источник оплаты покупки не подтверждены.")
+    if certificate:
+        cards = (await client_loyalty(alt, appt.client_id))["certificates"]
+        matching = [c for c in cards if c["id"] == source["id"]]
+        if len(matching) != 1 or integer(matching[0]["balance"]) != source["before"] - source["amount"]:
+            fail("Не подтверждено уменьшение остатка сертификата на точную сумму.")
+        ctx["paid_certificate"] = True
+    else:
+        ctx["paid_accounts"] += 1
+    ctx["sale"] = after
+
+
+async def prepare_redemption(alt, appt):
+    from rules import Step
+    from visit_closing import VisitClosing
+    ctx = context(alt, appt)
+    if not ctx["paid_certificate"] or ctx["paid_accounts"] != len(ctx["offer"]["payments"]):
+        fail("Оплата покупки ещё не завершена.")
+    sale = await validate_purchase_sale(alt, ctx)
+    debt, _ = item_debt(sale, ctx["item"])
+    if debt != ctx["offer"]["debt"] or state_fingerprint(sale) != state_fingerprint(ctx["sale"]):
+        fail("Долг после оплаты отличается от подтверждённого отчёта.")
+    redemption = copy.deepcopy(ctx["plan"])
+    redemption.membership_purchase = None
+    redemption.selected_membership_id = ctx["member"]
+    redemption.execution_quote = None
+    redemption.steps = [Step("pay_membership", "Первый сеанс"), *redemption.steps[-2:]]
+    # Время уже показано пользователю: повторный поиск более раннего окна не нужен.
+    redemption.steps[-1].args.pop("auto_time", None)
+    prepared = await VisitClosing.prepare_execution(alt, appt, redemption, preview=True)
+    frozen = ctx["prepared"].quote
+    if any(prepared.quote.get(k) != frozen.get(k) for k in ("location", "appointment", "document", "source", "state", "due", "next")):
+        fail("После покупки изменился текущий визит или следующее окно. Первый сеанс не списан.")
+    payments = prepared.quote["payments"]
+    if len(payments) != 1 or payments[0].get("method", {}).get("loyalty_abonement_id") != ctx["member"] or payments[0]["before"] != ctx["offer"]["total"]:
+        fail("Altegio не подтвердил первый сеанс нового абонемента.")
+    return prepared

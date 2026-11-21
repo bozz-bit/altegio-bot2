@@ -1,0 +1,268 @@
+import copy
+import unittest
+from datetime import date
+from unittest.mock import patch
+
+from altegio import AltegioError
+from executor import prepare_plan, execute
+from rules import build_plan
+import test_closing as closing_fixture
+from test_altegio import LOCATION
+from test_rules import SYMBAT
+
+
+def report(**updates):
+    result = dict(SYMBAT, client='Тестовая Клиентка', time='09:00', report_date={'day': 2, 'month': 1, 'year': 2020},
+                  membership_purchase=True, membership_visit=True, membership_type_name='Комплекс 6', membership_total_visits=9,
+                  membership_session=1, debt=400000, payments=[{'method': 'transfer', 'amount': 200000}],
+                  next_visit={'day': 2, 'month': 1, 'year': 2030, 'time': '09:00'})
+    result.update(updates)
+    return result
+
+
+class PurchaseTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.f = closing_fixture.ClosingTests()
+        self.f.setUp()
+        self.alt, self.store = self.f.alt, self.f.store
+        self.kind = {'id': 900, 'salon_group_id': 901, 'title': 'Комплекс 6 х9 700000', 'cost': 700000,
+                     'is_united_balance': True, 'is_united_balance_unlimited': False, 'united_balance_services_count': 9,
+                     'is_archived': False}
+        self.product = {'good_id': 300, 'unit_id': 1, 'loyalty_abonement_type_id': 900, 'cost': 700000}
+        self.cards = [{'id': 500, 'balance': 100000, 'number': 'private-cert', 'status': {'id': 2, 'slug': 'active'},
+                       'type': {'item_type_id': 0, 'is_multi': True}}]
+        self.f.member.update(goods_transaction_id=200, united_balance=9)
+        self.f.member['type'].update(id=900, united_balance_services_count=9)
+        self.sold, self.doc = False, False
+        self.remaining = 700000
+        self.sale = {'state': {'items': [{'id': 200, 'good_id': 300, 'amount': 1, 'cost_to_pay_total': 700000}],
+                               'payment_transactions': [], 'loyalty_transactions': [], 'deposit_holds': []}, 'payment_methods': []}
+        self.mode = None
+        self.patch = patch.object(self.alt, '_request', new=self.request)
+        self.patch.start()
+
+    def tearDown(self):
+        self.patch.stop()
+        self.f.tearDown()
+
+    def purchase_sale(self):
+        self.sale['payment_methods'] = [
+            {'slug': 'account', 'account_id': 91, 'account': {'is_cash': False}, 'is_applicable': True, 'is_partial_allowed': True, 'applicable_amount': self.remaining},
+            {'slug': 'account', 'account_id': 90, 'account': {'is_cash': True}, 'is_applicable': True, 'is_partial_allowed': True, 'applicable_amount': self.remaining},
+            {'slug': 'loyalty_certificate', 'loyalty_certificate_id': 500, 'is_applicable': self.cards[0]['balance'] > 0,
+             'is_partial_allowed': True, 'applicable_amount': self.cards[0]['balance']}]
+        return copy.deepcopy(self.sale)
+
+    async def request(self, method, path, **kwargs):
+        if method == 'GET':
+            if path.endswith('/membership_types/search'):
+                return {'data': [copy.deepcopy(self.kind)]}
+            if path.endswith('/membership_types/900'):
+                return {'data': dict(self.kind, attached_salon_ids=[LOCATION], balance_container={'links': [{'service': {'id': 40, 'is_category': False}}]})}
+            if path.endswith('/products'):
+                return {'data': [self.product]}
+            if path == f'/storages/{LOCATION}':
+                return {'data': [{'id': 600, 'for_sale': 1}]}
+            if path == f'/accounts/{LOCATION}':
+                return {'data': [{'id': 91, 'type_slug': 'cashless', 'is_acquiring': False},
+                                 {'id': 90, 'type_slug': 'cash', 'is_acquiring': False}]}
+            if path.endswith('/client/20/loyalty'):
+                return {'data': {'abonements': [copy.deepcopy(self.f.member)] if self.sold else [], 'certificates': copy.deepcopy(self.cards)}}
+            if '/generate_code/' in path:
+                return {'data': {'code': 'test-number'}}
+            if path == f'/storage_operations/documents/{LOCATION}/210':
+                return {'data': {'id': 210, 'company_id': LOCATION, 'type_id': 1, 'storage_id': 600}}
+            if path == f'/storage_operations/goods_transactions/{LOCATION}/200':
+                return {'data': {'id': 200, 'document_id': 210, 'company_id': LOCATION, 'type_id': 1, 'client_id': 20,
+                                 'good_id': 300, 'master_id': 30, 'cost': 700000, 'amount': -1}}
+            if path.endswith('/sale/210'):
+                return {'data': self.purchase_sale()}
+            return await self.f.request(method, path, **kwargs)
+        if '/storage_operations/' in path or path.endswith('/sale/210/payment'):
+            self.f.posts.append((path, copy.deepcopy(kwargs.get('json'))))
+            if path == f'/storage_operations/documents/{LOCATION}':
+                self.doc = True
+                if self.mode == 'document_timeout':
+                    raise TimeoutError()
+                return {'data': {'id': 210}}
+            if path == f'/storage_operations/goods_transactions/{LOCATION}':
+                self.assertFalse(kwargs['json']['paid'])
+                self.assertEqual(kwargs['json']['client_id'], 20)
+                self.assertEqual(kwargs['json']['team_member_id'], 30)
+                self.sold = True
+                if self.mode == 'sale_timeout':
+                    raise TimeoutError()
+                return {'data': {'id': 200}}
+            payment = kwargs['json']['payment']
+            certificate = payment['method']['slug'] == 'loyalty_certificate'
+            amount = payment['amount']
+            transaction = {'id': 800 + len(self.f.posts), 'document_id': 210, 'sale_item_id': 200, 'amount': amount}
+            if certificate:
+                self.assertEqual(payment['number'], 'private-cert')
+                transaction.update(type_id=8, loyalty_certificate_id=500 if self.mode != 'wrong_certificate_ledger' else 501)
+                self.sale['state']['loyalty_transactions'].append(transaction)
+                self.cards[0]['balance'] -= amount
+            else:
+                transaction['account_id'] = payment['method']['account_id']
+                self.sale['state']['payment_transactions'].append(transaction)
+            self.remaining -= amount
+            if self.mode == ('certificate_timeout' if certificate else 'cash_timeout'):
+                raise TimeoutError()
+            return {'data': {}}
+        return await self.f.request(method, path, **kwargs)
+
+    async def prepared(self, **updates):
+        plan = build_plan(report(**updates), date(2026, 11, 21), LOCATION)
+        self.assertFalse(plan.questions)
+        plan.appointment_id, plan.client_id = 10, 20
+        await prepare_plan(plan, self.alt)
+        self.assertEqual(self.f.posts, [])
+        return plan
+
+    async def test_full_installment_purchase_uses_certificate_then_transfer_then_one_session(self):
+        plan = await self.prepared()
+        day = date(2026, 11, 21)
+        key = self.store.put(1, 1, 'отчёт покупки', plan, day)
+        plan = self.store.claim(key, 1, 1, 'ok', day)
+        original_comment = self.f.raw['comment']
+        outcome = await execute(plan, self.alt, self.store)
+        self.assertNotIn('❌', outcome, outcome)
+        self.assertEqual(self.cards[0]['balance'], 0)
+        self.assertEqual(self.remaining, 400000)
+        self.assertEqual(self.f.member['united_balance'], 8)
+        self.assertEqual(self.f.created['comment'], 'ост 8/9 долг 400000')
+        self.assertEqual(self.f.raw['comment'], original_comment)
+        self.assertEqual(self.f.raw['attendance'], 1)
+        self.assertEqual(self.f.created['attendance'], 0)
+        payments = [body['payment'] for path, body in self.f.posts if path.endswith('/payment')]
+        self.assertEqual([p['method']['slug'] for p in payments], ['loyalty_certificate', 'account', 'loyalty_abonement'])
+        self.assertEqual(self.store.db.execute('SELECT state FROM executions').fetchone()[0], 'done')
+        self.assertNotIn('private-cert', str(plan.execution_quote))
+        self.assertNotIn('private-cert', str(self.store.db.execute('SELECT body FROM execution_results').fetchall()))
+
+    async def test_bought_membership_redemption_error_keeps_purchase_but_never_repeats_it(self):
+        plan = await self.prepared()
+        self.f.mode = 'wrong_membership_count'
+        result = await execute(plan, self.alt, self.store)
+        self.assertIn('❌', result)
+        self.assertEqual(self.remaining, 400000)
+        self.assertEqual(self.cards[0]['balance'], 0)
+        self.assertIsNone(self.f.created)
+        count = len(self.f.posts)
+        await execute(plan, self.alt, self.store)
+        self.assertEqual(len(self.f.posts), count)
+
+    async def test_changed_price_certificate_or_window_stops_before_any_writes(self):
+        for mutation in ('price', 'certificate', 'window'):
+            plan = await self.prepared()
+            if mutation == 'price':
+                self.kind['cost'] += 1
+            elif mutation == 'certificate':
+                self.cards[0]['balance'] += 1
+            else:
+                self.f.calendars = {30: {}}
+            result = await execute(plan, self.alt, self.store)
+            self.assertIn('Ничего', result)
+            self.assertFalse(self.f.posts)
+            self.kind['cost'], self.cards[0]['balance'], self.f.calendars = 700000, 100000, None
+
+    async def test_unknown_document_sale_and_payment_outcomes_never_repeat(self):
+        # Отдельные независимые журналы для каждого места сбоя.
+        for mode in ('document_timeout', 'sale_timeout', 'certificate_timeout', 'cash_timeout', 'wrong_certificate_ledger'):
+            with self.subTest(mode=mode):
+                if mode != 'document_timeout':
+                    self.tearDown()
+                    self.setUp()
+                plan = await self.prepared()
+                self.mode = mode
+                result = await execute(plan, self.alt, self.store)
+                self.assertIn('❌', result)
+                count = len(self.f.posts)
+                await execute(plan, self.alt, self.store)
+                self.assertEqual(len(self.f.posts), count)
+                self.assertIsNone(self.f.created)
+                self.assertEqual(self.store.db.execute('SELECT state FROM executions').fetchone()[0], 'needs_review')
+
+    async def test_existing_same_type_is_never_sold_again(self):
+        self.sold = True
+        with self.assertRaises(AltegioError):
+            await self.prepared()
+        self.assertFalse(self.f.posts)
+
+    async def test_full_cash_purchase_without_certificate(self):
+        self.cards[0]['balance'] = 0
+        plan = await self.prepared(debt=0, payments=[{'method': 'transfer', 'amount': 700000}])
+        result = await execute(plan, self.alt, self.store)
+        self.assertNotIn('❌', result, result)
+        self.assertEqual(self.f.created['comment'], 'ост 8/9')
+        self.assertEqual(self.remaining, 0)
+
+    async def test_explicit_partial_certificate_with_split_cash_and_transfer(self):
+        self.cards[0]['balance'] = 150000
+        payments = [{'method': 'cash', 'amount': 150000}, {'method': 'transfer', 'amount': 50000}]
+        plan = await self.prepared(certificate_used=100000, prepayment_left=50000, payments=payments)
+        result = await execute(plan, self.alt, self.store)
+        self.assertNotIn('❌', result, result)
+        self.assertEqual(self.cards[0]['balance'], 50000)
+        self.assertEqual(self.f.created['comment'], 'ост 8/9 долг 400000 пред 50000')
+        self.assertEqual(self.remaining, 400000)
+
+    async def test_bad_math_or_unclear_certificate_never_starts_sale(self):
+        self.cards[0]['balance'] = 150000
+        with self.assertRaises(AltegioError):
+            await self.prepared()
+        self.cards[0]['balance'] = 100000
+        with self.assertRaises(AltegioError):
+            await self.prepared(debt=400001)
+        with self.assertRaises(AltegioError):
+            await self.prepared(membership_price=800000)
+        self.assertFalse(self.f.posts)
+
+    async def test_identifiers_persist_when_document_verification_fails(self):
+        plan = await self.prepared()
+        request = self.alt._request
+        async def broken_read(method, path, **kwargs):
+            if method == 'GET' and path == f'/storage_operations/documents/{LOCATION}/210':
+                raise TimeoutError()
+            return await request(method, path, **kwargs)
+        with patch.object(self.alt, '_request', new=broken_read):
+            result = await execute(plan, self.alt, self.store)
+        self.assertIn('❌', result)
+        import json
+        body = self.store.db.execute('SELECT body FROM execution_results WHERE step=1').fetchone()[0]
+        self.assertEqual(json.loads(body), {'document': 210})
+
+    async def test_status_changed_after_preflight_blocks_first_purchase_write(self):
+        from membership_purchase import document
+        await self.prepared()
+        self.f.raw['attendance'] = 1
+        with self.assertRaises(AltegioError):
+            await document(self.alt, await self.alt.get_appointment(10))
+        self.assertFalse(self.f.posts)
+
+
+class ProductPaginationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_products_are_not_limited_to_the_first_twenty_five(self):
+        from membership_purchase import products_catalog
+        from types import SimpleNamespace
+        seen = []
+        async def request(method, path, **kwargs):
+            page = kwargs['params']['page']
+            seen.append(page)
+            self.assertEqual(kwargs['params']['count'], 100)
+            return {'data': [{'good_id': index} for index in range(1, 101)] if page == 1 else [{'good_id': 12345}]}
+        products = await products_catalog(SimpleNamespace(location_id=10, _request=request))
+        self.assertEqual(products[-1]['good_id'], 12345)
+        self.assertEqual(seen, [1, 2])
+
+
+class PurchaseRulesTests(unittest.TestCase):
+    def test_missing_price_is_allowed_but_missing_debt_or_identity_is_not(self):
+        plan = build_plan(report(), date(2026, 11, 21), LOCATION)
+        self.assertFalse(plan.questions)
+        self.assertIsNone(plan.membership_purchase['price'])
+        for changes in ({'debt': None}, {'client': None}, {'membership_total_visits': None}, {'membership_session': 2}):
+            with self.subTest(changes=changes):
+                plan = build_plan(report(**changes), date(2026, 11, 21), LOCATION)
+                self.assertTrue(plan.questions)
+                self.assertFalse(plan.steps)

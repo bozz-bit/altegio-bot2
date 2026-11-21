@@ -137,8 +137,11 @@ class VisitClosing:
             fail("По визиту есть операции фискализации. Нужна ручная проверка.")
         return sale
 
-    async def prepare_execution(self, appt, plan, *, preview=False):
+    async def prepare_execution(self, appt, plan, *, preview=False, _purchase_checks_only=False):
         from altegio import Prepared
+        if plan.membership_purchase and not _purchase_checks_only:
+            from membership_purchase import prepare_purchase
+            return await prepare_purchase(self, appt, plan, preview=preview)
         self._closing = None
         kinds = [step.kind for step in plan.steps]
         if any(kind in ("set_promo", "create_certificate") for kind in kinds):
@@ -181,6 +184,8 @@ class VisitClosing:
                 fail("Услуги или цены в отчёте отличаются от записи Altegio. Уточните отчёт или исправьте запись.")
         payments, summary = [], []
         for step in plan.steps:
+            if _purchase_checks_only:
+                break
             if step.kind not in ("pay_account", "pay_deposit", "pay_membership"):
                 continue
             options = [m for m in sale["payment_methods"] if m.get("is_applicable") is True]
@@ -194,6 +199,8 @@ class VisitClosing:
                 label, key = "депозит", "deposit_id"
             else:
                 options = [m for m in options if m.get("slug") == "loyalty_abonement" and m.get("applicable_count") == 1]
+                if plan.selected_membership_id is not None:
+                    options = [m for m in options if m.get("loyalty_abonement_id") == plan.selected_membership_id]
                 label, key = "абонемент", "loyalty_abonement_id"
             if len(options) != 1:
                 fail(f"Не найден единственный подходящий способ оплаты: {label}. Нужен выбор кассы/абонемента вручную.")
@@ -224,15 +231,15 @@ class VisitClosing:
                 title = (option.get("account") or {}).get("title", label)
                 summary.append(f"{label.capitalize()}: {title}, сумма {amount:,}.".replace(",", " "))
             payments.append(payment)
-        if not payments or sum(p["amount"] for p in payments) != amount_due or (any(p["kind"] == "pay_membership" for p in payments) and len(payments) != 1):
+        if not _purchase_checks_only and (not payments or sum(p["amount"] for p in payments) != amount_due or (any(p["kind"] == "pay_membership" for p in payments) and len(payments) != 1)):
             fail("Оплаты отчёта не покрывают точный остаток документа Altegio.")
         from financial_context import financial_context
         memberships = [p["method"]["loyalty_abonement_id"] for p in payments if p["kind"] == "pay_membership"]
-        finance = await financial_context(self, raw, memberships[0] if memberships else None,
-                                          plan.reported_debt, plan.reported_prepayment)
-        if memberships or plan.reported_debt is not None:
+        finance = None if _purchase_checks_only else await financial_context(self, raw, memberships[0] if memberships else None,
+                                                                            plan.reported_debt, plan.reported_prepayment)
+        if finance and (memberships or plan.reported_debt is not None):
             summary.append(f"Долг по выбранному абонементу проверен: {finance['debt']}.")
-        if finance["prepayment"] is not None:
+        if finance and finance["prepayment"] is not None:
             summary.append(f"Остаток сертификатов проверен: {finance['prepayment']}.")
         next_args = plan.steps[-1].args
         auto_time = bool(next_args.get("auto_time") and preview)
@@ -361,12 +368,12 @@ class VisitClosing:
             fail("В филиале не найден однозначный сотрудник «Лист ожидания».")
         return Prepared(waiting[0], service, dt, uses_waiting_list=True)
 
-    async def _unchanged(self):
+    async def _unchanged(self, *, allowed_attendance=(1, 2)):
         context = self._closing
         if not context:
             fail("Не выполнена подготовка визита.")
         raw, sale, _ = await asyncio.gather(self._raw_record(context["appointment"].id), self._sale(context["document"]), self._single_visit(context["appointment"].id))
-        if raw.get("attendance") not in (1, 2) or raw.get("deleted") or raw.get("is_sale_bill_printed") or source_fingerprint(raw) != context["source"] or state_fingerprint(sale) != state_fingerprint(context["sale"]):
+        if raw.get("attendance") not in allowed_attendance or raw.get("deleted") or raw.get("is_sale_bill_printed") or source_fingerprint(raw) != context["source"] or state_fingerprint(sale) != state_fingerprint(context["sale"]):
             fail("Визит изменился во время выполнения. Остановился; проверьте Altegio вручную.")
         return sale
 

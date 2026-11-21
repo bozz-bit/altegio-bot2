@@ -39,7 +39,8 @@ CHOOSE_LOCATION = "🏥 Выбрать филиал"
 NEW_REPORT = "📝 Новый отчёт"
 APPOINTMENTS = "📋 Записи за день"
 MEMORY = "🧠 Память"
-MAIN_MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=CHOOSE_LOCATION), KeyboardButton(text=APPOINTMENTS)], [KeyboardButton(text=NEW_REPORT), KeyboardButton(text=MEMORY)]], resize_keyboard=True)
+PRICES = "💰 Прайс абонементов"
+MAIN_MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=CHOOSE_LOCATION), KeyboardButton(text=APPOINTMENTS)], [KeyboardButton(text=NEW_REPORT), KeyboardButton(text=MEMORY)], [KeyboardButton(text=PRICES)]], resize_keyboard=True)
 
 
 def locations_keyboard(owner: int, chat: int, page: int = 0):
@@ -137,6 +138,29 @@ async def show_memory(message, owner):
         text = "Удалить отдельное правило:"
     keyboard = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"Удалить: {row['trigger']}"[:60], callback_data=f"forget:{key}:{row['id']}")] for row in records])
     await message.answer(text, reply_markup=keyboard)
+
+
+@dp.message(Command("prices"))
+@dp.message(F.text == PRICES)
+async def prices_command(m: Message):
+    if not allowed(m.from_user):
+        return
+    location = store.get_location(m.from_user.id, m.chat.id)
+    if location not in LOCATIONS:
+        await m.answer("Сначала выберите филиал.", reply_markup=MAIN_MENU)
+        return
+    try:
+        from membership_purchase import catalog
+        kinds = await catalog(Altegio(location))
+        query = m.text.partition(" ")[2].strip().casefold() if m.text.startswith("/prices") else ""
+        rows = [k for k in kinds if not k.get("is_archived") and (not query or query in k.get("title", "").casefold())]
+        lines = [f"Прайс абонементов Altegio: {short_title(location)}."]
+        lines.extend(f"• {k['title']} — {k['cost']:,}".replace(",", " ") for k in sorted(rows, key=lambda k: k.get("title", "")))
+        lines.append("Цена для продажи берётся из прайса автоматически. В отчёте укажите комплекс, число сеансов, сегодняшнюю оплату и долг после неё.")
+        await reply_chunks(m, "\n".join(lines))
+    except Exception as exc:
+        logging.warning("Price list failed: %s", type(exc).__name__)
+        await m.answer("Не удалось загрузить актуальный прайс Altegio. Попробуйте позже.")
 
 
 @dp.message(Command("memory"))

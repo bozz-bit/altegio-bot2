@@ -49,6 +49,8 @@ class Plan:
     reported_debt: int | None = None
     reported_prepayment: int | None = None
     unsupported_operation: str | None = None
+    membership_purchase: dict | None = None
+    selected_membership_id: int | None = None
 
 
 def money(n: int) -> str:
@@ -88,9 +90,6 @@ def build_plan(p: dict, today: date, location_id: int = 785553) -> Plan:
     plan.client = r.client.strip() if r.client else ""
     plan.reported_services = [service.model_dump() for service in r.main_services]
     plan.reported_debt, plan.reported_prepayment = r.debt, r.prepayment_left
-    if r.membership_purchase:
-        plan.unsupported_operation = "membership_purchase"
-        return plan
     plan.time = norm_time(r.time) if r.time else ""
     q = plan.questions
     q.extend(russian_questions(r.questions))
@@ -116,6 +115,8 @@ def build_plan(p: dict, today: date, location_id: int = 785553) -> Plan:
         except ValueError:
             q.append("Уточните дату отчёта: такой даты нет в календаре.")
 
+    if r.membership_purchase:
+        return purchase_plan(plan, r, today)
     paid_new = sum(x.amount for x in r.payments)
     cost = sum(s.price for s in r.main_services)
     if r.membership_visit:
@@ -189,4 +190,52 @@ def build_plan(p: dict, today: date, location_id: int = 785553) -> Plan:
     if auto_time:
         args["auto_time"] = True
     plan.steps.append(Step("create_next", f"Следующая запись {when}: {r.next_service or 'та же услуга'}, «ожидает»; тот же мастер, иначе другой свободный, иначе «Лист ожидания»; комментарий: {comment or 'пустой'}", args))
+    return plan
+
+
+def purchase_plan(plan, report, today):
+    """Покупка и первый сеанс. Цены и сертификаты проверяет адаптер до подтверждения."""
+    r, q = report, plan.questions
+    if not r.membership_type_name or not r.membership_total_visits:
+        q.append("Укажите комплекс и число сеансов нового абонемента, например «По аб N6 1/9».")
+    if r.membership_session not in (None, 1):
+        q.append("Продажа нового абонемента возможна с первым сеансом. Для существующего абонемента нужен сценарий доплаты.")
+    if r.debt is None:
+        q.append("Укажите долг за абонемент после сегодняшней оплаты или «Полностью оплачен».")
+    if not r.payments or any(p.amount <= 0 for p in r.payments):
+        q.append("Укажите полученную сегодня оплату абонемента и способ: наличные или перевод.")
+    if r.promo or r.pledge or r.deposit_used or r.main_services:
+        q.append("Новый абонемент с акцией, залогом или дополнительными услугами требует отдельного отчёта.")
+    if r.total is not None and r.total != sum(p.amount for p in r.payments):
+        q.append("«Итого» не совпадает с полученными сегодня наличными и переводом за абонемент.")
+    nv = None
+    if not r.next_visit:
+        q.append("Не указана дата следующей записи.")
+    else:
+        try:
+            nv = next_datetime(r.next_visit.model_dump(), today)
+            if plan.time and r.next_visit.time and nv <= datetime.combine(plan.visit_date, datetime.strptime(plan.time, "%H:%M").time()):
+                q.append("Следующая запись должна быть позже текущего визита.")
+        except ValueError as exc:
+            q.append(str(exc))
+    if q:
+        return plan
+    plan.membership_purchase = {"title": r.membership_type_name, "total": r.membership_total_visits,
+                                "price": r.membership_price, "certificate": r.certificate_used,
+                                "payments": [p.model_dump() for p in r.payments], "debt": r.debt}
+    plan.steps = [Step("create_membership_document", "Создать отдельный документ продажи абонемента"),
+                  Step("sell_membership", "Оформить новый абонемент на клиента и принявшего мастера"),
+                  Step("pay_purchase_certificate", "Оплатить покупку проверенным остатком сертификата, если он используется")]
+    for payment in r.payments:
+        label = "наличные" if payment.method == "cash" else "перевод"
+        plan.steps.append(Step("pay_purchase_account", f"Оплата покупки абонемента: {label} {money(payment.amount)}", payment.model_dump()))
+    plan.steps.extend([Step("pay_membership", "Списать первый сеанс с нового абонемента"),
+                       Step("mark_attended", "Текущий визит: «пришла», комментарий сохранить")])
+    comment = "ост {balance}" + (f" долг {r.debt}" if r.debt else "")
+    if r.prepayment_left:
+        comment += f" пред {r.prepayment_left}"
+    args = {"dt": nv, "service": r.next_service, "comment_template": comment, "status": "waiting"}
+    if r.next_visit.time is None:
+        args["auto_time"] = True
+    plan.steps.append(Step("create_next", f"Следующая запись {nv:%d.%m.%Y %H:%M}, «ожидает»; комментарий: {comment}", args))
     return plan
