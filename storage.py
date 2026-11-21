@@ -54,6 +54,14 @@ class Store:
                 UNIQUE(owner, location, trigger)
             );
         """)
+        # Общая память всех филиалов. При совпадении трактовок оставляем
+        # последнее пояснение пользователя; сохраняем его ID для кнопок удаления.
+        with self.db:
+            self.db.execute("""DELETE FROM learned_rules AS old WHERE EXISTS (
+                SELECT 1 FROM learned_rules AS newer
+                WHERE newer.owner=old.owner AND newer.trigger=old.trigger
+                AND (newer.updated>old.updated OR (newer.updated=old.updated AND newer.id>old.id)))""")
+            self.db.execute("UPDATE learned_rules SET location=0 WHERE location<>0")
 
     def invalidate(self, owner: int, chat: int):
         with self.db:
@@ -90,6 +98,7 @@ class Store:
             self.db.execute("DELETE FROM drafts WHERE owner=? AND chat=?", (owner, chat))
 
     def learn(self, owner: int, location: int, trigger: str, rule: str, kind: str, evidence_hash: str):
+        location = 0  # правила пользователя едины для всех филиалов
         with self.db:
             existing = self.db.execute("SELECT rule FROM learned_rules WHERE owner=? AND location=? AND trigger=?", (owner, location, trigger)).fetchone()
             self.db.execute("INSERT INTO learned_rules(owner,location,trigger,rule,kind,evidence_hash,updated) VALUES (?,?,?,?,?,?,?) "
@@ -98,10 +107,12 @@ class Store:
         return existing is None or existing[0] != rule
 
     def memories(self, owner: int, location: int, limit=100):
+        location = 0
         rows = self.db.execute("SELECT id,trigger,rule,kind FROM learned_rules WHERE owner=? AND location=? ORDER BY updated DESC,id DESC LIMIT ?", (owner, location, limit)).fetchall()
         return [dict(zip(("id", "trigger", "rule", "kind"), row)) for row in rows]
 
     def forget(self, owner: int, location: int, identity: int | None = None):
+        location = 0
         with self.db:
             if identity is None:
                 return self.db.execute("DELETE FROM learned_rules WHERE owner=? AND location=?", (owner, location)).rowcount

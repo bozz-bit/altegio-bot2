@@ -124,17 +124,14 @@ async def new_report(m: Message):
 
 
 async def show_memory(message, owner):
-    location = store.get_location(owner, message.chat.id)
-    if location not in LOCATIONS:
-        await message.answer("Сначала выберите филиал.", reply_markup=MAIN_MENU)
-        return
+    location = 0
     records = store.memories(owner, location, limit=15)
     if not records:
-        await message.answer(f"Память для филиала {short_title(location)} пока пуста. Общие пояснения в ответах на вопросы будут запоминаться автоматически; разовые данные клиента — нет.", reply_markup=MAIN_MENU)
+        await message.answer("Общая память всех филиалов пока пуста. Общие пояснения в ответах на вопросы будут запоминаться автоматически; разовые данные клиента — нет.", reply_markup=MAIN_MENU)
         return
     key = store.put_context(owner, message.chat.id, location, "memory", {"ids": [row["id"] for row in records]}, ttl=600)
-    text = f"Память: {short_title(location)}. Последние правила:\n" + "\n".join(f"{index}. «{row['trigger']}»: {row['rule']}" for index, row in enumerate(records, 1))
-    text += "\nПамять сохраняется между отчётами и перезапусками. Очистить свои правила этого филиала: /forget all."
+    text = "Общая память всех филиалов. Последние правила:\n" + "\n".join(f"{index}. «{row['trigger']}»: {row['rule']}" for index, row in enumerate(records, 1))
+    text += "\nПамять сохраняется между отчётами и перезапусками. Очистить все свои сохранённые правила: /forget all."
     if len(text) > 3500:
         await reply_chunks(message, text)
         text = "Удалить отдельное правило:"
@@ -153,10 +150,10 @@ async def memory_command(m: Message):
 async def forget_command(m: Message):
     if not allowed(m.from_user):
         return
-    location = store.get_location(m.from_user.id, m.chat.id)
+    location = 0
     value = (m.text or "").partition(" ")[2].strip().casefold()
-    if location not in LOCATIONS or (value != "all" and not value.isdigit()):
-        await m.answer("Откройте «Память» для удаления правила. Очистить свои правила выбранного филиала: /forget all.")
+    if value != "all" and not value.isdigit():
+        await m.answer("Откройте «Память» для удаления правила. Очистить все свои сохранённые правила: /forget all.")
         return
     async with locks.setdefault((m.from_user.id, m.chat.id), asyncio.Lock()):
         count = store.forget(m.from_user.id, location, None if value == "all" else int(value))
@@ -174,7 +171,7 @@ async def forget_button(c: CallbackQuery):
         try:
             _, key, identity = c.data.split(":")
             identity = int(identity)
-            location = store.get_location(owner, chat)
+            location = 0
             body = store.context(key, owner, chat, location, "memory")
             if not body or identity not in body["ids"]:
                 raise ValueError

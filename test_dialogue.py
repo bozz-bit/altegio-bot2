@@ -72,6 +72,7 @@ class DialogueTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(parse.await_count, 1)
         self.assertEqual(len(self.store.memories(OWNER, FIRST)), 1)
         await bot.new_report(message())
+        self.store.set_location(OWNER, CHAT, SECOND)
         with patch.object(bot, 'parse_report', new=AsyncMock(return_value=SYMBAT)) as parse:
             await bot.handle_report(message())
             self.assertEqual(parse.await_args.kwargs['memories'][0]['rule'], NOTE['rule'])
