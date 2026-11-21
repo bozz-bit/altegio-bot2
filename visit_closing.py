@@ -198,26 +198,30 @@ class VisitClosing:
         if not payments or sum(p["amount"] for p in payments) != amount_due or (any(p["kind"] == "pay_membership" for p in payments) and len(payments) != 1):
             fail("Оплаты отчёта не покрывают точный остаток документа Altegio.")
         next_args = plan.steps[-1].args
-        if next_args["dt"] <= now or next_args["dt"].second or next_args["dt"].minute % 5:
+        auto_time = bool(next_args.get("auto_time") and preview)
+        if (not auto_time and next_args["dt"] <= now) or next_args["dt"].date() < now.date() or next_args["dt"].second or next_args["dt"].minute % 5:
             fail("Следующий визит должен быть в будущем, время — с шагом 5 минут.")
         self._next_services = await self._booking_services(ids, next_args["service"])
         self._technical_break = integer(raw.get("technical_break_duration") or 0)
         if self._technical_break > 3600 or self._technical_break % 300:
             fail("Не удалось проверить технический перерыв следующей записи.")
         self._next_records = await self.list_appointments(next_args["dt"].date())
-        if any(a.client_id == current.client_id and a.dt == next_args["dt"] and a.attendance != -1 for a in self._next_records):
+        if auto_time:
+            prepared = await self._first_available(current, next_args["service"], next_args["dt"].date(), now)
+        else:
+            prepared = await self.choose_next_master(current, next_args["service"], next_args["dt"])
+        if any(a.client_id == current.client_id and a.dt == prepared.dt and a.attendance != -1 for a in self._next_records):
             fail("У клиента уже есть запись на время следующего визита. Новую не создаю.")
-        prepared = await self.choose_next_master(current, next_args["service"], next_args["dt"])
         duration = self._booking_duration(prepared.team_member_id)
         staff = await self.team_members()
-        summary.append(f"Следующий мастер: {staff[prepared.team_member_id]}. Длительность: {duration // 60} мин. Статус: «ожидает».")
+        summary.append(f"Следующая запись: {prepared.dt:%d.%m.%Y %H:%M}. Мастер: {staff[prepared.team_member_id]}. Длительность: {duration // 60} мин. Статус: «ожидает».")
         # Не сохраняем номер абонемента, комментарий текущей записи и сырой ответ API.
         quote = {"version": 1, "location": self.location_id, "appointment": current.id, "document": document_id,
                  "source": source_fingerprint(raw), "state": state_fingerprint(sale), "due": amount_due,
                  "payments": [{k: v for k, v in p.items() if k != "number"} for p in payments],
                  "next": {"staff": prepared.team_member_id, "waiting": prepared.uses_waiting_list,
                           "services": [{"id": s["id"], "price": s["price"]} for s in self._next_services], "duration": duration,
-                          "technical_break": self._technical_break, "dt": next_args["dt"].isoformat()}}
+                          "technical_break": self._technical_break, "dt": prepared.dt.isoformat()}}
         if not preview and quote != plan.execution_quote:
             fail("После подготовки изменились визит, баланс, касса или следующее окно. Пришлите отчёт заново; деньги не списаны.")
         prepared.quote, prepared.summary = quote, summary
@@ -268,16 +272,56 @@ class VisitClosing:
     async def is_master_free(self, team_member_id, service, dt):
         if any(team_member_id not in s["staff"] for s in self._next_services):
             return False
+        slots = await self._calendar_slots(team_member_id, dt.date())
+        return self._fits_slots(slots, team_member_id, dt)
+
+    def _fits_slots(self, slots, team_member_id, dt):
         duration = self._booking_duration(team_member_id)
         if (dt + timedelta(seconds=duration)).date() != dt.date():
             return False
-        rows = (await self._request("GET", f"/timetable/seances/{self.location_id}/{team_member_id}/{dt:%Y-%m-%d}"))["data"]
+        return all(slots.get((dt + timedelta(seconds=offset)).strftime("%H:%M")) is True for offset in range(0, duration, 300))
+
+    async def _calendar_slots(self, team_member_id, day):
+        rows = (await self._request("GET", f"/timetable/seances/{self.location_id}/{team_member_id}/{day:%Y-%m-%d}"))["data"]
         if not isinstance(rows, list) or any(type(row.get("is_free")) is not bool for row in rows):
             fail("Не удалось проверить всё свободное окно следующего визита.")
-        slots = {row["time"]: row["is_free"] for row in rows}
+        try:
+            slots = {datetime.strptime(row["time"], "%H:%M").strftime("%H:%M"): row["is_free"] for row in rows}
+        except (KeyError, TypeError, ValueError):
+            fail("Altegio вернул некорректное время свободных окон.")
         if len(slots) != len(rows):
             fail("Расписание вернуло повторяющиеся интервалы.")
-        return all(slots.get((dt + timedelta(seconds=offset)).strftime("%H:%M")) is True for offset in range(0, duration, 300))
+        return slots
+
+    async def _first_available(self, appt, service, day, now):
+        """Первое полное окно с 09:00; при равном времени — прежний мастер."""
+        from altegio import Prepared
+        masters = await self.working_masters(day)
+        qualified = [key for key in masters if all(key in s["staff"] for s in self._next_services)]
+        # Одно чтение календаря на мастера, а не запрос для каждой пятиминутки.
+        calendars = await asyncio.gather(*(self._calendar_slots(key, day) for key in qualified))
+        start = datetime.combine(day, datetime.strptime("09:00", "%H:%M").time())
+        cutoff = max(now, appt.dt)
+        candidates = []
+        for master, slots in zip(qualified, calendars):
+            for time, free in slots.items():
+                dt = datetime.combine(day, datetime.strptime(time, "%H:%M").time())
+                if free and dt >= start and dt > cutoff and self._fits_slots(slots, master, dt):
+                    candidates.append((dt, master != appt.team_member_id, master))
+        if candidates:
+            dt, _, master = min(candidates)
+            return Prepared(master, service, dt)
+        # По прежнему правилу: нет подходящих окон — «Лист ожидания».
+        dt = start
+        if dt <= cutoff:
+            dt = cutoff.replace(second=0, microsecond=0) + timedelta(minutes=1)
+            dt += timedelta(minutes=(-dt.minute) % 5)
+        if dt.date() != day:
+            fail("На указанную дату не осталось будущего времени. Уточните дату следующего визита.")
+        waiting = [key for key, name in (await self.team_members()).items() if self.is_waiting_list(name)]
+        if len(waiting) != 1:
+            fail("В филиале не найден однозначный сотрудник «Лист ожидания».")
+        return Prepared(waiting[0], service, dt, uses_waiting_list=True)
 
     async def _unchanged(self):
         context = self._closing

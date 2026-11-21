@@ -83,6 +83,18 @@ class RuleTests(unittest.TestCase):
     def test_no_next_visit(self):
         self.blocked(DURDONA, next_visit=None)
 
+    def test_next_date_without_time_enables_automatic_slot_search(self):
+        for next_visit in ({"day": 27, "month": 12, "time": None}, {"day": 27, "month": 12}):
+            plan = self.plan(SYMBAT, next_visit=next_visit)
+            self.assertFalse(plan.questions)
+            self.assertTrue(plan.steps[-1].args["auto_time"])
+            self.assertEqual(plan.steps[-1].args["dt"], datetime(2026, 12, 27, 9))
+
+    def test_date_only_today_is_not_rejected_for_placeholder_morning_time(self):
+        plan = self.plan(SYMBAT, time="15:00", next_visit={"day": 2, "month": 11})
+        self.assertFalse(plan.questions)
+        self.assertTrue(plan.steps[-1].args["auto_time"])
+
     def test_bad_calendar_dates(self):
         for month, day in ((2, 30), (4, 31), (13, 1), (1, 0)):
             with self.subTest(month=month, day=day):

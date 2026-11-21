@@ -4,7 +4,7 @@ import json
 import tempfile
 import unittest
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -32,9 +32,10 @@ class ClosingTests(unittest.IsolatedAsyncioTestCase):
         self.remaining = 100000
         self.posts, self.created = [], None
         self.mode = None
+        self.calendars = None
         self.patches = [patch.object(self.alt, "_request", new=self.request),
                         patch.object(self.alt, "working_masters", new=AsyncMock(return_value={30: "Мастер"})),
-                        patch.object(self.alt, "team_members", new=AsyncMock(return_value={30: "Мастер", 99: "Лист ожидания"})),
+                        patch.object(self.alt, "team_members", new=AsyncMock(return_value={30: "Мастер", 31: "Другой мастер", 99: "Лист ожидания"})),
                         patch.object(self.alt, "list_appointments", new=AsyncMock(return_value=[])),
                         patch.object(self.alt, "validate_actionable", new=AsyncMock(side_effect=lambda a: a))]
         for mock in self.patches:
@@ -86,8 +87,10 @@ class ClosingTests(unittest.IsolatedAsyncioTestCase):
                 return {"data": {"id": "40", "relationships": {"resources": {"data": []}}}}
             if path == f"/services/{LOCATION}/40":
                 return {"data": {"id": 40, "active": 1, "is_multi": False, "price_min": 100000, "price_max": 100000,
-                                 "staff": [{"id": key, "seance_length": 900} for key in (30, 99)]}}
+                                 "staff": [{"id": key, "seance_length": 900} for key in (30, 31, 99)]}}
             if "/timetable/seances/" in path:
+                if self.calendars is not None:
+                    return {"data": [{"time": time, "is_free": free} for time, free in self.calendars.get(int(path.split("/")[-2]), {}).items()]}
                 return {"data": [{"time": time, "is_free": self.mode != "busy"} for time in ("09:00", "09:05", "09:10")]}
             raise AssertionError("Неожиданное чтение: " + path)
         self.posts.append((path, copy.deepcopy(kwargs.get("json"))))
@@ -279,3 +282,56 @@ class ClosingTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(AltegioError):
                 await operation()
         self.assertFalse(self.posts)
+
+    async def test_date_only_finds_first_full_window_and_freezes_it_for_confirmation(self):
+        plan = self.plan("membership")
+        plan.steps[-1].args["auto_time"] = True
+        # В 09:00 есть только 5 минут. Полное 15-минутное окно начинается в 09:10.
+        self.calendars = {30: {"08:00": True, "09:00": True, "09:05": False,
+                               "09:10": True, "09:15": True, "09:20": True}}
+        with patch.object(self.alt, "_request", new=AsyncMock(wraps=self.request)) as reads:
+            await prepare_plan(plan, self.alt)
+        self.assertEqual(plan.steps[-1].args["dt"].strftime("%H:%M"), "09:10")
+        self.assertIn("09:10", plan.steps[-1].text)
+        self.assertEqual(sum("/timetable/seances/" in c.args[1] for c in reads.await_args_list), 1)
+        # После подтверждения появилось более раннее окно. Подтверждённое время не сдвигаем.
+        self.calendars[30]["09:05"] = True
+        result = await execute(plan, self.alt, self.store)
+        self.assertNotIn("❌", result)
+        self.assertEqual(self.created["datetime"], "2030-01-02T09:10:00")
+
+    async def test_auto_time_uses_earliest_master_and_original_master_breaks_ties(self):
+        plan = self.plan()
+        plan.steps[-1].args["auto_time"] = True
+        self.alt.working_masters.return_value = {30: "Мастер", 31: "Другой мастер"}
+        self.calendars = {30: {"10:00": True, "10:05": True, "10:10": True},
+                          31: {"09:00": True, "09:05": True, "09:10": True}}
+        await prepare_plan(plan, self.alt)
+        self.assertEqual(plan.execution_quote["next"]["staff"], 31)
+        self.assertEqual(plan.steps[-1].args["dt"].strftime("%H:%M"), "09:00")
+        self.calendars[30] = dict(self.calendars[31])
+        await prepare_plan(plan, self.alt)
+        self.assertEqual(plan.execution_quote["next"]["staff"], 30)
+
+    async def test_auto_time_without_working_masters_uses_waiting_at_nine(self):
+        self.alt.working_masters.return_value = {}
+        plan = self.plan()
+        plan.steps[-1].args["auto_time"] = True
+        await prepare_plan(plan, self.alt)
+        self.assertTrue(plan.execution_quote["next"]["waiting"])
+        self.assertEqual(plan.steps[-1].args["dt"].strftime("%H:%M"), "09:00")
+
+    async def test_auto_time_today_skips_past_slots(self):
+        self.alt._next_services = [{"id": 40, "staff": {30: 900}}]
+        self.alt._technical_break = 0
+        self.calendars = {30: {"09:00": True, "09:05": True, "09:10": True,
+                               "12:00": True, "12:05": True, "12:10": True, "12:15": True}}
+        chosen = await self.alt._first_available(self.alt._appointment(self.raw), None,
+                                                date(2030, 1, 2), datetime(2030, 1, 2, 12, 2))
+        self.assertEqual(chosen.dt.strftime("%H:%M"), "12:05")
+
+    async def test_explicit_time_is_not_changed_by_auto_rule(self):
+        plan = self.plan()
+        await prepare_plan(plan, self.alt)
+        self.assertNotIn("auto_time", plan.steps[-1].args)
+        self.assertEqual(plan.steps[-1].args["dt"].strftime("%H:%M"), "09:00")

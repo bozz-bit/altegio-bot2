@@ -58,7 +58,7 @@ def norm_time(t: str) -> str:
 
 def next_datetime(nv: dict, today: date) -> datetime:
     """Без года — ближайшая календарная дата, включая сегодня; учитываем 29 февраля."""
-    hour, minute = map(int, norm_time(nv["time"]).split(":"))
+    hour, minute = map(int, norm_time(nv.get("time") or "09:00").split(":"))
     years = [nv["year"]] if nv.get("year") else range(today.year, today.year + 9)
     for year in years:
         try:
@@ -141,12 +141,12 @@ def build_plan(p: dict, today: date, location_id: int = 785553) -> Plan:
         q.append("Какой комплекс ЛЭ поставить в следующую запись? Например, «1/3» — «ЛЭ Комплекс 1».")
     nv = None
     if r.next_visit is None:
-        q.append("Не указаны дата и время следующей записи.")
+        q.append("Не указана дата следующей записи.")
     else:
         try:
             nv = next_datetime(r.next_visit.model_dump(), today)
             current = datetime.combine(plan.visit_date, datetime.strptime(plan.time, "%H:%M").time()) if plan.time else None
-            if current and nv <= current:
+            if current and nv <= current and r.next_visit.time is not None:
                 q.append("Следующая запись должна быть позже закрываемого визита. Уточните дату и время.")
         except ValueError as exc:
             q.append(str(exc))
@@ -171,5 +171,10 @@ def build_plan(p: dict, today: date, location_id: int = 785553) -> Plan:
         amount = f"{r.pledge // 1000}к" if r.pledge % 1000 == 0 else f"{r.pledge} ₸"
         parts.append(f"пред {amount}")
     comment = " ".join(parts)
-    plan.steps.append(Step("create_next", f"Следующая запись {nv:%d.%m.%Y %H:%M}: {r.next_service or 'та же услуга'}, «ожидает»; тот же мастер, иначе другой свободный, иначе «Лист ожидания»; комментарий: {comment or 'пустой'}", {"dt": nv, "service": r.next_service, "comment_template": comment, "status": "waiting"}))
+    auto_time = r.next_visit.time is None
+    when = f"{nv:%d.%m.%Y}: первое свободное окно с 09:00" if auto_time else f"{nv:%d.%m.%Y %H:%M}"
+    args = {"dt": nv, "service": r.next_service, "comment_template": comment, "status": "waiting"}
+    if auto_time:
+        args["auto_time"] = True
+    plan.steps.append(Step("create_next", f"Следующая запись {when}: {r.next_service or 'та же услуга'}, «ожидает»; тот же мастер, иначе другой свободный, иначе «Лист ожидания»; комментарий: {comment or 'пустой'}", args))
     return plan

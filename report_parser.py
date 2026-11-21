@@ -39,7 +39,7 @@ SYSTEM = """Ты разбираешь отчёты косметологов кл
  "pledge": int,                  // "Залог" = сумма, которую надо оформить сертификатом
  "pledge_method": "cash"|"transfer"|null, // способ оплаты залога
  "next_service": str|null,       // услуга следующей записи; null = та же, что в этом визите
- "next_visit": {"day": int, "month": int, "time": "HH:MM"} или null,
+ "next_visit": {"day": int, "month": int, "time": "HH:MM" или null} или null,
  "total": int|null,              // "Общ" / "Итого"
  "questions": [str]              // всё, что непонятно. НИЧЕГО не выдумывай, спрашивай
 }
@@ -48,6 +48,12 @@ SYSTEM = """Ты разбираешь отчёты косметологов кл
 - Точка в числе разделяет тысячи: 686.000 = 686000, 1274.000 = 1274000.
 - Способ оплаты: "наличные" = cash, "перевод"/"каспи"/"qr" = transfer.
 - "По абонементу" = membership_visit=true, payments=[]. Это НЕ денежная оплата.
+- «По аб N1 4/5 / Полностью оплачен» без залога = membership_visit=true, payments=[].
+  N1 — обозначение абонемента, 4/5 — информация о посещениях, это не сумма и не услуга следующей записи.
+- «След сеанс: 27.12», «След визит: 27 декабря» и «След приход: 27/12» задают дату
+  следующей записи даже БЕЗ ВРЕМЕНИ. Всегда возвращай next_visit с этой датой и time=null,
+  не next_visit=null. Не спрашивай время: программа сама найдёт первое свободное окно с 09:00.
+  Не переноси время текущего визита в следующий. Если время явно указано — сохрани его.
 - "Залог: На ЛЭ": сумма залога стоит в следующей строке ("По аб ... 888.000"), это pledge, а не оплата абонементом.
 - Строки вида "1/3" или "Аб №1(5)" в отчёте с залогом: первая цифра = номер комплекса.
   next_service = "ЛЭ Комплекс <цифра>". Количество сеансов игнорируй.
@@ -96,6 +102,9 @@ JSON: {"client":"Ойгуль","time":"12:00","report_date":null,"main_services"
 
 Текст: Сымбат 9:00 / По абонементу / 31 января 9:00
 JSON: {"client":"Сымбат","time":"09:00","report_date":null,"main_services":[],"promo":false,"deposit_used":0,"payments":[],"membership_visit":true,"pledge":0,"next_service":null,"next_visit":{"day":31,"month":1,"time":"09:00"},"total":null,"questions":[]}
+
+Текст: Гуля 11:30 / По аб N1 4/5 / Полностью оплачен / След сеанс: 27.12
+JSON: {"client":"Гуля","time":"11:30","report_date":null,"main_services":[],"promo":false,"deposit_used":0,"payments":[],"membership_visit":true,"pledge":0,"pledge_method":null,"next_service":null,"next_visit":{"day":27,"month":12,"time":null},"total":null,"questions":[]}
 """
 
 
