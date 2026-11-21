@@ -46,6 +46,8 @@ class Plan:
     client_id: int | None = None
     reported_services: list[dict] = field(default_factory=list)
     execution_quote: dict | None = None
+    reported_debt: int | None = None
+    reported_prepayment: int | None = None
 
 
 def money(n: int) -> str:
@@ -84,6 +86,7 @@ def build_plan(p: dict, today: date, location_id: int = 785553) -> Plan:
 
     plan.client = r.client.strip() if r.client else ""
     plan.reported_services = [service.model_dump() for service in r.main_services]
+    plan.reported_debt, plan.reported_prepayment = r.debt, r.prepayment_left
     plan.time = norm_time(r.time) if r.time else ""
     q = plan.questions
     q.extend(russian_questions(r.questions))
@@ -166,10 +169,15 @@ def build_plan(p: dict, today: date, location_id: int = 785553) -> Plan:
         label = "наличные" if pledge_method == "cash" else "перевод"
         plan.steps.append(Step("create_certificate", f"Оформить сертификат на залог {money(r.pledge)} ({label})", {"amount": r.pledge, "method": pledge_method}))
     plan.steps.append(Step("mark_attended", "Текущий визит: «пришла», комментарий сохранить"))
-    parts = ["{balance}"] if r.membership_visit else []
-    if r.pledge:
-        amount = f"{r.pledge // 1000}к" if r.pledge % 1000 == 0 else f"{r.pledge} ₸"
-        parts.append(f"пред {amount}")
+    parts = ["ост {balance}"] if r.membership_visit else []
+    if r.debt:
+        parts.append(f"долг {r.debt}")
+    if r.pledge or r.prepayment_left:
+        if r.pledge and r.prepayment_left is not None and r.pledge != r.prepayment_left:
+            plan.questions.append("Сумма залога и указанной оставленной предоплаты отличаются. Уточните предоплату.")
+            plan.steps.clear()
+            return plan
+        parts.append(f"пред {r.prepayment_left or r.pledge}")
     comment = " ".join(parts)
     auto_time = r.next_visit.time is None
     when = f"{nv:%d.%m.%Y}: первое свободное окно с 09:00" if auto_time else f"{nv:%d.%m.%Y %H:%M}"

@@ -45,4 +45,6 @@ class Report(StrictModel):
     next_service: Text | None
     next_visit: NextVisit | None
     total: Amount | None
+    debt: Amount | None = None
+    prepayment_left: Amount | None = None
     questions: Annotated[list[Text], Field(max_length=20, description="Уточняющие вопросы косметологу только на русском языке. Если всё понятно — пустой список.")]

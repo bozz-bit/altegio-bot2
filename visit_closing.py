@@ -71,6 +71,35 @@ def membership_balance(member):
     return remaining, total
 
 
+def verify_membership_redemption(payment, sale, transactions, document_id):
+    """Один визит может породить use (9) и price recalculation (10).
+
+    Число визитов проверяется по изменению баланса, а не по числу денежных строк.
+    Коррекция обязана относиться к тому же документу, услуге и абонементу.
+    """
+    items = sale["state"]["items"]
+    if len(items) != 1 or sum(row.get("type_id") == 9 for row in transactions) != 1:
+        fail("Не подтверждена единственная операция использования абонемента.")
+    membership_id = payment["method"]["loyalty_abonement_id"]
+    if any(row.get("loyalty_abonement_id") != membership_id or row.get("type_id") not in (9, 10)
+           or row.get("status_id", 1) != 1 or row.get("document_id") != document_id
+           or row.get("sale_item_id") != items[0]["id"] or row.get("sale_item_type") != "service" for row in transactions):
+        fail("Не подтверждено списание выбранного абонемента и его пересчёт по этой услуге.")
+    operations = {row.get("operation_id") for row in transactions}
+    if len(operations) != 1:
+        fail("Обнаружены разные операции списания абонемента. Требуется проверка.")
+    try:
+        amounts = [Decimal(str(row["amount"])) for row in transactions]
+        if any(not amount.is_finite() for amount in amounts) or sum(amounts) != Decimal(payment["amount"]):
+            raise ValueError
+    except (InvalidOperation, KeyError, ValueError):
+        fail("Сумма использования абонемента и пересчёта не совпала с суммой визита.")
+    balances = {membership_balance(row.get("loyalty_abonement", {})) for row in transactions}
+    if balances != {(payment["before"] - 1, payment["total"])} or due(sale) != 0:
+        fail("Не подтверждено списание ровно одного визита с абонемента.")
+    return f"{payment['before'] - 1}/{payment['total']}"
+
+
 class VisitClosing:
     def _context_for(self, appt):
         context = getattr(self, "_closing", None)
@@ -197,6 +226,14 @@ class VisitClosing:
             payments.append(payment)
         if not payments or sum(p["amount"] for p in payments) != amount_due or (any(p["kind"] == "pay_membership" for p in payments) and len(payments) != 1):
             fail("Оплаты отчёта не покрывают точный остаток документа Altegio.")
+        from financial_context import financial_context
+        memberships = [p["method"]["loyalty_abonement_id"] for p in payments if p["kind"] == "pay_membership"]
+        finance = await financial_context(self, raw, memberships[0] if memberships else None,
+                                          plan.reported_debt, plan.reported_prepayment)
+        if memberships or plan.reported_debt is not None:
+            summary.append(f"Долг по выбранному абонементу проверен: {finance['debt']}.")
+        if finance["prepayment"] is not None:
+            summary.append(f"Остаток сертификатов проверен: {finance['prepayment']}.")
         next_args = plan.steps[-1].args
         auto_time = bool(next_args.get("auto_time") and preview)
         if (not auto_time and next_args["dt"] <= now) or next_args["dt"].date() < now.date() or next_args["dt"].second or next_args["dt"].minute % 5:
@@ -216,9 +253,10 @@ class VisitClosing:
         staff = await self.team_members()
         summary.append(f"Следующая запись: {prepared.dt:%d.%m.%Y %H:%M}. Мастер: {staff[prepared.team_member_id]}. Длительность: {duration // 60} мин. Статус: «ожидает».")
         # Не сохраняем номер абонемента, комментарий текущей записи и сырой ответ API.
-        quote = {"version": 1, "location": self.location_id, "appointment": current.id, "document": document_id,
+        quote = {"version": 2, "location": self.location_id, "appointment": current.id, "document": document_id,
                  "source": source_fingerprint(raw), "state": state_fingerprint(sale), "due": amount_due,
                  "payments": [{k: v for k, v in p.items() if k != "number"} for p in payments],
+                 "financial_context": finance,
                  "next": {"staff": prepared.team_member_id, "waiting": prepared.uses_waiting_list,
                           "services": [{"id": s["id"], "price": s["price"]} for s in self._next_services], "duration": duration,
                           "technical_break": self._technical_break, "dt": prepared.dt.isoformat()}}
@@ -367,13 +405,7 @@ class VisitClosing:
         if any(new.get(identity) != row for identity, row in old.items()) or not additions or before["state"][other] != after["state"][other]:
             fail("Не удалось проверить отдельную операцию оплаты. Повтор запрещён.")
         if kind == "pay_membership":
-            membership_id = payment["method"]["loyalty_abonement_id"]
-            if any(row.get("loyalty_abonement_id") != membership_id or row.get("type_id") != 9 or row.get("status_id", 1) != 1 for row in additions):
-                fail("Не подтверждено списание выбранного абонемента.")
-            balances = {membership_balance(row.get("loyalty_abonement", {})) for row in additions}
-            if balances != {(payment["before"] - 1, payment["total"])} or due(after) != 0:
-                fail("Не подтверждено списание ровно одного визита с абонемента.")
-            balance = f"{payment['before'] - 1}/{payment['total']}"
+            balance = verify_membership_redemption(payment, after, additions, context["document"])
         else:
             identity_key = "account_id" if kind == "pay_account" else "deposit_id"
             def identity(row):
@@ -415,6 +447,14 @@ class VisitClosing:
         prepared = context["prepared"]
         if (team_member_id, service, dt, status) != (prepared.team_member_id, prepared.service, prepared.dt, "waiting"):
             fail("Следующая запись не совпадает с подготовленным планом.")
+        finance = (prepared.quote or {}).get("financial_context")
+        if finance and (finance.get("membership") is not None or finance.get("prepayment") is not None):
+            from financial_context import financial_context
+            latest = await financial_context(self, await self._raw_record(appt.id), finance.get("membership"),
+                                              finance.get("reported_debt"), finance.get("prepayment"))
+            fields = ("membership", "debt", "prepayment", "purchase_document", "purchase_item", "certificates")
+            if any(latest.get(field) != finance.get(field) for field in fields):
+                fail("Перед следующей записью изменились долг или сертификат. Проверьте выполненные шаги; повторное списание запрещено.")
         if not prepared.uses_waiting_list and not await self.is_master_free(team_member_id, service, dt):
             fail("Окно следующего визита уже занято. Проверьте выполненные оплаты; повторное списание запрещено.")
         existing = await self.list_appointments(dt.date())
@@ -427,6 +467,9 @@ class VisitClosing:
                 "send_sms": False, "sms_remain_hours": 0, "email_remain_hours": 0,
                 "api_id": f"lalaser-next-{self.location_id}-{appt.id}"}
         result = (await self._request("POST", f"/locations/{self.location_id}/appointments", json=body))["data"]
+        # Сервер возвращает одну запись объектом; некоторые версии — массивом из одного объекта.
+        if isinstance(result, dict) and "id" in result:
+            result = [result]
         if not isinstance(result, list) or len(result) != 1:
             fail("Altegio не подтвердил создание единственной следующей записи.")
         identity = integer(result[0].get("id"), positive=True)

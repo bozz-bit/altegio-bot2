@@ -45,7 +45,7 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(steps[0].args["amount"], 300000)
         self.assertEqual(steps[1].args, {"amount": 386000, "method": "transfer"})
         self.assertEqual(steps[2].args, {"amount": 888000, "method": "transfer"})
-        self.assertEqual(steps[-1].args["comment_template"], "пред 888к")
+        self.assertEqual(steps[-1].args["comment_template"], "пред 888000")
         self.assertEqual(steps[-1].args["service"], "ЛЭ Комплекс 1")
 
     def test_promo_allocations(self):
@@ -54,13 +54,13 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(steps[0].args["price"], 550000)
         self.assertEqual(steps[1].args["amount"], 550000)
         self.assertEqual(steps[2].args["amount"], 200000)
-        self.assertEqual(steps[-1].args["comment_template"], "пред 200к")
+        self.assertEqual(steps[-1].args["comment_template"], "пред 200000")
 
     def test_membership_next_year(self):
         steps = self.plan(SYMBAT).steps
         self.assertEqual([s.kind for s in steps], ["pay_membership", "mark_attended", "create_next"])
         self.assertEqual(steps[-1].args["dt"], datetime(2027, 1, 31, 9))
-        self.assertEqual(steps[-1].args["comment_template"], "{balance}")
+        self.assertEqual(steps[-1].args["comment_template"], "ост {balance}")
         self.assertEqual(steps[-1].args["status"], "waiting")
 
     def test_low_pledge(self):
@@ -178,7 +178,7 @@ class RuleTests(unittest.TestCase):
 
     def test_pledge_remainder_is_not_lost(self):
         plan = self.plan(DURDONA, pledge=888500, total=1274500)
-        self.assertEqual(plan.steps[-1].args["comment_template"], "пред 888500 ₸")
+        self.assertEqual(plan.steps[-1].args["comment_template"], "пред 888500")
 
 
 if __name__ == "__main__":

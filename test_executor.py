@@ -77,7 +77,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         result = await execute(build_plan(SYMBAT, TODAY), alt, self.store)
         self.assertNotIn("❌", result)
         self.assertEqual([x[0] for x in alt.calls], ["membership", "attended", "next"])
-        self.assertEqual(alt.calls[-1][1][-2:], ("2/7", "waiting"))
+        self.assertEqual(alt.calls[-1][1][-2:], ("ост 2/7", "waiting"))
         self.assertEqual(alt.calls[-1][1][1], 30)
         self.assertEqual(alt.comment, "Не менять")
 
@@ -87,7 +87,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         before = copy.deepcopy(plan)
         await execute(plan, alt, self.store)
         self.assertEqual(alt.calls[-1][1][1], 99)
-        self.assertEqual(alt.calls[-1][1][-2:], ("пред 888к", "waiting"))
+        self.assertEqual(alt.calls[-1][1][-2:], ("пред 888000", "waiting"))
         self.assertEqual(plan, before)
 
     async def test_promo(self):

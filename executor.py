@@ -25,6 +25,11 @@ async def prepare_plan(plan: Plan, alt: Altegio) -> list[str]:
                           f"время подобрано автоматически с 09:00; комментарий: {next_step.args['comment_template'] or 'пустой'}")
     plan.appointment_id, plan.client_id = appt.id, appt.client_id
     plan.execution_quote = prepared.quote
+    if prepared.quote:
+        memberships = [p for p in prepared.quote["payments"] if p["kind"] == "pay_membership"]
+        if len(memberships) == 1:
+            payment = memberships[0]
+            next_step.text = next_step.text.replace("{balance}", f"{payment['before'] - 1}/{payment['total']}")
     return prepared.summary
 
 
@@ -87,9 +92,11 @@ async def execute(plan: Plan, alt: Altegio, store: Store) -> str:
             done.append("✅ " + text)
         store.finish(alt.location_id, appt.id, "done")
     except Exception as exc:
-        logging.warning("Execution stopped on %s: %s", step.kind, type(exc).__name__)
+        logging.warning("Execution stopped on %s: %s%s", step.kind, type(exc).__name__, f": {exc}" if isinstance(exc, AltegioError) else "")
         store.finish(alt.location_id, appt.id, "needs_review")
         done.append(f"❌ Остановился на шаге {number}: {step.text}")
+        if isinstance(exc, AltegioError):
+            done.append("Причина: " + str(exc))
         done.append("Результат этого шага может быть неизвестен. Проверьте Altegio и журнал; автоматически повторять нельзя.")
     return "\n".join(done)
 

@@ -33,6 +33,8 @@ class ClosingTests(unittest.IsolatedAsyncioTestCase):
         self.posts, self.created = [], None
         self.mode = None
         self.calendars = None
+        self.purchase_debt = 0
+        self.certificates = []
         self.patches = [patch.object(self.alt, "_request", new=self.request),
                         patch.object(self.alt, "working_masters", new=AsyncMock(return_value={30: "Мастер"})),
                         patch.object(self.alt, "team_members", new=AsyncMock(return_value={30: "Мастер", 31: "Другой мастер", 99: "Лист ожидания"})),
@@ -47,13 +49,14 @@ class ClosingTests(unittest.IsolatedAsyncioTestCase):
         self.store.close()
         self.temp.cleanup()
 
-    def plan(self, kind="cash"):
+    def plan(self, kind="cash", **overrides):
         membership = kind == "membership"
         report = dict(SYMBAT, client="Тестовая Клиентка", time="09:00", report_date={"day": 2, "month": 1, "year": 2020},
                       next_visit={"day": 2, "month": 1, "year": 2030, "time": "09:00"}, membership_visit=membership,
                       main_services=[] if membership else [{"name": "ЛЭ Комплекс 1", "price": 100000}],
                       payments=[] if membership or kind == "deposit" else [{"method": kind, "amount": 100000}],
                       deposit_used=100000 if kind == "deposit" else 0, total=0 if kind in ("membership", "deposit") else 100000)
+        report.update(overrides)
         plan = build_plan(report, date(2026, 11, 21), LOCATION)
         self.assertFalse(plan.questions)
         plan.appointment_id, plan.client_id = 10, 20
@@ -76,6 +79,16 @@ class ClosingTests(unittest.IsolatedAsyncioTestCase):
 
     async def request(self, method, path, **kwargs):
         if method == "GET":
+            if path == "/loyalty/memberships":
+                return {"data": [{"id": 80, "goods_transaction_id": 200}]}
+            if "/storage_operations/goods_transactions/" in path:
+                return {"data": {"id": 200, "document_id": 210, "company_id": LOCATION, "client_id": 20}}
+            if path.endswith("/sale/210"):
+                return {"data": {"state": {"items": [{"id": 200, "good_id": 300, "cost_to_pay_total": 300000}],
+                                           "payment_transactions": [{"id": 400, "sale_item_id": 200, "amount": 300000 - self.purchase_debt}], "loyalty_transactions": []},
+                                 "payment_methods": [{"slug": "account", "is_applicable": True, "applicable_amount": self.purchase_debt}]}}
+            if path == "/loyalty/gift_cards":
+                return {"data": self.certificates}
             if "/appointments/" in path and "/attendances/" not in path:
                 return {"data": copy.deepcopy(self.created if path.endswith("/11") else self.raw)}
             if "/attendances/" in path:
@@ -108,7 +121,19 @@ class ClosingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("amount", payment)
                 self.member["united_balance"] -= 2 if self.mode == "wrong_membership_count" else 1
                 self.sale["state"]["loyalty_transactions"].append({"id": 100 + len(self.posts), "type_id": 9,
-                                                                  "loyalty_abonement_id": 80, "loyalty_abonement": copy.deepcopy(self.member), "amount": self.remaining})
+                                                                  "loyalty_abonement_id": 80, "loyalty_abonement": copy.deepcopy(self.member), "amount": self.remaining,
+                                                                  "document_id": 60, "operation_id": 700, "sale_item_id": 70, "sale_item_type": "service"})
+                if self.mode in ("price_correction", "wrong_correction_member", "wrong_correction_item", "double_membership_use"):
+                    primary = self.sale["state"]["loyalty_transactions"][-1]
+                    primary["amount"] -= 12000
+                    correction = dict(primary, id=primary["id"] + 1, type_id=10, amount=12000)
+                    if self.mode == "wrong_correction_member":
+                        correction["loyalty_abonement_id"] = 81
+                    if self.mode == "wrong_correction_item":
+                        correction["sale_item_id"] = 71
+                    if self.mode == "double_membership_use":
+                        correction["type_id"] = 9
+                    self.sale["state"]["loyalty_transactions"].append(correction)
                 self.remaining = 0
             self.raw["attendance"] = 1
             if self.mode == "timeout_after_payment":
@@ -124,11 +149,15 @@ class ClosingTests(unittest.IsolatedAsyncioTestCase):
             body = kwargs["json"]
             self.created = copy.deepcopy(self.raw)
             self.created.update(id=11, staff_id=body["staff_id"], datetime=body["datetime"], attendance=0, comment=body["comment"], seance_length=body["seance_length"])
+            if self.mode == "dict_booking":
+                return {"data": {"id": 11}}
+            if self.mode == "unknown_booking_response":
+                return {"data": {"unexpected": True}}
             return {"data": [{"id": 11}]}
         raise AssertionError("Неожиданное изменение: " + path)
 
-    async def prepared(self, kind="cash"):
-        plan = self.plan(kind)
+    async def prepared(self, kind="cash", **overrides):
+        plan = self.plan(kind, **overrides)
         await prepare_plan(plan, self.alt)
         self.assertFalse(self.posts)
         return plan
@@ -159,7 +188,7 @@ class ClosingTests(unittest.IsolatedAsyncioTestCase):
         result = await execute(await self.prepared("membership"), self.alt, self.store)
         self.assertNotIn("❌", result)
         self.assertEqual(self.member["united_balance"], 2)
-        self.assertEqual(self.created["comment"], "2/7")
+        self.assertEqual(self.created["comment"], "ост 2/7")
         self.assertEqual(len([path for path, _ in self.posts if path.endswith("/payment")]), 1)
 
     async def test_ambiguous_accounts_memberships_and_multiple_writeoffs_stop_before_money(self):
@@ -281,6 +310,131 @@ class ClosingTests(unittest.IsolatedAsyncioTestCase):
                           lambda: self.alt.create_appointment(wrong, 30, None, plan.steps[-1].args["dt"], "")):
             with self.assertRaises(AltegioError):
                 await operation()
+        self.assertFalse(self.posts)
+
+    async def test_membership_price_recalculation_is_not_a_second_visit(self):
+        plan = await self.prepared("membership")
+        self.assertNotIn("{balance}", plan.steps[-1].text)
+        self.assertIn("2/7", plan.steps[-1].text)
+        self.mode = "price_correction"
+        result = await execute(plan, self.alt, self.store)
+        self.assertNotIn("❌", result)
+        self.assertEqual(self.member["united_balance"], 2)
+        self.assertEqual(self.created["comment"], "ост 2/7")
+        references = self.store.db.execute("SELECT body FROM execution_results WHERE step=1").fetchone()[0]
+        self.assertEqual(len(json.loads(references)["transaction_ids"]), 2)
+
+    async def test_wrong_price_correction_or_double_use_never_passes_verification(self):
+        for mode in ("wrong_correction_member", "wrong_correction_item", "double_membership_use"):
+            # Проверяем валидатор отдельно: чужие строки нельзя принять как пересчёт.
+            from visit_closing import verify_membership_redemption
+            payment = {"method": {"loyalty_abonement_id": 80}, "amount": 100000, "before": 3, "total": 7}
+            member = dict(self.member, united_balance=2)
+            transactions = [{"id": 101, "type_id": 9, "loyalty_abonement_id": 80, "loyalty_abonement": member,
+                             "amount": 88000, "document_id": 60, "operation_id": 700, "sale_item_id": 70, "sale_item_type": "service"}]
+            correction = dict(transactions[0], id=102, type_id=10, amount=12000)
+            correction[{"wrong_correction_member": "loyalty_abonement_id", "wrong_correction_item": "sale_item_id", "double_membership_use": "type_id"}[mode]] = {"wrong_correction_member": 81, "wrong_correction_item": 71, "double_membership_use": 9}[mode]
+            self.remaining = 0
+            self.sale["payment_methods"] = self.payment_options()
+            with self.subTest(mode=mode), self.assertRaises(AltegioError):
+                verify_membership_redemption(payment, self.sale, [*transactions, correction], 60)
+
+    async def failed_membership_with_confirmed_plan(self):
+        plan = await self.prepared("membership")
+        day = date(2026, 11, 21)
+        key = self.store.put(1, 2, "confirmed test report", plan, day)
+        self.store.claim(key, 1, 2, "ok", day)
+        self.store.begin_execution(LOCATION, 10)
+        self.store.event(LOCATION, 10, 1, "pay_membership", "started")
+        self.mode = "price_correction"
+        await self.alt.pay_with_membership(self.alt._closing["appointment"])
+        self.store.finish(LOCATION, 10, "needs_review")
+        return key
+
+    async def test_recovery_verifies_payment_and_only_creates_approved_next_booking(self):
+        from recovery import recover_membership_booking
+        key = await self.failed_membership_with_confirmed_plan()
+        dry = await recover_membership_booking(self.store, self.alt, key, 1, 2)
+        self.assertEqual(dry["comment"], "ост 2/7")
+        self.assertEqual(len(self.posts), 1)
+        result = await recover_membership_booking(self.store, self.alt, key, 1, 2, apply=True)
+        self.assertEqual(result["next_appointment_id"], 11)
+        self.assertEqual(self.member["united_balance"], 2)
+        self.assertEqual(len([path for path, _ in self.posts if path.endswith("/payment")]), 1)
+        self.assertEqual(self.store.db.execute("SELECT state FROM executions").fetchone()[0], "done")
+        with self.assertRaises(AltegioError):
+            await recover_membership_booking(self.store, self.alt, key, 1, 2, apply=True)
+
+    async def test_recovery_requires_original_owner_confirmation(self):
+        from recovery import recover_membership_booking
+        key = await self.failed_membership_with_confirmed_plan()
+        with self.assertRaises(AltegioError):
+            await recover_membership_booking(self.store, self.alt, key, 999, 2, apply=True)
+        self.assertEqual(len(self.posts), 1)
+
+    async def test_recovery_does_not_move_occupied_confirmed_time(self):
+        from recovery import recover_membership_booking
+        key = await self.failed_membership_with_confirmed_plan()
+        self.mode = "busy"
+        with self.assertRaises(AltegioError):
+            await recover_membership_booking(self.store, self.alt, key, 1, 2, apply=True)
+        self.assertEqual(len(self.posts), 1)
+
+    async def test_booking_object_response_is_verified_without_a_retry(self):
+        plan = await self.prepared()
+        self.mode = "dict_booking"
+        self.assertNotIn("❌", await execute(plan, self.alt, self.store))
+        self.assertEqual(self.created["id"], 11)
+
+    async def test_reconcile_created_booking_uses_only_reads(self):
+        from recovery import recover_membership_booking, reconcile_existing_booking
+        key = await self.failed_membership_with_confirmed_plan()
+        self.mode = "unknown_booking_response"
+        with self.assertRaises(AltegioError):
+            await recover_membership_booking(self.store, self.alt, key, 1, 2, apply=True)
+        self.alt.list_appointments.return_value = [self.alt._appointment(self.created)]
+        count = len(self.posts)
+        result = await reconcile_existing_booking(self.store, self.alt, key, 1, 2)
+        self.assertEqual(result["next_appointment_id"], 11)
+        self.assertEqual(len(self.posts), count)
+        self.assertEqual(self.store.db.execute("SELECT state FROM executions").fetchone()[0], "done")
+
+    async def test_matching_debt_written_after_balance_without_paying_it_again(self):
+        self.purchase_debt = 100000
+        plan = await self.prepared("membership", debt=100000)
+        result = await execute(plan, self.alt, self.store)
+        self.assertNotIn("❌", result)
+        self.assertEqual(self.created["comment"], "ост 2/7 долг 100000")
+        self.assertEqual(self.purchase_debt, 100000)
+        self.assertEqual(len([path for path, _ in self.posts if path.endswith("/payment")]), 1)
+
+    async def test_missing_or_incorrect_debt_stops_before_any_write(self):
+        self.purchase_debt = 100000
+        for debt in (None, 0, 200000):
+            with self.subTest(debt=debt), self.assertRaises(AltegioError):
+                await self.prepared("membership", debt=debt)
+        self.assertFalse(self.posts)
+
+    async def test_explicit_zero_debt_also_checks_the_only_membership(self):
+        self.purchase_debt = 100000
+        with self.assertRaises(AltegioError):
+            await self.prepared("cash", debt=0)
+        self.assertFalse(self.posts)
+
+    async def test_certificate_prepayment_is_verified_and_not_charged_again(self):
+        self.certificates = [{"id": 500, "balance": 200000, "expiration_date": None}]
+        plan = await self.prepared(prepayment_left=200000)
+        day = date(2026, 11, 21)
+        key = self.store.put(1, 2, "test", plan, day)
+        restored = self.store.claim(key, 1, 2, "ok", day)
+        self.assertNotIn("❌", await execute(restored, self.alt, self.store))
+        self.assertEqual(self.created["comment"], "пред 200000")
+        self.assertEqual(self.certificates[0]["balance"], 200000)
+
+    async def test_certificate_mismatch_prevents_writes(self):
+        self.certificates = [{"id": 500, "balance": 100000}]
+        with self.assertRaises(AltegioError):
+            await self.prepared(prepayment_left=200000)
         self.assertFalse(self.posts)
 
     async def test_date_only_finds_first_full_window_and_freezes_it_for_confirmation(self):

@@ -41,6 +41,8 @@ SYSTEM = """Ты разбираешь отчёты косметологов кл
  "next_service": str|null,       // услуга следующей записи; null = та же, что в этом визите
  "next_visit": {"day": int, "month": int, "time": "HH:MM" или null} или null,
  "total": int|null,              // "Общ" / "Итого"
+ "debt": int|null,               // долг по используемому абонементу; null, если не указан
+ "prepayment_left": int|null,    // оставленная предоплата / остаток сертификата для комментария
  "questions": [str]              // всё, что непонятно. НИЧЕГО не выдумывай, спрашивай
 }
 
@@ -48,6 +50,12 @@ SYSTEM = """Ты разбираешь отчёты косметологов кл
 - Точка в числе разделяет тысячи: 686.000 = 686000, 1274.000 = 1274000.
 - Способ оплаты: "наличные" = cash, "перевод"/"каспи"/"qr" = transfer.
 - "По абонементу" = membership_visit=true, payments=[]. Это НЕ денежная оплата.
+- «Долг: 100000» — debt=100000, это не новая оплата и не стоимость услуги.
+  «Полностью оплачен» про абонемент — debt=0. Неуказанный долг — null, а не выдуманный ноль.
+- «Оставила предоплату 200000», «пред 200000» — prepayment_left=200000: это остаток
+  сертификата для следующего комментария, который программа сверит в Altegio.
+  Не добавляй эту справочную сумму в payments и deposit_used и не создавай залог.
+  Это отличается от обычной строки «Предоплата: X», которая означает deposit_used=X.
 - «По аб N1 4/5 / Полностью оплачен» без залога = membership_visit=true, payments=[].
   N1 — обозначение абонемента, 4/5 — информация о посещениях, это не сумма и не услуга следующей записи.
 - «След сеанс: 27.12», «След визит: 27 декабря» и «След приход: 27/12» задают дату
@@ -104,7 +112,10 @@ JSON: {"client":"Ойгуль","time":"12:00","report_date":null,"main_services"
 JSON: {"client":"Сымбат","time":"09:00","report_date":null,"main_services":[],"promo":false,"deposit_used":0,"payments":[],"membership_visit":true,"pledge":0,"next_service":null,"next_visit":{"day":31,"month":1,"time":"09:00"},"total":null,"questions":[]}
 
 Текст: Гуля 11:30 / По аб N1 4/5 / Полностью оплачен / След сеанс: 27.12
-JSON: {"client":"Гуля","time":"11:30","report_date":null,"main_services":[],"promo":false,"deposit_used":0,"payments":[],"membership_visit":true,"pledge":0,"pledge_method":null,"next_service":null,"next_visit":{"day":27,"month":12,"time":null},"total":null,"questions":[]}
+JSON: {"client":"Гуля","time":"11:30","report_date":null,"main_services":[],"promo":false,"deposit_used":0,"payments":[],"membership_visit":true,"pledge":0,"pledge_method":null,"next_service":null,"next_visit":{"day":27,"month":12,"time":null},"total":null,"debt":0,"prepayment_left":null,"questions":[]}
+
+Текст: Тестовая 11:30 / По абонементу / Долг 100000 / Оставила предоплату 200000 / След сеанс 27.12
+JSON: {"client":"Тестовая","time":"11:30","report_date":null,"main_services":[],"promo":false,"deposit_used":0,"payments":[],"membership_visit":true,"pledge":0,"pledge_method":null,"next_service":null,"next_visit":{"day":27,"month":12,"time":null},"total":null,"debt":100000,"prepayment_left":200000,"questions":[]}
 """
 
 
