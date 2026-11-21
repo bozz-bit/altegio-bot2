@@ -44,10 +44,12 @@ class Plan:
     location_id: int | None = None
     appointment_id: int | None = None
     client_id: int | None = None
+    reported_services: list[dict] = field(default_factory=list)
+    execution_quote: dict | None = None
 
 
 def money(n: int) -> str:
-    return f"{n:,}".replace(",", " ") + " ₸"
+    return f"{n:,}".replace(",", " ")
 
 
 def norm_time(t: str) -> str:
@@ -81,6 +83,7 @@ def build_plan(p: dict, today: date, location_id: int = 785553) -> Plan:
         return plan
 
     plan.client = r.client.strip() if r.client else ""
+    plan.reported_services = [service.model_dump() for service in r.main_services]
     plan.time = norm_time(r.time) if r.time else ""
     q = plan.questions
     q.extend(russian_questions(r.questions))

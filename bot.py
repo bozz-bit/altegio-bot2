@@ -16,7 +16,7 @@ from aiogram.filters import Command, CommandStart  # noqa: E402
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup  # noqa: E402
 
 from altegio import Altegio, AltegioError, Appointment, same_name  # noqa: E402
-from executor import execute, execute_no_show  # noqa: E402
+from executor import execute, execute_no_show, prepare_plan  # noqa: E402
 from report_parser import ReportInputError, parse_report, report_messages  # noqa: E402
 from clarifications import questions_for_user  # noqa: E402
 from rules import build_plan  # noqa: E402
@@ -335,6 +335,18 @@ async def handle_report(m: Message):
                          messages + [{"role": "assistant", "content": question_text}], today)
         await m.answer(f"Филиал: {short_title(location_id)}\nНужно уточнить:\n{question_text}\n\nОтветьте одним сообщением — повторять отчёт не нужно. Для другого клиента нажмите «Новый отчёт».", reply_markup=MAIN_MENU)
         return
+    try:
+        await m.answer("Отчёт разобран. Проверяю оплату, абонемент и следующее окно в Altegio…")
+        details = await prepare_plan(plan, Altegio(location_id=location_id))
+    except AltegioError as exc:
+        store.save_draft(m.from_user.id, m.chat.id, location_id,
+                         messages + [{"role": "assistant", "content": str(exc)}], today)
+        await m.answer(str(exc) + "\nНичего не изменено.", reply_markup=MAIN_MENU)
+        return
+    except Exception as exc:
+        logging.warning("Plan preparation stopped: %s", type(exc).__name__)
+        await m.answer("Не удалось проверить план в Altegio. Ничего не изменено. Пришлите отчёт повторно чуть позже.")
+        return
     store.clear_draft(m.from_user.id, m.chat.id)
     try:
         key = store.put(m.from_user.id, m.chat.id, json.dumps(messages, ensure_ascii=False), plan, today)
@@ -346,7 +358,7 @@ async def handle_report(m: Message):
         InlineKeyboardButton(text="✖ Отмена", callback_data=f"no:{key}"),
     ]])
     lines = "\n".join(f"{i}. {s.text}" for i, s in enumerate(plan.steps, 1))
-    preview = f"Филиал: {short_title(location_id)}\n{plan.client}, {plan.visit_date:%d.%m.%Y} {plan.time}\n{lines}"
+    preview = f"Филиал: {short_title(location_id)}\n{plan.client}, {plan.visit_date:%d.%m.%Y} {plan.time}\nСуммы — в валюте выбранного филиала, без конвертации.\n{lines}\n" + "\n".join(details)
     if len(preview) > 3500:
         await reply_chunks(m, preview)
         preview = "Подтвердить план выше?"

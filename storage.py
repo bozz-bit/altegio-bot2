@@ -28,6 +28,10 @@ class Store:
             CREATE TABLE IF NOT EXISTS events (
                 location INTEGER, appointment INTEGER, step INTEGER, kind TEXT, state TEXT
             );
+            CREATE TABLE IF NOT EXISTS execution_results (
+                location INTEGER, appointment INTEGER, step INTEGER, body TEXT,
+                PRIMARY KEY(location, appointment, step)
+            );
             CREATE TABLE IF NOT EXISTS user_locations (
                 owner INTEGER, chat INTEGER, location INTEGER,
                 PRIMARY KEY(owner, chat)
@@ -159,6 +163,10 @@ class Store:
     def finish(self, location: int, appointment: int, state: str):
         with self.db:
             self.db.execute("UPDATE executions SET state=? WHERE location=? AND appointment=?", (state, location, appointment))
+
+    def result(self, location: int, appointment: int, step: int, body: dict):
+        with self.db:
+            self.db.execute("INSERT INTO execution_results VALUES (?,?,?,?)", (location, appointment, step, json.dumps(body)))
 
     def close(self):
         self.db.close()

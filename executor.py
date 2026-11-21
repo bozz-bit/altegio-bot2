@@ -9,6 +9,20 @@ from storage import Store
 KINDS = {"set_promo", "pay_deposit", "pay_account", "pay_membership", "create_certificate", "mark_attended", "create_next"}
 
 
+async def prepare_plan(plan: Plan, alt: Altegio) -> list[str]:
+    """Проверить конкретные кассу/абонемент и следующее окно до подтверждения."""
+    if plan.questions or not plan.steps or plan.location_id != alt.location_id:
+        raise AltegioError("План не готов к проверке Altegio.")
+    appt = await alt.get_appointment(plan.appointment_id) if plan.appointment_id else await alt.find_appointment(plan.client, plan.visit_date, plan.time)
+    if appt.dt.date() != plan.visit_date or appt.dt.strftime("%H:%M") != plan.time or not same_name(appt.client_name, plan.client) or (plan.client_id is not None and plan.client_id != appt.client_id):
+        raise AltegioError("Запись клиента изменилась. Пришлите отчёт заново.")
+    appt = await alt.validate_actionable(appt)
+    prepared = await alt.prepare_execution(appt, plan, preview=True)
+    plan.appointment_id, plan.client_id = appt.id, appt.client_id
+    plan.execution_quote = prepared.quote
+    return prepared.summary
+
+
 async def execute(plan: Plan, alt: Altegio, store: Store) -> str:
     if plan.location_id != alt.location_id:
         return "Филиал плана не совпадает с подключением Altegio. Ничего не выполнено."
@@ -29,6 +43,8 @@ async def execute(plan: Plan, alt: Altegio, store: Store) -> str:
         next_step = plan.steps[-1]
         if prepared.dt != next_step.args["dt"] or prepared.service != next_step.args["service"] or prepared.team_member_id <= 0:
             raise ValueError("Некорректный результат подготовки.")
+    except AltegioError as exc:
+        return str(exc) + " Ничего не изменено."
     except Exception as exc:
         logging.warning("Preflight stopped: %s", type(exc).__name__)
         return "Проверка Altegio не пройдена: проверьте подключение API, запись, баланс и доступность следующей записи. Ничего не изменено."
@@ -38,6 +54,7 @@ async def execute(plan: Plan, alt: Altegio, store: Store) -> str:
     done, balance = [], ""
     try:
         for number, step in enumerate(plan.steps, 1):
+            alt.last_result = None
             store.event(alt.location_id, appt.id, number, step.kind, "started")
             args, text = step.args, step.text
             if step.kind == "set_promo":
@@ -60,6 +77,8 @@ async def execute(plan: Plan, alt: Altegio, store: Store) -> str:
                 if prepared.uses_waiting_list:
                     text += " (нет подходящего свободного мастера: Лист ожидания)"
             store.event(alt.location_id, appt.id, number, step.kind, "done")
+            if alt.last_result:
+                store.result(alt.location_id, appt.id, number, alt.last_result)
             done.append("✅ " + text)
         store.finish(alt.location_id, appt.id, "done")
     except Exception as exc:

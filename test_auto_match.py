@@ -68,6 +68,7 @@ class AutoMatchBotTests(unittest.IsolatedAsyncioTestCase):
         self.store = Store(str(Path(self.tmp.name) / "bot.sqlite3"))
         self.store.set_location(OWNER, CHAT, FIRST)
         self.patches = [patch.object(bot, "store", self.store), patch.object(bot, "local_day", return_value=TODAY),
+                        patch.object(bot, "prepare_plan", new=AsyncMock(return_value=[])),
                         patch.object(Message, "answer", new=AsyncMock())]
         for mock in self.patches:
             mock.start()

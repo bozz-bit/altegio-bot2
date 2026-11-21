@@ -40,6 +40,7 @@ class LocationTests(unittest.IsolatedAsyncioTestCase):
         self.store = Store(self.path)
         self.patches = [patch.object(bot, "store", self.store), patch.object(bot, "ALLOWED", {OWNER}),
                         patch.object(bot, "match_report", new=AsyncMock(return_value=None)),
+                        patch.object(bot, "prepare_plan", new=AsyncMock(return_value=[])),
                         patch.object(bot, "locks", {}), patch.object(Message, "answer", new=AsyncMock()),
                         patch.object(Message, "edit_text", new=AsyncMock()),
                         patch.object(Message, "edit_reply_markup", new=AsyncMock())]

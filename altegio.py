@@ -1,4 +1,4 @@
-"""Altegio: чтение записей/расписания и неявка; финансовое закрытие пока заглушка.
+"""Altegio: записи, расписание, неявка и закрытие (VisitClosing).
 
 Авторизация (из документации): заголовки
   Authorization: Bearer <partner_token>, User <user_token>
@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
+from visit_closing import VisitClosing
 
 
 BASE = "https://api.alteg.io/api/v1"
@@ -59,9 +60,11 @@ class Prepared:
     service: str | None
     dt: object
     uses_waiting_list: bool = False
+    quote: dict | None = None
+    summary: list[str] = field(default_factory=list)
 
 
-class Altegio:
+class Altegio(VisitClosing):
     def __init__(self, location_id: int | None = None):
         self.location_id = LOCATION_ID if location_id is None else location_id
         if type(self.location_id) is not int or self.location_id <= 0:
@@ -259,27 +262,20 @@ class Altegio:
         if verified.attendance != -1:
             raise AltegioError("Повторная проверка статуса не пройдена. Проверьте Altegio вручную.")
 
-    # ---- методы, которые нужно реализовать ----
-    async def prepare_execution(self, appt: Appointment, plan) -> Prepared:
+    # Финансовые методы используют проверки и реализацию VisitClosing.
+    async def prepare_execution(self, appt: Appointment, plan, *, preview=False) -> Prepared:
         """Только чтение, НИКАКИХ изменений.
 
-        До любых списаний проверить принадлежность записи филиалу/клиенту, её статус,
-        актуальную цену услуг, достаточный депозит, однозначный активный абонемент
-        и доступный визит. Для set_promo подтвердить первый визит по акции.
-        Разрешить точные ID услуг, касс, сертификата и сотрудника «Лист ожидания».
-        Даты плана заданы в BUSINESS_TIMEZONE; преобразовать в формат API явно.
-        Использовать choose_next_master: тот же мастер при свободном окне полной
-        длительности и подходящей услуге, иначе другой свободный рабочий мастер,
-        иначе «Лист ожидания» данного филиала. Ошибки API не означают отсутствие окон.
-        Проверить возможность создания записи и вернуть Prepared.
-        Если нужны уточнения или возможности API не хватает — ошибка до записи.
-        При реализации операций использовать подготовленные и проверенные ID.
+        Реализованы обычные оплаты и конечный единый баланс абонемента.
+        Акции/сертификаты и неподдержанные сложные визиты блокируются до изменений.
+        preview=True создаёт проверенные параметры для личного подтверждения;
+        при исполнении требуется совпадение с plan.execution_quote.
         """
-        raise NotImplementedError("Altegio API ещё не подключён: изменения запрещены.")
+        return await super().prepare_execution(appt, plan, preview=preview)
 
     async def mark_attended(self, appt: Appointment) -> None:
         """Поставить «пришла». НЕ передавать/изменять комментарий текущей записи."""
-        raise NotImplementedError
+        return await super().mark_attended(appt)
 
     async def find_appointment(self, client: str, day, time: str) -> Appointment:
         """Найти запись клиента на дату и время. Если найдено 0 или несколько, бросить ошибку."""
@@ -294,15 +290,15 @@ class Altegio:
 
     async def pay_with_deposit(self, appt: Appointment, amount: int) -> None:
         """Списать amount с депозита клиента."""
-        raise NotImplementedError
+        return await super().pay_with_deposit(appt, amount)
 
     async def pay_with_account(self, appt: Appointment, method: str, amount: int) -> None:
         """Оплата кассой: method = cash (Наличные) или transfer (Каспи перевод / QR)."""
-        raise NotImplementedError
+        return await super().pay_with_account(appt, method, amount)
 
     async def pay_with_membership(self, appt: Appointment) -> str:
         """Найти активный абонемент клиента, списать визит. Вернуть остаток, например '2/7'."""
-        raise NotImplementedError
+        return await super().pay_with_membership(appt)
 
     async def create_certificate(self, client_id: int, amount: int, method: str) -> None:
         """Оформить и оплатить сертификат на сумму залога указанным способом.
@@ -313,7 +309,7 @@ class Altegio:
 
     async def is_master_free(self, team_member_id: int, service: str | None, dt) -> bool:
         """Проверить услугу, полную длительность, рабочее окно и занятость; ошибка API — исключение."""
-        raise NotImplementedError
+        return await super().is_master_free(team_member_id, service, dt)
 
     async def choose_next_master(self, appt: Appointment, service: str | None, dt) -> Prepared:
         """Приоритет следующего визита. Только чтение, создание пока не подключено."""
@@ -333,4 +329,4 @@ class Altegio:
     async def create_appointment(self, appt: Appointment, team_member_id: int, service: str | None,
                                  dt, comment: str, status: str = "waiting") -> None:
         """Создать запись. service=None значит та же услуга, что в appt."""
-        raise NotImplementedError
+        return await super().create_appointment(appt, team_member_id, service, dt, comment, status)

@@ -1,0 +1,393 @@
+"""Реальные операции закрытия. Все ID берутся из чтения Altegio, не из ответа ИИ.
+
+Документация: create_payment_with_loyalty_methods / get_sale_transaction,
+update_appointment_attendance, create_appointment. Перезаписи целого визита нет.
+"""
+import asyncio
+import hashlib
+import json
+import os
+from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from zoneinfo import ZoneInfo
+
+
+def fail(message):
+    from altegio import AltegioError
+    raise AltegioError(message)
+
+
+def integer(value, *, positive=False):
+    try:
+        number = Decimal(str(value))
+        if isinstance(value, bool) or not number.is_finite() or number != number.to_integral_value() or number < (1 if positive else 0):
+            raise ValueError
+        return int(number)
+    except (InvalidOperation, TypeError, ValueError):
+        fail("Altegio вернул неподдерживаемую сумму или количество. Ничего автоматически не округляю.")
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def normalized(value):
+    return " ".join(value.casefold().replace("ё", "е").split())
+
+
+def due(sale):
+    # Кассы возвращают доступную к оплате сумму всего документа, включая ноль
+    # после погашения. Не считаем сумму списания абонемента денежной выручкой.
+    amounts = {integer(m["applicable_amount"]) for m in sale["payment_methods"]
+               if m.get("slug") == "account" and m.get("is_applicable") is True}
+    if len(amounts) != 1:
+        fail("Не удалось однозначно проверить неоплаченный остаток визита.")
+    return amounts.pop()
+
+
+def state_fingerprint(sale):
+    state = sale["state"]
+    return digest({key: sorted(state[key], key=lambda row: integer(row["id"], positive=True))
+                   for key in ("items", "payment_transactions", "loyalty_transactions")})
+
+
+def source_fingerprint(raw):
+    return digest({"id": raw["id"], "location": raw.get("company_id", raw.get("location_id")), "client": (raw.get("client") or {}).get("id"),
+                   "staff": raw.get("staff_id", raw.get("team_member_id")),
+                   "date": raw.get("datetime") or raw.get("date"),
+                   "comment": raw.get("comment", ""),
+                   "duration": raw.get("seance_length"), "technical_break": raw.get("technical_break_duration"),
+                   "services": [{k: s.get(k) for k in ("id", "cost", "manual_cost", "amount", "discount")}
+                                for s in raw.get("services", [])]})
+
+
+def membership_balance(member):
+    if member.get("is_frozen") or member.get("is_united_balance") is not True or member.get("is_united_balance_unlimited") is not False:
+        fail("Для этого абонемента пока нельзя проверить остаток в формате «остаток/всего». Нужна ручная проверка.")
+    remaining = integer(member.get("united_balance"))
+    total = integer(member.get("type", {}).get("united_balance_services_count"), positive=True)
+    if remaining > total:
+        fail("Остаток абонемента больше первоначального количества. Проверьте его вручную.")
+    return remaining, total
+
+
+class VisitClosing:
+    def _context_for(self, appt):
+        context = getattr(self, "_closing", None)
+        if not context:
+            fail("Не выполнена подготовка визита.")
+        expected = context["appointment"]
+        if (appt.id, appt.client_id, appt.location_id) != (expected.id, expected.client_id, self.location_id):
+            fail("Операция относится к другой записи, клиенту или филиалу.")
+        return context
+
+    async def _raw_record(self, appointment_id):
+        return (await self._request("GET", f"/locations/{self.location_id}/appointments/{appointment_id}",
+                                    params={"include_finance_transactions": 1, "include_loyalty_transactions": 1}))["data"]
+
+    async def _single_visit(self, appointment_id):
+        rows = (await self._request("GET", f"/locations/{self.location_id}/attendances/record_{appointment_id}/appointments", api_version=2))["data"]
+        if not isinstance(rows, list) or len(rows) != 1 or str(rows[0].get("id")) != str(appointment_id):
+            fail("У визита несколько связанных записей. Автоматическое закрытие такого визита пока запрещено.")
+
+    async def _sale(self, document_id):
+        sale = (await self._request("GET", f"/locations/{self.location_id}/sale/{document_id}",
+                                   params=[("include[]", x) for x in ("state", "state.items", "state.loyalty_transactions", "state.payment_transactions", "state.deposit_holds", "payment_methods", "kkm_state")]))["data"]
+        if not isinstance(sale, dict) or not isinstance(sale.get("payment_methods"), list):
+            fail("Не удалось проверить способы оплаты визита.")
+        state = sale.get("state", {})
+        for key in ("items", "loyalty_transactions", "payment_transactions", "deposit_holds"):
+            if not isinstance(state.get(key), list) or any(not isinstance(row, dict) for row in state[key]):
+                fail("Altegio не вернул полный состав визита и оплат.")
+            identities = [integer(row.get("id"), positive=True) for row in state[key]]
+            if len(set(identities)) != len(identities):
+                fail("Altegio вернул повторяющиеся позиции документа.")
+        if state["deposit_holds"]:
+            fail("По визиту есть удержанная предоплата. Такой визит нужно проверить вручную.")
+        if (sale.get("kkm_state") or {}).get("transactions"):
+            fail("По визиту есть операции фискализации. Нужна ручная проверка.")
+        return sale
+
+    async def prepare_execution(self, appt, plan, *, preview=False):
+        from altegio import Prepared
+        self._closing = None
+        kinds = [step.kind for step in plan.steps]
+        if any(kind in ("set_promo", "create_certificate") for kind in kinds):
+            fail("В отчёте акция или залог с сертификатом. Эти операции ещё не подключены; оплаты и списания не выполнены.")
+        if not preview and not plan.execution_quote:
+            fail("Этот план создан до проверки оплат. Пришлите отчёт заново для нового подтверждения.")
+        raw = await self._raw_record(appt.id)
+        current = self._appointment(raw)
+        integer(current.client_id, positive=True)
+        integer(current.visit_id, positive=True)
+        if (current.location_id, current.client_id, current.dt, current.team_member_id) != (self.location_id, appt.client_id, appt.dt, appt.team_member_id) or current.attendance != 2 or current.deleted:
+            fail("Запись или её статус изменились. Выберите её заново.")
+        now = datetime.now(ZoneInfo(os.getenv("BUSINESS_TIMEZONE", "Asia/Qyzylorda"))).replace(tzinfo=None)
+        if current.dt > now:
+            fail("Время текущего визита ещё не наступило. Закрытие не выполнено.")
+        if not current.payment_check_complete or current.has_payments or current.receipt_printed or raw.get("is_update_blocked") or raw.get("activity_id") or raw.get("event_id"):
+            fail("У визита уже есть оплаты, списания, чек либо ограничения редактирования. Нужна ручная проверка.")
+        documents = [d for d in raw.get("documents", []) if d.get("type_id") == 7 and d.get("company_id") == self.location_id
+                     and d.get("visit_id") == current.visit_id and d.get("record_id") == current.id]
+        if len(documents) != 1 or documents[0].get("is_sale_bill_printed"):
+            fail("Не найден однозначный документ этого визита без напечатанного чека.")
+        document_id = integer(documents[0]["id"], positive=True)
+        _, sale = await asyncio.gather(self._single_visit(current.id), self._sale(document_id))
+        state = sale["state"]
+        if state["payment_transactions"] or state["loyalty_transactions"]:
+            fail("В документе уже есть оплаты или списания. Повторное закрытие запрещено.")
+        ids = sorted(integer(s["id"], positive=True) for s in raw["services"])
+        items = state["items"]
+        if not ids or len(set(ids)) != len(ids) or sorted(integer(i.get("service_id"), positive=True) for i in items) != ids or any(i.get("record_id") != current.id or integer(i.get("amount"), positive=True) != 1 for i in items):
+            fail("Визит содержит товары, составные услуги или несколько единиц услуги. Нужна ручная проверка.")
+        amount_due = due(sale)
+        if sum(integer(item.get("cost_to_pay_total")) for item in items) != amount_due:
+            fail("Итог позиций документа не совпадает с доступной суммой оплаты.")
+        if amount_due <= 0:
+            fail("У визита нет неоплаченного остатка. Списание не выполнено.")
+        if plan.reported_services:
+            actual = sorted((normalized(s["name"]), s["price"]) for s in current.services)
+            reported = sorted((normalized(s["name"]), s["price"]) for s in plan.reported_services)
+            if actual != reported:
+                fail("Услуги или цены в отчёте отличаются от записи Altegio. Уточните отчёт или исправьте запись.")
+        payments, summary = [], []
+        for step in plan.steps:
+            if step.kind not in ("pay_account", "pay_deposit", "pay_membership"):
+                continue
+            options = [m for m in sale["payment_methods"] if m.get("is_applicable") is True]
+            if step.kind == "pay_account":
+                is_cash = step.args["method"] == "cash"
+                options = [m for m in options if m.get("slug") == "account" and (m.get("account") or {}).get("is_cash") is is_cash]
+                label = "наличные" if is_cash else "перевод"
+                key = "account_id"
+            elif step.kind == "pay_deposit":
+                options = [m for m in options if m.get("slug") == "deposit"]
+                label, key = "депозит", "deposit_id"
+            else:
+                options = [m for m in options if m.get("slug") == "loyalty_abonement" and m.get("applicable_count") == 1]
+                label, key = "абонемент", "loyalty_abonement_id"
+            if len(options) != 1:
+                fail(f"Не найден единственный подходящий способ оплаты: {label}. Нужен выбор кассы/абонемента вручную.")
+            option = options[0]
+            payment = {"kind": step.kind, "method": {"slug": option["slug"], key: integer(option.get(key), positive=True)}}
+            if step.kind == "pay_account":
+                payment["cash"] = is_cash
+            if step.kind == "pay_membership":
+                before, total = membership_balance(option.get("loyalty_abonement", {}))
+                if before < 1 or len(ids) != 1 or integer(option.get("applicable_amount")) < amount_due:
+                    fail("Абонемент не покрывает ровно один визит целиком.")
+                expiration = option["loyalty_abonement"].get("expiration_date")
+                if expiration and datetime.fromisoformat(expiration).replace(tzinfo=None) <= now:
+                    fail("Срок абонемента истёк.")
+                payment.update(before=before, total=total, amount=amount_due)
+                number = str(option["loyalty_abonement"].get("number") or "")
+                if option["loyalty_abonement"].get("type", {}).get("is_code_required") and not number:
+                    fail("Для списания требуется номер абонемента.")
+                if number:
+                    payment["number"] = number
+                summary.append(f"Абонемент: после списания {before - 1}/{total}.")
+            else:
+                amount = integer(step.args["amount"], positive=True)
+                cap = integer(option.get("applicable_amount"))
+                if cap < amount or (option.get("is_partial_allowed") is False and cap != amount):
+                    fail(f"Недостаточно доступной суммы для оплаты: {label}.")
+                payment["amount"] = amount
+                title = (option.get("account") or {}).get("title", label)
+                summary.append(f"{label.capitalize()}: {title}, сумма {amount:,}.".replace(",", " "))
+            payments.append(payment)
+        if not payments or sum(p["amount"] for p in payments) != amount_due or (any(p["kind"] == "pay_membership" for p in payments) and len(payments) != 1):
+            fail("Оплаты отчёта не покрывают точный остаток документа Altegio.")
+        next_args = plan.steps[-1].args
+        if next_args["dt"] <= now or next_args["dt"].second or next_args["dt"].minute % 5:
+            fail("Следующий визит должен быть в будущем, время — с шагом 5 минут.")
+        self._next_services = await self._booking_services(ids, next_args["service"])
+        self._technical_break = integer(raw.get("technical_break_duration") or 0)
+        if self._technical_break > 3600 or self._technical_break % 300:
+            fail("Не удалось проверить технический перерыв следующей записи.")
+        self._next_records = await self.list_appointments(next_args["dt"].date())
+        if any(a.client_id == current.client_id and a.dt == next_args["dt"] and a.attendance != -1 for a in self._next_records):
+            fail("У клиента уже есть запись на время следующего визита. Новую не создаю.")
+        prepared = await self.choose_next_master(current, next_args["service"], next_args["dt"])
+        duration = self._booking_duration(prepared.team_member_id)
+        staff = await self.team_members()
+        summary.append(f"Следующий мастер: {staff[prepared.team_member_id]}. Длительность: {duration // 60} мин. Статус: «ожидает».")
+        # Не сохраняем номер абонемента, комментарий текущей записи и сырой ответ API.
+        quote = {"version": 1, "location": self.location_id, "appointment": current.id, "document": document_id,
+                 "source": source_fingerprint(raw), "state": state_fingerprint(sale), "due": amount_due,
+                 "payments": [{k: v for k, v in p.items() if k != "number"} for p in payments],
+                 "next": {"staff": prepared.team_member_id, "waiting": prepared.uses_waiting_list,
+                          "services": [{"id": s["id"], "price": s["price"]} for s in self._next_services], "duration": duration,
+                          "technical_break": self._technical_break, "dt": next_args["dt"].isoformat()}}
+        if not preview and quote != plan.execution_quote:
+            fail("После подготовки изменились визит, баланс, касса или следующее окно. Пришлите отчёт заново; деньги не списаны.")
+        prepared.quote, prepared.summary = quote, summary
+        self._closing = {"appointment": current, "source": quote["source"], "sale": sale,
+                         "document": document_id, "payments": payments, "next_index": 0,
+                         "prepared": prepared, "duration": duration}
+        return prepared
+
+    async def _booking_services(self, current_ids, title):
+        ids = current_ids
+        if title:
+            matches = []
+            for page in range(1, 101):
+                rows = (await self._request("GET", f"/locations/{self.location_id}/services", api_version=2, params={"page": page, "limit": 100}))["data"]
+                if not isinstance(rows, list):
+                    fail("Не удалось проверить каталог услуг.")
+                matches.extend(integer(row["id"], positive=True) for row in rows if normalized(row["attributes"]["title"]) == normalized(title))
+                if len(rows) < 100:
+                    break
+            else:
+                fail("Каталог услуг загружен не полностью.")
+            if len(matches) != 1:
+                fail("Не найдена единственная услуга следующей записи по точному названию.")
+            ids = matches
+        result = []
+        for service_id in ids:
+            meta, legacy = await asyncio.gather(
+                self._request("GET", f"/locations/{self.location_id}/services/{service_id}", api_version=2, params=[("include[]", "resources"), ("include[]", "company_links")]),
+                self._request("GET", f"/services/{self.location_id}/{service_id}"))
+            resources = meta["data"].get("relationships", {}).get("resources", {}).get("data")
+            if resources is None or resources or any(x.get("attributes", {}).get("composite_service_id") for x in meta.get("included", [])):
+                fail("Для следующей услуги нужны ресурсы или составная запись. Автоматическое создание пока недоступно.")
+            service = legacy["data"]
+            if integer(service.get("id"), positive=True) != service_id or service.get("active") != 1 or service.get("is_multi"):
+                fail("Услуга следующей записи недоступна для обычного визита.")
+            price = integer(service.get("price_min"))
+            if integer(service.get("price_max")) != price:
+                fail("У следующей услуги указан диапазон цен. Нужно уточнить точную цену до оплаты визита.")
+            result.append({"id": service_id, "price": price, "staff": {integer(s["id"], positive=True): integer(s["seance_length"], positive=True) for s in service["staff"]}})
+        return result
+
+    def _booking_duration(self, staff_id):
+        durations = [s["staff"].get(staff_id) for s in self._next_services]
+        if not durations or any(not d or d % 300 for d in durations):
+            fail("Мастер не привязан ко всем услугам либо длительность не проверена.")
+        return sum(durations) + self._technical_break
+
+    async def is_master_free(self, team_member_id, service, dt):
+        if any(team_member_id not in s["staff"] for s in self._next_services):
+            return False
+        duration = self._booking_duration(team_member_id)
+        if (dt + timedelta(seconds=duration)).date() != dt.date():
+            return False
+        rows = (await self._request("GET", f"/timetable/seances/{self.location_id}/{team_member_id}/{dt:%Y-%m-%d}"))["data"]
+        if not isinstance(rows, list) or any(type(row.get("is_free")) is not bool for row in rows):
+            fail("Не удалось проверить всё свободное окно следующего визита.")
+        slots = {row["time"]: row["is_free"] for row in rows}
+        if len(slots) != len(rows):
+            fail("Расписание вернуло повторяющиеся интервалы.")
+        return all(slots.get((dt + timedelta(seconds=offset)).strftime("%H:%M")) is True for offset in range(0, duration, 300))
+
+    async def _unchanged(self):
+        context = self._closing
+        if not context:
+            fail("Не выполнена подготовка визита.")
+        raw, sale, _ = await asyncio.gather(self._raw_record(context["appointment"].id), self._sale(context["document"]), self._single_visit(context["appointment"].id))
+        if raw.get("attendance") not in (1, 2) or raw.get("deleted") or raw.get("is_sale_bill_printed") or source_fingerprint(raw) != context["source"] or state_fingerprint(sale) != state_fingerprint(context["sale"]):
+            fail("Визит изменился во время выполнения. Остановился; проверьте Altegio вручную.")
+        return sale
+
+    async def _pay(self, appt, kind, amount=None, method=None):
+        context = self._context_for(appt)
+        if context["next_index"] >= len(context["payments"]):
+            fail("Нет подготовленной операции оплаты.")
+        payment = context["payments"][context["next_index"]]
+        expected_kind = "cash" if payment.get("cash") else "transfer"
+        if payment["kind"] != kind or (amount is not None and amount != payment["amount"]) or (method is not None and method != expected_kind):
+            fail("Операция не совпадает с подготовленным планом.")
+        before = await self._unchanged()
+        options = [m for m in before["payment_methods"] if m.get("is_applicable") is True
+                   and all(m.get(key) == value for key, value in payment["method"].items())]
+        if len(options) != 1 or integer(options[0].get("applicable_amount")) < payment["amount"]:
+            fail("Перед оплатой изменился доступный способ оплаты или его баланс.")
+        option = options[0]
+        if kind == "pay_account" and (option.get("account") or {}).get("is_cash") is not payment["cash"]:
+            fail("Тип выбранной кассы изменился. Оплата остановлена.")
+        if kind == "pay_membership" and (option.get("applicable_count") != 1 or membership_balance(option.get("loyalty_abonement", {})) != (payment["before"], payment["total"]) or str(option["loyalty_abonement"].get("number") or "") != str(payment.get("number") or "")):
+            fail("Абонемент изменился непосредственно перед списанием. Списание остановлено.")
+        if payment["amount"] > due(before):
+            fail("Сумма больше текущего остатка визита.")
+        body = {"method": payment["method"]}
+        if kind != "pay_membership":
+            body["amount"] = payment["amount"]
+        elif payment.get("number"):
+            body["number"] = payment["number"]
+        await self._request("POST", f"/locations/{self.location_id}/sale/{context['document']}/payment", json={"payment": body})
+        after = await self._sale(context["document"])
+        key = "payment_transactions" if kind == "pay_account" else "loyalty_transactions"
+        other = "loyalty_transactions" if key == "payment_transactions" else "payment_transactions"
+        old = {integer(row["id"], positive=True): row for row in before["state"][key]}
+        new = {integer(row["id"], positive=True): row for row in after["state"][key]}
+        additions = [row for identity, row in new.items() if identity not in old]
+        if any(new.get(identity) != row for identity, row in old.items()) or not additions or before["state"][other] != after["state"][other]:
+            fail("Не удалось проверить отдельную операцию оплаты. Повтор запрещён.")
+        if kind == "pay_membership":
+            membership_id = payment["method"]["loyalty_abonement_id"]
+            if any(row.get("loyalty_abonement_id") != membership_id or row.get("type_id") != 9 or row.get("status_id", 1) != 1 for row in additions):
+                fail("Не подтверждено списание выбранного абонемента.")
+            balances = {membership_balance(row.get("loyalty_abonement", {})) for row in additions}
+            if balances != {(payment["before"] - 1, payment["total"])} or due(after) != 0:
+                fail("Не подтверждено списание ровно одного визита с абонемента.")
+            balance = f"{payment['before'] - 1}/{payment['total']}"
+        else:
+            identity_key = "account_id" if kind == "pay_account" else "deposit_id"
+            def identity(row):
+                return row.get("account_id") if kind == "pay_account" else (row.get("deposit") or {}).get("id")
+            if any(identity(row) != payment["method"][identity_key] for row in additions) or sum(integer(row.get("amount"), positive=True) for row in additions) != payment["amount"] or due(after) != due(before) - payment["amount"]:
+                fail("Сумма или источник оплаты не подтверждены чтением Altegio.")
+            balance = None
+        context["sale"] = after
+        context["next_index"] += 1
+        self.last_result = {"document": context["document"], "transaction_ids": [row["id"] for row in additions]}
+        return balance
+
+    async def pay_with_account(self, appt, method, amount):
+        await self._pay(appt, "pay_account", amount, method)
+
+    async def pay_with_deposit(self, appt, amount):
+        await self._pay(appt, "pay_deposit", amount)
+
+    async def pay_with_membership(self, appt):
+        return await self._pay(appt, "pay_membership")
+
+    async def mark_attended(self, appt):
+        self._context_for(appt)
+        sale = await self._unchanged()
+        if due(sale) != 0 or self._closing["next_index"] != len(self._closing["payments"]):
+            fail("Оплаты ещё не завершены. Статус не изменён.")
+        raw = await self._raw_record(appt.id)
+        if raw.get("attendance") not in (1, 2) or source_fingerprint(raw) != self._closing["source"]:
+            fail("Запись изменилась непосредственно перед сменой статуса.")
+        if raw["attendance"] != 1:
+            await self._request("POST", f"/locations/{self.location_id}/appointments/{appt.id}/attendance", json={"attendance": 1})
+        verified = await self._raw_record(appt.id)
+        if verified.get("attendance") != 1 or source_fingerprint(verified) != self._closing["source"]:
+            fail("Статус «пришла» или сохранность текущего комментария не подтверждены.")
+        await self._unchanged()
+
+    async def create_appointment(self, appt, team_member_id, service, dt, comment, status="waiting"):
+        context = self._context_for(appt)
+        prepared = context["prepared"]
+        if (team_member_id, service, dt, status) != (prepared.team_member_id, prepared.service, prepared.dt, "waiting"):
+            fail("Следующая запись не совпадает с подготовленным планом.")
+        if not prepared.uses_waiting_list and not await self.is_master_free(team_member_id, service, dt):
+            fail("Окно следующего визита уже занято. Проверьте выполненные оплаты; повторное списание запрещено.")
+        existing = await self.list_appointments(dt.date())
+        if any(a.client_id == appt.client_id and a.dt == dt and a.attendance != -1 for a in existing):
+            fail("Следующая запись уже появилась. Вторую не создаю.")
+        body = {"staff_id": team_member_id, "services": [{"id": s["id"], "cost": s["price"], "first_cost": s["price"], "discount": 0} for s in self._next_services],
+                "client": {"id": appt.client_id}, "datetime": dt.isoformat(), "seance_length": context["duration"],
+                "technical_break_duration": self._technical_break,
+                "comment": comment, "attendance": 0, "save_if_busy": prepared.uses_waiting_list,
+                "send_sms": False, "sms_remain_hours": 0, "email_remain_hours": 0,
+                "api_id": f"lalaser-next-{self.location_id}-{appt.id}"}
+        result = (await self._request("POST", f"/locations/{self.location_id}/appointments", json=body))["data"]
+        if not isinstance(result, list) or len(result) != 1:
+            fail("Altegio не подтвердил создание единственной следующей записи.")
+        identity = integer(result[0].get("id"), positive=True)
+        raw = await self._raw_record(identity)
+        verified = self._appointment(raw)
+        if (verified.client_id, verified.team_member_id, verified.dt, verified.attendance) != (appt.client_id, team_member_id, dt, 0) or raw.get("comment") != comment or raw.get("seance_length") != context["duration"] or sorted((s["id"], s["price"]) for s in verified.services) != sorted((s["id"], s["price"]) for s in self._next_services):
+            fail("Параметры следующей записи не подтверждены. Проверьте её вручную.")
+        self.last_result = {"next_appointment_id": identity}
