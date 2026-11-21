@@ -18,7 +18,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from altegio import Altegio, AltegioError, Appointment, same_name  # noqa: E402
 from executor import execute, execute_no_show, prepare_plan  # noqa: E402
-from report_parser import ReportInputError, parse_report, report_messages  # noqa: E402
+from report_parser import AIUnavailable, ReportInputError, parse_report, report_messages  # noqa: E402
 from clarifications import questions_for_user  # noqa: E402
 from rules import build_plan  # noqa: E402
 from storage import Store  # noqa: E402
@@ -441,6 +441,11 @@ async def handle_report(m: Message):
     except ReportInputError as exc:
         await m.answer(str(exc), reply_markup=MAIN_MENU)
         return
+    except AIUnavailable as exc:
+        text = str(exc) + " Отчёт сохранён; для повтора напишите «Повтори». Ничего не изменено."
+        store.save_draft(m.from_user.id, m.chat.id, location_id, messages + [{"role": "assistant", "content": text}], today)
+        await m.answer(text, reply_markup=MAIN_MENU)
+        return
     except Exception as exc:
         logging.warning("Report parsing stopped: %s", type(exc).__name__)
         await m.answer("Не удалось разобрать сообщение. Ничего не выполнено. Повторите его чуть позже; предыдущие уточнения сохранены. Чтобы начать заново, нажмите «Новый отчёт».", reply_markup=MAIN_MENU)
@@ -527,8 +532,8 @@ async def main():
     global store
     if not ALLOWED:
         raise RuntimeError("Заполните ALLOWED_USER_IDS: без списка разрешённых пользователей бот не запускается.")
-    if not os.getenv("OPENAI_API_KEY", "").strip():
-        raise RuntimeError("Добавьте OPENAI_API_KEY в локальный .env.")
+    if not any(os.getenv(name, "").strip() for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY")):
+        raise RuntimeError("Добавьте OPENAI_API_KEY или ANTHROPIC_API_KEY в локальный .env.")
     logging.basicConfig(level=logging.INFO)
     # Не логируем отчёты, телефон клиента и сырые ответы внешних API.
     store = Store(os.getenv("BOT_DB_PATH", "data/bot.sqlite3"))

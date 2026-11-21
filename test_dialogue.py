@@ -164,6 +164,19 @@ class DialogueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.get_draft(OWNER, CHAT, FIRST, TODAY), history)
         self.assertFalse(self.store.db.execute("SELECT 1 FROM plans").fetchone())
 
+    async def test_ai_outage_preserves_report_and_never_starts_altegio_execution(self):
+        from ai_fallback import AIUnavailable
+        text = 'Новый отчёт, который пока не разобран'
+        with patch.object(bot, 'parse_report', new=AsyncMock(side_effect=AIUnavailable('ИИ временно недоступны'))), \
+             patch.object(bot, 'execute', new=AsyncMock()) as execute:
+            await bot.handle_report(message().model_copy(update={'text': text}))
+        saved = self.store.get_draft(OWNER, CHAT, FIRST, TODAY)
+        self.assertEqual(saved[0], {'role': 'user', 'content': text})
+        self.assertEqual(saved[-1]['role'], 'assistant')
+        self.assertFalse(self.store.db.execute('SELECT 1 FROM plans').fetchone())
+        bot.prepare_plan.assert_not_awaited()
+        execute.assert_not_awaited()
+
 
 if __name__ == "__main__":
     unittest.main()
