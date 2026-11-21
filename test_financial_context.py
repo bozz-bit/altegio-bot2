@@ -36,14 +36,13 @@ class MultipleMembershipTests(unittest.IsolatedAsyncioTestCase):
             sale["state"]["loyalty_transactions"][0].pop("loyalty_certificate_id")
         async def request(method, path, **kwargs):
             self.assertEqual(method, "GET")
-            if path == "/loyalty/memberships":
-                return {"data": [{"id": 80, "goods_transaction_id": 200}, {"id": 81, "goods_transaction_id": 201}]}
+            if path == "/locations/10/client/20/loyalty":
+                return {"data": {"abonements": [{"id": 80, "goods_transaction_id": 200}, {"id": 81, "goods_transaction_id": 201}],
+                                 "certificates": [{"id": 500, "balance": 200000}, {"id": 501, "balance": 900000}]}}
             if path.endswith("/200"):
                 return {"data": {"id": 200, "company_id": 10, "client_id": 20, "document_id": 60}}
             if "/sale/" in path:
                 return {"data": sale}
-            if path == "/loyalty/gift_cards":
-                return {"data": [{"id": 500, "balance": 200000}, {"id": 501, "balance": 900000}]}
             raise AssertionError(path)
         alt = SimpleNamespace(location_id=10, _request=request)
         return await financial_context(alt, {"client": {"id": 20, "phone": "test"}}, 80, expected_debt, prepayment)

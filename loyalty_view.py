@@ -1,9 +1,9 @@
 """Реальное чтение лояльности по просьбе пользователя. Никаких изменений."""
-import asyncio
 import re
 from decimal import Decimal, InvalidOperation
 
 from altegio import AltegioError
+from loyalty_data import client_loyalty
 
 
 def is_loyalty_request(text):
@@ -26,15 +26,8 @@ async def read_loyalty(alt, expected):
     current = alt._appointment(raw)
     if current.client_id != expected.client_id:
         raise AltegioError("Клиент записи изменился. Выберите клиента заново.")
-    phone = (raw.get("client") or {}).get("phone")
-    if not phone:
-        raise AltegioError("В карточке клиента нет телефона для проверки лояльности.")
-    memberships, certificates = await asyncio.gather(*(
-        alt._request("GET", path, params={"location_id": alt.location_id, "phone": phone})
-        for path in ("/loyalty/memberships", "/loyalty/gift_cards")))
-    members, cards = memberships["data"], certificates["data"]
-    if not isinstance(members, list) or not isinstance(cards, list):
-        raise AltegioError("Altegio не вернул список лояльности клиента.")
+    data = await client_loyalty(alt, current.client_id)
+    members, cards = data["abonements"], data["certificates"]
     lines = [f"Проверено в Altegio: {current.client_name}.", "Абонементы:"]
     for member in members[:20]:
         kind = member.get("type") or {}
@@ -53,5 +46,7 @@ async def read_loyalty(alt, expected):
         lines.append("Сертификатов не найдено.")
     if len(members) > 20 or len(cards) > 20:
         lines.append("Показаны первые 20 позиций каждого вида.")
-    lines.append("Цена типа — текущая цена каталога, не сумма исторической покупки. Оплаты и списания не выполнялись.")
+    if members:
+        lines.append("Цена типа — текущая цена каталога, не сумма исторической покупки.")
+    lines.append("Оплаты и списания не выполнялись.")
     return "\n".join(lines)

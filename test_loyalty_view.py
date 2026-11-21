@@ -12,12 +12,12 @@ class LoyaltyTests(unittest.IsolatedAsyncioTestCase):
         expected = SimpleNamespace(id=1, client_id=2, client_name='Клиент')
         async def request(method, path, **kwargs):
             self.assertEqual(method, 'GET')
-            self.assertEqual(kwargs['params'], {'location_id': 10, 'phone': 'private-phone'})
-            if path == '/loyalty/memberships':
-                return {'data': [{'id': 44, 'type': {'title': 'Комплекс', 'cost': 700000},
-                                  'balance_string': '1/5', 'status': {'title': 'Активен'}}]}
-            return {'data': [{'code': 'PRIVATE-CODE', 'balance': 200000,
-                              'type': {'title': 'Подарочный'}, 'status': {'title': 'Активен'}}]}
+            self.assertEqual(path, '/locations/10/client/2/loyalty')
+            self.assertNotIn('phone', kwargs.get('params', {}))
+            return {'data': {'abonements': [{'id': 44, 'type': {'title': 'Комплекс', 'cost': 700000},
+                                             'balance_string': '1/5', 'status': {'title': 'Активен'}}],
+                             'certificates': [{'id': 45, 'code': 'PRIVATE-CODE', 'balance': 200000,
+                                               'type': {'title': 'Подарочный'}, 'status': {'title': 'Активен'}}]}}
         alt = SimpleNamespace(location_id=10, _raw_record=AsyncMock(return_value={'client': {'phone': 'private-phone'}}),
                               _appointment=lambda raw: expected, _request=request)
         result = await read_loyalty(alt, expected)
@@ -33,6 +33,25 @@ class LoyaltyTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(AltegioError):
             await read_loyalty(alt, SimpleNamespace(id=1, client_id=2))
         alt._request.assert_not_awaited()
+
+    async def test_empty_memberships_do_not_hide_existing_certificate(self):
+        expected = SimpleNamespace(id=1, client_id=2, client_name='Клиент')
+        alt = SimpleNamespace(location_id=10, _raw_record=AsyncMock(return_value={'client': {'phone': '+998000000000'}}),
+                              _appointment=lambda raw: expected,
+                              _request=AsyncMock(return_value={'data': {'abonements': [], 'certificates': [{'id': 45, 'balance': 421400}]}}))
+        result = await read_loyalty(alt, expected)
+        self.assertIn('421 400', result)
+        self.assertNotIn('Сертификатов не найдено', result)
+        alt._request.assert_awaited_once_with('GET', '/locations/10/client/2/loyalty')
+
+    async def test_malformed_summary_or_api_denial_is_not_a_false_empty_list(self):
+        from loyalty_data import client_loyalty
+        for payload in ({}, {'abonements': []}, {'abonements': [], 'certificates': [None]},
+                        {'abonements': [{'id': 1}, {'id': 1}], 'certificates': []}):
+            with self.subTest(payload=payload), self.assertRaises(AltegioError):
+                await client_loyalty(SimpleNamespace(location_id=10, _request=AsyncMock(return_value={'data': payload})), 2)
+        with self.assertRaises(AltegioError):
+            await client_loyalty(SimpleNamespace(location_id=10, _request=AsyncMock(side_effect=AltegioError('403'))), 2)
 
     def test_commands_and_amounts(self):
         self.assertTrue(is_loyalty_request('Посмотри в лояльности клиента'))

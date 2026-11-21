@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 import os
 
 from visit_closing import digest, due, fail, integer
+from loyalty_data import client_loyalty
 
 
 def amount(value):
@@ -53,12 +54,8 @@ async def financial_context(alt, raw, membership_id, reported_debt, reported_pre
     result = {"debt": 0, "prepayment": None, "membership": membership_id, "reported_debt": reported_debt}
     if membership_id is None and reported_debt is None and reported_prepayment is None:
         return result
-    phone = (raw.get("client") or {}).get("phone")
-    if not phone:
-        fail("В карточке нет телефона для проверки абонемента и сертификатов.")
-    memberships = (await alt._request("GET", "/loyalty/memberships", params={"location_id": alt.location_id, "phone": phone}))["data"]
-    if not isinstance(memberships, list):
-        fail("Не удалось проверить абонементы клиента.")
+    loyalty = await client_loyalty(alt, (raw.get("client") or {}).get("id"))
+    memberships = loyalty["abonements"]
     if membership_id is None and reported_debt is not None:
         if len(memberships) == 1:
             membership_id = integer(memberships[0]["id"], positive=True)
@@ -87,9 +84,7 @@ async def financial_context(alt, raw, membership_id, reported_debt, reported_pre
     if result["debt"] and reported_debt is None:
         fail(f"По выбранному абонементу в Altegio долг {result['debt']}. Укажите долг в отчёте для сверки.")
     if reported_prepayment is not None:
-        certificates = (await alt._request("GET", "/loyalty/gift_cards", params={"location_id": alt.location_id, "phone": phone}))["data"]
-        if not isinstance(certificates, list):
-            fail("Не удалось прочитать остатки сертификатов.")
+        certificates = loyalty["certificates"]
         positive = [card for card in certificates if amount(card.get("balance")) > 0]
         if len(memberships) > 1:
             if membership_id is None or not linked_certificates:

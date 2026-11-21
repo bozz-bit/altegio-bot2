@@ -79,16 +79,14 @@ class ClosingTests(unittest.IsolatedAsyncioTestCase):
 
     async def request(self, method, path, **kwargs):
         if method == "GET":
-            if path == "/loyalty/memberships":
-                return {"data": [{"id": 80, "goods_transaction_id": 200}]}
+            if path == f"/locations/{LOCATION}/client/20/loyalty":
+                return {"data": {"abonements": [{"id": 80, "goods_transaction_id": 200}], "certificates": self.certificates}}
             if "/storage_operations/goods_transactions/" in path:
                 return {"data": {"id": 200, "document_id": 210, "company_id": LOCATION, "client_id": 20}}
             if path.endswith("/sale/210"):
                 return {"data": {"state": {"items": [{"id": 200, "good_id": 300, "cost_to_pay_total": 300000}],
                                            "payment_transactions": [{"id": 400, "sale_item_id": 200, "amount": 300000 - self.purchase_debt}], "loyalty_transactions": []},
                                  "payment_methods": [{"slug": "account", "is_applicable": True, "applicable_amount": self.purchase_debt}]}}
-            if path == "/loyalty/gift_cards":
-                return {"data": self.certificates}
             if "/appointments/" in path and "/attendances/" not in path:
                 return {"data": copy.deepcopy(self.created if path.endswith("/11") else self.raw)}
             if "/attendances/" in path:

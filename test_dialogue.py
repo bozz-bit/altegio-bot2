@@ -84,7 +84,7 @@ class DialogueTests(unittest.IsolatedAsyncioTestCase):
         run.assert_not_awaited()
         bot.prepare_plan.assert_not_awaited()
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM plans').fetchone()[0], 0)
-        self.assertTrue(any('ещё не подключена' in str(call) for call in Message.answer.await_args_list))
+        self.assertTrue(any('пока не подключено' in str(call) for call in Message.answer.await_args_list))
 
     async def test_loyalty_command_reads_backend_without_model_or_execution(self):
         from dataclasses import asdict
