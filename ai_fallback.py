@@ -13,7 +13,7 @@ class AIUnavailable(RuntimeError):
 
 def retryable(exc):
     module = type(exc).__module__.split(".")[0]
-    if module not in {"openai", "anthropic"}:
+    if module != "openai":
         return False
     if type(exc).__name__ in {"APIConnectionError", "APITimeoutError"}:
         return True
@@ -77,7 +77,7 @@ class ParserRouter:
             self.blocked_until.pop(name, None)
             logging.info("Report parsed by %s", name)
             return result
-        reserve = any(name == "claude" for name, _ in providers)
+        reserve = any(name == "openai_backup" for name, _ in providers)
         message = ("ИИ временно недоступны из-за лимита или ошибки связи. Попробуйте позже." if reserve else
-                   "OpenAI временно недоступен из-за лимита или ошибки связи. Резервный Claude ещё не подключён.")
+                   "OpenAI временно недоступен из-за лимита или ошибки связи. Второй ключ OpenAI ещё не подключён.")
         raise AIUnavailable(message)
