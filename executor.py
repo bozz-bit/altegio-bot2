@@ -65,9 +65,14 @@ async def execute(plan: Plan, alt: Altegio, store: Store) -> str:
 
     if not store.begin_execution(alt.location_id, appt.id):
         return "Эту запись уже начали обрабатывать. Автоматический повтор запрещён; проверьте журнал и Altegio."
-    done, balance = [], ""
+    return await execute_prepared_steps(plan, alt, store, appt, prepared)
+
+
+async def execute_prepared_steps(plan, alt, store, appt, prepared, *, start_number=1, completed=(), initial_balance=""):
+    """Только после обычной подготовки/захвата журнала либо отдельной ручной сверки."""
+    done, balance = list(completed), initial_balance
     try:
-        for number, step in enumerate(plan.steps, 1):
+        for number, step in enumerate(plan.steps[start_number - 1:], start_number):
             alt.last_result = None
             store.event(alt.location_id, appt.id, number, step.kind, "started")
             args, text = step.args, step.text

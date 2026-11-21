@@ -2,9 +2,10 @@
 from visit_closing import fail, integer
 
 
-async def client_loyalty(alt, client_id):
+async def client_loyalty(alt, client_id, *, certificate_statuses=None):
     client_id = integer(client_id, positive=True)
-    response = await alt._request("GET", f"/locations/{alt.location_id}/client/{client_id}/loyalty")
+    options = {} if certificate_statuses is None else {"params": [("certificate_status_slugs[]", slug) for slug in certificate_statuses]}
+    response = await alt._request("GET", f"/locations/{alt.location_id}/client/{client_id}/loyalty", **options)
     data = response.get("data")
     if not isinstance(data, dict):
         fail("Altegio не вернул подтверждённые данные лояльности клиента.")

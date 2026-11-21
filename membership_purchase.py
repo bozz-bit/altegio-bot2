@@ -220,14 +220,36 @@ async def sell(alt, appt):
     identity = integer(created.get("id"), positive=True)
     ctx["item"] = identity
     alt.last_result = {"document": ctx["document"], "item": identity}
+    await verify_created_membership(alt, appt, ctx)
+
+
+async def verify_created_membership(alt, appt, ctx, *, certificate_transactions=None):
+    identity, offer = ctx["item"], ctx["offer"]
     transaction = (await alt._request("GET", f"/storage_operations/goods_transactions/{alt.location_id}/{identity}"))["data"]
     expected = {"id": identity, "document_id": ctx["document"], "company_id": alt.location_id, "client_id": appt.client_id,
-                "good_id": offer["product"], "master_id": appt.team_member_id, "type_id": 1}
-    if any(transaction.get(key) != value for key, value in expected.items()) or transaction.get("deleted") or integer(transaction.get("cost")) != offer["price"] or transaction.get("amount") != -1:
+                "good_id": offer["product"], "master_id": appt.team_member_id, "type_id": 1, "storage_id": offer["storage"]}
+    quantity = transaction.get("amount")
+    # Реальный API отдаёт положительное количество; старый пример OpenAPI — отрицательное.
+    # Направление доказывают тип продажи, её документ, склад и точная стоимость.
+    if (any(transaction.get(key) != value for key, value in expected.items()) or transaction.get("deleted")
+            or integer(transaction.get("cost")) != offer["price"] or isinstance(quantity, bool)
+            or quantity not in (1, -1)):
         fail("Принадлежность или сумма продажи нового абонемента не подтверждены.")
     sale = await validate_purchase_sale(alt, ctx)
-    if sale["state"]["payment_transactions"] or sale["state"]["loyalty_transactions"] or due(sale) != offer["price"]:
-        fail("Новая покупка содержит неожиданные оплаты. Повтор запрещён.")
+    rows = sale["state"]["loyalty_transactions"]
+    if sale["state"]["payment_transactions"]:
+        fail("Новая покупка уже содержит денежные оплаты. Нужна отдельная сверка.")
+    if certificate_transactions is None:
+        if rows or due(sale) != offer["price"]:
+            fail("Новая покупка содержит неожиданные оплаты. Повтор запрещён.")
+    else:
+        certificate = offer["certificate"]
+        if (not certificate or not rows or {row["id"] for row in rows} != set(certificate_transactions)
+                or any(row.get("type_id") != 8 or row.get("status_id", 1) != 1 or row.get("loyalty_certificate_id") != certificate["id"]
+                       or row.get("document_id") != ctx["document"] or row.get("sale_item_id") not in (None, 0, identity) for row in rows)
+                or sum(integer(row.get("amount"), positive=True) for row in rows) != certificate["amount"]
+                or due(sale) != offer["price"] - certificate["amount"]):
+            fail("Проводка уже применённого сертификата не совпала с подтверждением и журналом.")
     loyalty = await client_loyalty(alt, appt.client_id)
     members = [m for m in loyalty["abonements"] if m.get("goods_transaction_id") == identity and (m.get("type") or {}).get("id") == offer["type"]]
     before_ids = {m["id"] for m in ctx["initial_loyalty"]["abonements"]}
@@ -239,7 +261,7 @@ async def sell(alt, appt):
     if integer(remaining) != offer["total"] or str(member.get("number")) != ctx["code"] or member.get("is_frozen"):
         fail("Не подтверждены код и начальный остаток нового абонемента.")
     ctx.update(member=member["id"], sale=sale)
-    alt.last_result["membership"] = member["id"]
+    alt.last_result = {"document": ctx["document"], "item": identity, "membership": member["id"]}
 
 
 async def pay(alt, appt, *, certificate=False, args=None):
@@ -294,6 +316,11 @@ async def pay(alt, appt, *, certificate=False, args=None):
     if certificate:
         cards = (await client_loyalty(alt, appt.client_id))["certificates"]
         matching = [c for c in cards if c["id"] == source["id"]]
+        if not matching and source["before"] == source["amount"]:
+            # Сводка без фильтра скрывает погашенные сертификаты. Отсутствие в
+            # списке не принимаем за ноль: явно запрашиваем статус redeemed.
+            redeemed = await client_loyalty(alt, appt.client_id, certificate_statuses=["redeemed"])
+            matching = [c for c in redeemed["certificates"] if c["id"] == source["id"] and (c.get("status") or {}).get("slug") == "redeemed"]
         if len(matching) != 1 or integer(matching[0]["balance"]) != source["before"] - source["amount"]:
             fail("Не подтверждено уменьшение остатка сертификата на точную сумму.")
         ctx["paid_certificate"] = True

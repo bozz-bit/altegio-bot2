@@ -1,7 +1,7 @@
 import copy
 import unittest
 from datetime import date
-from unittest.mock import patch
+from unittest.mock import patch, AsyncMock
 
 from altegio import AltegioError
 from executor import prepare_plan, execute
@@ -29,7 +29,7 @@ class PurchaseTests(unittest.IsolatedAsyncioTestCase):
                      'is_united_balance': True, 'is_united_balance_unlimited': False, 'united_balance_services_count': 9,
                      'is_archived': False}
         self.product = {'good_id': 300, 'unit_id': 1, 'loyalty_abonement_type_id': 900, 'cost': 700000}
-        self.cards = [{'id': 500, 'balance': 100000, 'number': 'private-cert', 'status': {'id': 2, 'slug': 'active'},
+        self.cards = [{'id': 500, 'balance': 100000, 'number': 'private-cert', 'status_id': 2, 'status': {'id': 2, 'slug': 'active', 'title': 'Activated'},
                        'type': {'item_type_id': 0, 'is_multi': True}}]
         self.f.member.update(goods_transaction_id=200, united_balance=9)
         self.f.member['type'].update(id=900, united_balance_services_count=9)
@@ -67,14 +67,21 @@ class PurchaseTests(unittest.IsolatedAsyncioTestCase):
                 return {'data': [{'id': 91, 'type_slug': 'cashless', 'is_acquiring': False},
                                  {'id': 90, 'type_slug': 'cash', 'is_acquiring': False}]}
             if path.endswith('/client/20/loyalty'):
-                return {'data': {'abonements': [copy.deepcopy(self.f.member)] if self.sold else [], 'certificates': copy.deepcopy(self.cards)}}
+                cards = copy.deepcopy(self.cards)
+                if self.mode == 'hide_redeemed' and cards[0]['balance'] == 0:
+                    if ('certificate_status_slugs[]', 'redeemed') in kwargs.get('params', []):
+                        cards[0].update(status_id=3, status={'id': 3, 'slug': 'redeemed', 'title': 'Redeemed'})
+                    else:
+                        cards = []
+                return {'data': {'abonements': [copy.deepcopy(self.f.member)] if self.sold else [], 'certificates': cards}}
             if '/generate_code/' in path:
                 return {'data': {'code': 'test-number'}}
             if path == f'/storage_operations/documents/{LOCATION}/210':
                 return {'data': {'id': 210, 'company_id': LOCATION, 'type_id': 1, 'storage_id': 600}}
             if path == f'/storage_operations/goods_transactions/{LOCATION}/200':
                 return {'data': {'id': 200, 'document_id': 210, 'company_id': LOCATION, 'type_id': 1, 'client_id': 20,
-                                 'good_id': 300, 'master_id': 30, 'cost': 700000, 'amount': -1}}
+                                 'good_id': 300, 'master_id': 30, 'storage_id': 600, 'cost': 700000,
+                                 'amount': -1 if self.mode == 'legacy_negative_quantity' else 1}}
             if path.endswith('/sale/210'):
                 return {'data': self.purchase_sale()}
             return await self.f.request(method, path, **kwargs)
@@ -197,6 +204,17 @@ class PurchaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.f.created['comment'], 'ост 8/9')
         self.assertEqual(self.remaining, 0)
 
+    async def test_legacy_negative_quantity_is_also_verified_by_sale_document(self):
+        self.mode = 'legacy_negative_quantity'
+        result = await execute(await self.prepared(), self.alt, self.store)
+        self.assertNotIn('❌', result, result)
+
+    async def test_fully_used_certificate_is_verified_in_redeemed_list(self):
+        self.mode = 'hide_redeemed'
+        result = await execute(await self.prepared(), self.alt, self.store)
+        self.assertNotIn('❌', result, result)
+        self.assertEqual(self.cards[0]['balance'], 0)
+
     async def test_explicit_partial_certificate_with_split_cash_and_transfer(self):
         self.cards[0]['balance'] = 150000
         payments = [{'method': 'cash', 'amount': 150000}, {'method': 'transfer', 'amount': 50000}]
@@ -239,6 +257,94 @@ class PurchaseTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(AltegioError):
             await document(self.alt, await self.alt.get_appointment(10))
         self.assertFalse(self.f.posts)
+
+    async def paused_after_sale(self):
+        plan = await self.prepared()
+        day = date(2026, 11, 21)
+        key = self.store.put(1, 1, 'подтверждённая покупка', plan, day)
+        plan = self.store.claim(key, 1, 1, 'ok', day)
+        with patch('membership_purchase.verify_created_membership', new=AsyncMock(side_effect=AltegioError('Остановка проверки продажи'))):
+            result = await execute(plan, self.alt, self.store)
+        self.assertIn('❌', result)
+        return key
+
+    async def test_manual_recovery_verifies_then_resumes_without_reselling(self):
+        key = await self.paused_after_sale()
+        from purchase_recovery import recover_sold_membership
+        before = list(self.f.posts)
+        result = await recover_sold_membership(self.store, self.alt, key, 1, 1)
+        self.assertEqual(result['membership'], 80)
+        self.assertEqual(self.f.posts, before)
+        self.assertEqual(self.store.db.execute('SELECT state FROM executions').fetchone()[0], 'needs_review')
+        result = await recover_sold_membership(self.store, self.alt, key, 1, 1, apply=True)
+        self.assertNotIn('❌', result, result)
+        resumed = self.f.posts[len(before):]
+        self.assertFalse(any('/storage_operations/' in path for path, body in resumed))
+        self.assertEqual(self.remaining, 400000)
+        self.assertEqual(self.f.member['united_balance'], 8)
+        self.assertEqual(self.f.created['comment'], 'ост 8/9 долг 400000')
+        with self.assertRaises(AltegioError):
+            await recover_sold_membership(self.store, self.alt, key, 1, 1, apply=True)
+
+    async def test_manual_recovery_rejects_changed_certificate_and_wrong_owner(self):
+        key = await self.paused_after_sale()
+        from purchase_recovery import recover_sold_membership
+        before = list(self.f.posts)
+        with self.assertRaises(AltegioError):
+            await recover_sold_membership(self.store, self.alt, key, 2, 1, apply=True)
+        self.cards[0]['balance'] -= 1
+        with self.assertRaises(AltegioError):
+            await recover_sold_membership(self.store, self.alt, key, 1, 1, apply=True)
+        self.assertEqual(self.f.posts, before)
+
+    async def test_manual_recovery_after_verified_certificate_never_pays_it_twice(self):
+        import membership_purchase
+        from purchase_recovery import recover_sold_membership
+        self.mode = 'hide_redeemed'
+        plan = await self.prepared()
+        day = date(2026, 11, 21)
+        key = self.store.put(1, 1, 'покупка после сертификата', plan, day)
+        plan = self.store.claim(key, 1, 1, 'ok', day)
+        original_pay = membership_purchase.pay
+        async def interrupted(*args, **kwargs):
+            await original_pay(*args, **kwargs)
+            if kwargs.get('certificate'):
+                raise AltegioError('Остановка после принятого сертификата')
+        with patch('membership_purchase.pay', new=interrupted):
+            result = await execute(plan, self.alt, self.store)
+        self.assertIn('❌', result)
+        before = list(self.f.posts)
+        audit = await recover_sold_membership(self.store, self.alt, key, 1, 1)
+        self.assertEqual(audit['membership'], 80)
+        self.assertEqual(self.f.posts, before)
+        result = await recover_sold_membership(self.store, self.alt, key, 1, 1, apply=True)
+        self.assertNotIn('❌', result, result)
+        resumed = self.f.posts[len(before):]
+        methods = [body['payment']['method']['slug'] for path, body in resumed if path.endswith('/payment')]
+        self.assertEqual(methods, ['account', 'loyalty_abonement'])
+
+    async def test_manual_recovery_after_uncertain_redemption_only_creates_booking(self):
+        from purchase_recovery import recover_purchased_booking
+        self.mode = 'hide_redeemed'
+        self.f.mode = 'timeout_after_payment'
+        plan = await self.prepared()
+        day = date(2026, 11, 21)
+        key = self.store.put(1, 1, 'покупка после первого сеанса', plan, day)
+        plan = self.store.claim(key, 1, 1, 'ok', day)
+        result = await execute(plan, self.alt, self.store)
+        self.assertIn('❌', result)
+        self.assertEqual(self.f.member['united_balance'], 8)
+        before = list(self.f.posts)
+        audit = await recover_purchased_booking(self.store, self.alt, key, 1, 1)
+        self.assertEqual(audit['balance'], '8/9')
+        self.assertEqual(self.f.posts, before)
+        result = await recover_purchased_booking(self.store, self.alt, key, 1, 1, apply=True)
+        self.assertNotIn('❌', result, result)
+        self.assertEqual(len(self.f.posts) - len(before), 1)
+        self.assertTrue(self.f.posts[-1][0].endswith('/appointments'))
+        self.assertEqual(self.f.created['comment'], 'ост 8/9 долг 400000')
+        with self.assertRaises(AltegioError):
+            await recover_purchased_booking(self.store, self.alt, key, 1, 1, apply=True)
 
 
 class ProductPaginationTests(unittest.IsolatedAsyncioTestCase):
