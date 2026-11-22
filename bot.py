@@ -151,12 +151,18 @@ async def prices_command(m: Message):
         return
     try:
         from membership_purchase import catalog
+        from price_book import applies, display_lines, zone_formula_lines
         kinds = await catalog(Altegio(location))
         query = m.text.partition(" ")[2].strip().casefold() if m.text.startswith("/prices") else ""
         rows = [k for k in kinds if not k.get("is_archived") and (not query or query in k.get("title", "").casefold())]
         lines = [f"Прайс абонементов Altegio: {short_title(location)}."]
-        lines.extend(f"• {k['title']} — {k['cost']:,}".replace(",", " ") for k in sorted(rows, key=lambda k: k.get("title", "")))
-        lines.append("Цена для продажи берётся из прайса автоматически. В отчёте укажите комплекс, число сеансов, сегодняшнюю оплату и долг после неё.")
+        if any(applies(k) for k in kinds):
+            lines.append("Для этой сети применяется прайс, утверждённый по фотографиям.")
+            if not query:
+                lines.extend(zone_formula_lines())
+            lines.append("Готовые типы в Altegio, совпадающие с прайсом:")
+        lines.extend(display_lines(sorted(rows, key=lambda k: k.get("title", "").casefold())))
+        lines.append("Цена берётся автоматически. Для оформления нужен подходящий тип в Altegio.")
         await reply_chunks(m, "\n".join(lines))
     except Exception as exc:
         logging.warning("Price list failed: %s", type(exc).__name__)

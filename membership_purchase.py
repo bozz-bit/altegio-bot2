@@ -13,6 +13,7 @@ import os
 from loyalty_data import client_loyalty
 from financial_context import item_debt
 from visit_closing import digest, due, fail, integer, normalized, state_fingerprint
+from price_book import approved, identity as price_identity
 
 
 def title_key(value):
@@ -22,6 +23,9 @@ def title_key(value):
 
 def matches_type(kind, title, total):
     name, wanted = title_key(kind.get("title", "")), title_key(title)
+    wanted_identity = price_identity(wanted)
+    if wanted_identity and wanted_identity[0] == "zone" and re.fullmatch(r"(?:зона\s*)?(?:xl|хл|хl|xл|s|с|m|м|l|л)", wanted):
+        return price_identity(name) == wanted_identity and (total is None or kind.get("united_balance_services_count") == total)
     return (name == wanted or bool(re.match(re.escape(wanted) + r"\s*[хx×]\s*\d+\b", name))) and (total is None or kind.get("united_balance_services_count") == total)
 
 
@@ -50,7 +54,7 @@ def loyalty_stamp(data):
     return digest({key: sorted(rows, key=lambda row: row["id"]) for key, rows in data.items() if key in ("abonements", "certificates")})
 
 
-async def catalog(alt):
+async def catalog(alt, *, include_unapproved=False):
     kinds = []
     for page in range(1, 101):
         rows = (await alt._request("GET", f"/locations/{alt.location_id}/loyalty/membership_types/search",
@@ -64,7 +68,7 @@ async def catalog(alt):
         fail("Прайс абонементов загружен не полностью.")
     if len({integer(k.get('id'), positive=True) for k in kinds}) != len(kinds):
         fail("Прайс абонементов содержит повторяющиеся позиции.")
-    return kinds
+    return kinds if include_unapproved else [kind for kind in kinds if approved(kind)]
 
 
 async def products_catalog(alt):
