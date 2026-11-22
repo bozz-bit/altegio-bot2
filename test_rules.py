@@ -66,6 +66,15 @@ class RuleTests(unittest.TestCase):
     def test_low_pledge(self):
         self.blocked(OYGUL, pledge=100000, total=650000)
 
+    def test_promo_without_pledge_is_regular_service_payment(self):
+        plan = self.plan(OYGUL, pledge=0, total=550000, next_service=None)
+        self.assertFalse(plan.questions)
+        self.assertEqual([s.kind for s in plan.steps], ['pay_account', 'mark_attended', 'create_next'])
+        self.assertEqual(plan.steps[0].args['amount'], 550000)
+
+    def test_promo_without_pledge_still_checks_payment_total(self):
+        self.blocked(OYGUL, pledge=0, total=650000, next_service=None)
+
     def test_inconsistent_total_including_zero(self):
         for value in (0, 1, 1274001):
             with self.subTest(value=value):

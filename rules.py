@@ -140,7 +140,7 @@ def build_plan(p: dict, today: date, location_id: int = 785553) -> Plan:
             pledge_method = next(iter(methods))
         else:
             q.append("Чем оплачен залог: наличными или переводом? Укажите отдельно от оплаты услуг.")
-    if r.promo:
+    if r.promo and r.pledge:
         if r.pledge < PROMO_MIN_PLEDGE:
             q.append(f"Для акции залог должен быть от {money(PROMO_MIN_PLEDGE)}. Как оформить этот визит?")
         if len(r.main_services) != 1 or cost == 0:
@@ -161,7 +161,7 @@ def build_plan(p: dict, today: date, location_id: int = 785553) -> Plan:
     if q:
         return plan
 
-    if r.promo:
+    if r.promo and r.pledge:
         plan.steps.append(Step("set_promo", f"Проверить первый визит по акции; обнулить акционную услугу, добавить «+предоплата» {money(cost)}", {"price": cost}))
     if r.deposit_used:
         plan.steps.append(Step("pay_deposit", f"Списать с депозита {money(r.deposit_used)}", {"amount": r.deposit_used}))

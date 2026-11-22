@@ -1,6 +1,7 @@
 import copy
 import tempfile
 import unittest
+from dataclasses import replace
 from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -17,6 +18,18 @@ from visit_flow import bind_report, is_no_show_command
 
 
 class BindingTests(unittest.TestCase):
+    def test_single_promo_alias_uses_real_service_but_rejects_other_service_or_price(self):
+        selected = replace(appointment(), services=[{'id': 40, 'name': 'Акция Все тело без ограничений за 650000 сум', 'price': 650000}])
+        report = dict(SYMBAT, time=None, client=None, membership_visit=False, promo=True,
+                      main_services=[{'name': 'По акции всё тело', 'price': 650000}],
+                      questions=['Во сколько был текущий визит?', 'Что означает дополнительная сумма?'])
+        result = bind_report(report, selected)
+        self.assertEqual(result['main_services'][0]['name'], selected.services[0]['name'])
+        self.assertEqual(result['questions'], ['Что означает дополнительная сумма?'])
+        for service in ({'name': 'По акции отбеливание', 'price': 650000}, {'name': 'По акции всё тело', 'price': 650}):
+            with self.subTest(service=service):
+                self.assertEqual(bind_report(dict(report, main_services=[service]), selected)['main_services'], [service])
+
     def test_no_show_requires_explicit_command_not_missing_report(self):
         for text in ("не пришёл", "не пришла", "поставить не пришёл", "ставить не пришел", "Отметь неявка"):
             self.assertTrue(is_no_show_command(text), text)

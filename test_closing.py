@@ -179,6 +179,24 @@ class ClosingTests(unittest.IsolatedAsyncioTestCase):
     async def test_transfer_closing(self):
         await self.assert_closes("transfer")
 
+    async def test_promo_without_pledge_closes_as_transfer_without_price_rewrite(self):
+        result = await execute(await self.prepared('transfer', promo=True), self.alt, self.store)
+        self.assertNotIn('❌', result)
+        self.assertEqual(self.remaining, 0)
+        self.assertEqual(self.raw['attendance'], 1)
+        self.assertEqual(self.raw['comment'], 'Текущий комментарий не менять')
+        self.assertEqual(self.created['attendance'], 0)
+
+    async def test_unlinked_customer_or_missing_visit_has_clear_error_before_writes(self):
+        for field, value, expected in [('client', {'name': 'Тестовая Клиентка'}, 'карточку клиента'), ('visit_id', 0, 'оформленный визит')]:
+            with self.subTest(field=field):
+                raw = copy.deepcopy(self.raw)
+                raw[field] = value
+                with patch.object(self.alt, '_raw_record', new=AsyncMock(return_value=raw)):
+                    with self.assertRaisesRegex(AltegioError, expected):
+                        await self.alt.prepare_execution(self.alt._appointment(raw), self.plan(), preview=True)
+                self.assertFalse(self.posts)
+
     async def test_deposit_closing(self):
         await self.assert_closes("deposit")
 

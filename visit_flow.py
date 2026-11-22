@@ -69,6 +69,11 @@ def bind_report(parsed: dict, appointment: Appointment) -> dict:
         questions.append("Время в отчёте отличается от выбранной записи. Выберите правильную запись.")
     else:
         result["time"] = appointment.dt.strftime("%H:%M")
+        resolved_time_questions = {
+            "во сколько был текущий визит", "укажите время текущего визита",
+            "какое время текущего визита", "во сколько был визит",
+        }
+        questions[:] = [q for q in questions if " ".join(q.casefold().strip(" .?!").split()) not in resolved_time_questions]
     rd = result.get("report_date")
     actual_date = appointment_context(appointment)["report_date"]
     if rd and (rd["day"] != actual_date["day"] or rd["month"] != actual_date["month"] or (rd.get("year") and rd["year"] != actual_date["year"])):
@@ -77,4 +82,14 @@ def bind_report(parsed: dict, appointment: Appointment) -> dict:
         result["report_date"] = actual_date
     if not result.get("membership_purchase") and not result.get("membership_visit") and not result.get("main_services") and appointment.services and all(s["price"] is not None for s in appointment.services):
         result["main_services"] = appointment_context(appointment)["main_services"]
+    # Короткое «по акции всё тело» сверяем с полным названием единственной услуги.
+    # Совпадение цены само по себе не разрешает подменять другую услугу.
+    services = result.get("main_services") or []
+    if result.get("promo") and len(services) == len(appointment.services) == 1:
+        reported, actual = services[0], appointment.services[0]
+        words = lambda name: set(re.findall(r"[а-яa-z]+", name.casefold().replace("ё", "е")))
+        reported_words = words(reported["name"]) - {"по", "акция", "акции"}
+        actual_words = words(actual["name"])
+        if reported["price"] == actual["price"] and "акция" in actual_words and reported_words <= actual_words:
+            result["main_services"] = appointment_context(appointment)["main_services"]
     return result

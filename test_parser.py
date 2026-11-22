@@ -22,6 +22,8 @@ class ParserTests(unittest.IsolatedAsyncioTestCase):
                    {'role': 'user', 'content': 'Оплатила наличными'}]
         self.assertEqual(report_parser.explicit_report_date(history), {'day': 21, 'month': 11, 'year': None})
         self.assertIsNone(report_parser.explicit_report_date(history[:2]))
+        self.assertEqual(report_parser.explicit_report_date([{'role': 'user', 'content': 'За 21.11итого 650 итог'}]), {'day': 21, 'month': 11, 'year': None})
+        self.assertIsNone(report_parser.explicit_report_date([{'role': 'user', 'content': 'След сеанс: 27.12\nОплата за 21.11'}]))
         self.assertEqual(report_parser.explicit_report_date([{'role': 'user', 'content': 'Дата визита: 21.11.26'}]), {'day': 21, 'month': 11, 'year': 2026})
         with self.assertRaises(report_parser.ReportInputError):
             report_parser.explicit_report_date([{'role': 'user', 'content': 'Дата: 31.02'}])

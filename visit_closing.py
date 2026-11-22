@@ -150,6 +150,10 @@ class VisitClosing:
             fail("Этот план создан до проверки оплат. Пришлите отчёт заново для нового подтверждения.")
         raw = await self._raw_record(appt.id)
         current = self._appointment(raw)
+        if current.client_id <= 0:
+            fail("Altegio не вернул привязанную карточку клиента у этой записи. Откройте запись в Altegio и проверьте привязку карточки клиента. Оплата не выполнена.")
+        if current.visit_id <= 0:
+            fail("Altegio не вернул оформленный визит у этой записи. Проверьте запись в Altegio: автоматическая оплата пока невозможна. Ничего не изменено.")
         integer(current.client_id, positive=True)
         integer(current.visit_id, positive=True)
         if (current.location_id, current.client_id, current.dt, current.team_member_id) != (self.location_id, appt.client_id, appt.dt, appt.team_member_id) or current.attendance != 2 or current.deleted:
