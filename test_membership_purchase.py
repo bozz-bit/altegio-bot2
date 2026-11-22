@@ -34,6 +34,7 @@ class PurchaseTests(unittest.IsolatedAsyncioTestCase):
         self.f.member.update(goods_transaction_id=200, united_balance=9)
         self.f.member['type'].update(id=900, united_balance_services_count=9)
         self.sold, self.doc = False, False
+        self.doc_date = None
         self.remaining = 700000
         self.sale = {'state': {'items': [{'id': 200, 'good_id': 300, 'amount': 1, 'cost_to_pay_total': 700000}],
                                'payment_transactions': [], 'loyalty_transactions': [], 'deposit_holds': []}, 'payment_methods': []}
@@ -77,7 +78,8 @@ class PurchaseTests(unittest.IsolatedAsyncioTestCase):
             if '/generate_code/' in path:
                 return {'data': {'code': 'test-number'}}
             if path == f'/storage_operations/documents/{LOCATION}/210':
-                return {'data': {'id': 210, 'company_id': LOCATION, 'type_id': 1, 'storage_id': 600}}
+                return {'data': {'id': 210, 'company_id': LOCATION, 'type_id': 1, 'storage_id': 600,
+                                 'create_date': '2030-12-31 09:00:00' if self.mode == 'wrong_sale_date' else self.doc_date}}
             if path == f'/storage_operations/goods_transactions/{LOCATION}/200':
                 return {'data': {'id': 200, 'document_id': 210, 'company_id': LOCATION, 'type_id': 1, 'client_id': 20,
                                  'good_id': 300, 'master_id': 30, 'storage_id': 600, 'cost': 700000,
@@ -89,6 +91,7 @@ class PurchaseTests(unittest.IsolatedAsyncioTestCase):
             self.f.posts.append((path, copy.deepcopy(kwargs.get('json'))))
             if path == f'/storage_operations/documents/{LOCATION}':
                 self.doc = True
+                self.doc_date = kwargs['json']['create_date']
                 if self.mode == 'document_timeout':
                     raise TimeoutError()
                 return {'data': {'id': 210}}
@@ -203,6 +206,37 @@ class PurchaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('❌', result, result)
         self.assertEqual(self.f.created['comment'], 'ост 8/9')
         self.assertEqual(self.remaining, 0)
+
+    async def test_missing_title_count_and_debt_are_resolved_from_price_and_visit(self):
+        plan = await self.prepared(membership_type_name=None, membership_total_visits=None, membership_session=None,
+                                   membership_price=700000, debt=None)
+        self.assertEqual(plan.execution_quote['purchase']['total'], 9)
+        self.assertEqual(plan.execution_quote['purchase']['debt'], 400000)
+        self.assertIsNone(plan.reported_debt)
+        result = await execute(plan, self.alt, self.store)
+        self.assertNotIn('❌', result, result)
+        self.assertEqual(self.f.created['comment'], 'ост 8/9 долг 400000')
+
+    async def test_unknown_debt_with_multiple_certificates_requires_clarification(self):
+        self.cards.append(dict(self.cards[0], id=501, balance=200000))
+        with self.assertRaises(AltegioError):
+            await self.prepared(debt=None)
+        self.assertFalse(self.f.posts)
+
+    async def test_new_membership_sale_always_uses_visit_date_and_verifies_it(self):
+        plan = await self.prepared()
+        self.assertEqual(plan.execution_quote['purchase']['sale_date'], '2020-01-02 09:00:00')
+        result = await execute(plan, self.alt, self.store)
+        self.assertNotIn('❌', result, result)
+        self.assertEqual(self.f.posts[0][1]['create_date'], '2020-01-02 09:00:00')
+
+    async def test_wrong_date_returned_by_altegio_blocks_sale_and_payments(self):
+        self.mode = 'wrong_sale_date'
+        result = await execute(await self.prepared(), self.alt, self.store)
+        self.assertIn('❌', result)
+        self.assertEqual(len(self.f.posts), 1)
+        self.assertFalse(self.sold)
+        self.assertEqual(self.remaining, 700000)
 
     async def test_legacy_negative_quantity_is_also_verified_by_sale_document(self):
         self.mode = 'legacy_negative_quantity'
@@ -363,12 +397,14 @@ class ProductPaginationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class PurchaseRulesTests(unittest.TestCase):
-    def test_missing_price_is_allowed_but_missing_debt_or_identity_is_not(self):
+    def test_missing_metadata_can_be_resolved_but_missing_identity_is_not(self):
         plan = build_plan(report(), date(2026, 11, 21), LOCATION)
         self.assertFalse(plan.questions)
         self.assertIsNone(plan.membership_purchase['price'])
-        for changes in ({'debt': None}, {'client': None}, {'membership_total_visits': None}, {'membership_session': 2}):
+        for changes in ({'client': None}, {'membership_session': 2}):
             with self.subTest(changes=changes):
                 plan = build_plan(report(**changes), date(2026, 11, 21), LOCATION)
                 self.assertTrue(plan.questions)
                 self.assertFalse(plan.steps)
+        plan = build_plan(report(debt=None, membership_total_visits=None, membership_type_name=None, membership_price=700000), date(2026, 11, 22), LOCATION)
+        self.assertFalse(plan.questions)

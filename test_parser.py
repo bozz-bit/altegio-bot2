@@ -14,6 +14,22 @@ from test_rules import DURDONA, OYGUL, SYMBAT, TODAY
 
 
 class ParserTests(unittest.IsolatedAsyncioTestCase):
+    def test_only_explicit_human_visit_date_is_carried_across_followups(self):
+        history = [{'role': 'user', 'content': 'Имя клиента\nСлед сеанс 19.12'},
+                   {'role': 'assistant', 'content': 'Дата 22.11'},
+                   {'role': 'user', 'content': 'Дата 21.11'},
+                   {'role': 'assistant', 'content': 'Уточните оплату'},
+                   {'role': 'user', 'content': 'Оплатила наличными'}]
+        self.assertEqual(report_parser.explicit_report_date(history), {'day': 21, 'month': 11, 'year': None})
+        self.assertIsNone(report_parser.explicit_report_date(history[:2]))
+        self.assertEqual(report_parser.explicit_report_date([{'role': 'user', 'content': 'Дата визита: 21.11.26'}]), {'day': 21, 'month': 11, 'year': 2026})
+        with self.assertRaises(report_parser.ReportInputError):
+            report_parser.explicit_report_date([{'role': 'user', 'content': 'Дата: 31.02'}])
+
+    async def test_explicit_date_from_reply_is_used_even_if_model_forgot_it(self):
+        history = [{'role': 'user', 'content': 'Отчёт\nДата 21.11'}, {'role': 'assistant', 'content': 'Уточнение?'}]
+        result, _ = await self.parse_fake(json.dumps(SYMBAT), history=history)
+        self.assertEqual(result['report_date'], {'day': 21, 'month': 11, 'year': None})
     async def parse_fake(self, raw, status="completed", refusal=False, http_status=200, history=None, memories=None):
         requests = []
 

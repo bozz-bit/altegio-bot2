@@ -196,12 +196,8 @@ def build_plan(p: dict, today: date, location_id: int = 785553) -> Plan:
 def purchase_plan(plan, report, today):
     """Покупка и первый сеанс. Цены и сертификаты проверяет адаптер до подтверждения."""
     r, q = report, plan.questions
-    if not r.membership_type_name or not r.membership_total_visits:
-        q.append("Укажите комплекс и число сеансов нового абонемента, например «По аб N6 1/9».")
     if r.membership_session not in (None, 1):
         q.append("Продажа нового абонемента возможна с первым сеансом. Для существующего абонемента нужен сценарий доплаты.")
-    if r.debt is None:
-        q.append("Укажите долг за абонемент после сегодняшней оплаты или «Полностью оплачен».")
     if not r.payments or any(p.amount <= 0 for p in r.payments):
         q.append("Укажите полученную сегодня оплату абонемента и способ: наличные или перевод.")
     if r.promo or r.pledge or r.deposit_used or r.main_services:
@@ -223,6 +219,8 @@ def purchase_plan(plan, report, today):
     plan.membership_purchase = {"title": r.membership_type_name, "total": r.membership_total_visits,
                                 "price": r.membership_price, "certificate": r.certificate_used,
                                 "payments": [p.model_dump() for p in r.payments], "debt": r.debt}
+    if r.prepayment_left is not None:
+        plan.membership_purchase["prepayment_left"] = r.prepayment_left
     plan.steps = [Step("create_membership_document", "Создать отдельный документ продажи абонемента"),
                   Step("sell_membership", "Оформить новый абонемент на клиента и принявшего мастера"),
                   Step("pay_purchase_certificate", "Оплатить покупку проверенным остатком сертификата, если он используется")]

@@ -1,6 +1,8 @@
 """Шаг 1. Два подключения OpenAI извлекают JSON. Никаких действий в Altegio."""
 import os
 import json
+import re
+from datetime import date
 from schemas import Report
 from ai_fallback import AIUnavailable, ParserRouter
 
@@ -96,6 +98,22 @@ SYSTEM = """Ты разбираешь отчёты косметологов кл
   верни null — программа проверит разницу цены, сегодняшней оплаты и долга.
   Покупка с первым сеансом имеет membership_purchase=true, membership_visit=true;
   main_services=[], deposit_used=0. Это не совмещение денежных оплат текущих услуг.
+- «2 посещение», «второй визит» могут обозначать общее посещение клиники, а не сеанс
+  нового абонемента. Не помещай такой отдельный счётчик в membership_session.
+  Поле membership_session заполняй только для однозначного номера сеанса ПО абонементу.
+  Если пользователь просит игнорировать «5/5»/формулу рассрочки и взять только полную
+  цену, сохрани membership_price и не используй остальные числа формулы как платежи,
+  долг или номер сеанса. Последние пояснения пользователя исправляют прежние трактовки.
+- При покупке название/число сеансов можно оставить null: программа прочитает услугу
+  из найденного визита и подберёт точный абонемент по прайсу и указанной полной цене.
+  Если долг не указан, верни debt=null, не спрашивай его заранее: программа рассчитает
+  его по цене и проверенным оплатам/сертификату и покажет перед подтверждением.
+  «След оплата» не является долгом после текущего платежа и не сегодняшняя оплата.
+  Явно указанную сегодняшнюю оплату не переспрашивай. Описание зон, которое пользователь
+  назвал справочным/попросил игнорировать, не добавляй в дополнительные услуги.
+- «Дата 21.11» / «Дата визита: 21.11» задаёт report_date, включая отдельный ответ
+  после исходного отчёта. Дата продажи нового абонемента ВСЕГДА равна дате найденного
+  визита, даже при обработке отчёта в другой день. Текущую дату вместо неё не подставляй.
 - Точка в числе разделяет тысячи: 686.000 = 686000, 1274.000 = 1274000.
 - Способ оплаты: "наличные" = cash, "перевод"/"каспи"/"qr" = transfer.
 - "По абонементу" = membership_visit=true, payments=[]. Это НЕ денежная оплата.
@@ -201,8 +219,29 @@ def report_messages(text: str, history: list[dict] | None = None) -> list[dict]:
     return messages
 
 
+def explicit_report_date(messages):
+    """Только подписанная дата из человеческих сообщений, без дат следующего сеанса."""
+    value = None
+    pattern = re.compile(r"(?:^|\n)\s*дата(?:\s+(?:визита|отч[её]та))?\s*[:=-]?\s*(\d{1,2})[./-](\d{1,2})(?:[./-](\d{4}|\d{2}))?(?!\d)", re.I)
+    for message in messages:
+        if message["role"] != "user":
+            continue
+        for match in pattern.finditer(message["content"]):
+            day, month = int(match[1]), int(match[2])
+            year = int(match[3]) if match[3] else None
+            if year is not None and year < 100:
+                year += 2000
+            try:
+                date(year or 2000, month, day)
+            except ValueError:
+                raise ReportInputError("Уточните дату визита: такой даты нет в календаре.") from None
+            value = {"day": day, "month": month, "year": year}
+    return value
+
+
 async def parse_report(text: str, *, history: list[dict] | None = None, context: dict | None = None, memories: list[dict] | None = None) -> dict:
     messages = report_messages(text, history)
+    visit_date = explicit_report_date(messages)
     if context is not None:
         messages = [{"role": "user", "content": "Справочные данные выбранной записи Altegio:\n" + json.dumps(context, ensure_ascii=False)}, *messages]
     if memories:
@@ -212,7 +251,10 @@ async def parse_report(text: str, *, history: list[dict] | None = None, context:
         providers.append(("openai", lambda: parse_openai(messages)))
     if backup_enabled():
         providers.append(("openai_backup", lambda: parse_backup(messages)))
-    return await _router.parse(providers)
+    result = await _router.parse(providers)
+    if visit_date is not None:
+        result = dict(result, report_date=visit_date)
+    return result
 
 
 async def parse_openai(messages):

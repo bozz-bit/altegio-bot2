@@ -16,12 +16,23 @@ from visit_closing import digest, due, fail, integer, normalized, state_fingerpr
 
 
 def title_key(value):
-    return re.sub(r"^(?:абонемент|абнемент)\s+", "", normalized(value))
+    value = re.sub(r"^(?:абонемент|абнемент)\s+", "", normalized(value))
+    return re.sub(r"комплекс\s*(\d+)", r"комплекс \1", value)
 
 
 def matches_type(kind, title, total):
     name, wanted = title_key(kind.get("title", "")), title_key(title)
-    return (name == wanted or bool(re.match(re.escape(wanted) + r"\s+[хx×]\s*" + str(total) + r"\b", name))) and kind.get("united_balance_services_count") == total
+    return (name == wanted or bool(re.match(re.escape(wanted) + r"\s*[хx×]\s*\d+\b", name))) and (total is None or kind.get("united_balance_services_count") == total)
+
+
+def verify_sale_date(document, appt):
+    value = document.get("create_date") or document.get("date_created")
+    try:
+        actual = datetime.fromisoformat(value).date()
+    except (ValueError, TypeError):
+        fail("Altegio не вернул дату продажи абонемента. Оплаты не начинаю.")
+    if actual != appt.dt.date():
+        fail("Дата продажи абонемента не совпала с датой визита. Оплаты не начинаю.")
 
 
 def certificate_valid(card):
@@ -84,9 +95,11 @@ async def purchase_offer(alt, appt, spec, loyalty):
     valid_cards = [card for card in loyalty["certificates"] if certificate_valid(card)]
     cash_total = sum(integer(row["amount"], positive=True) for row in spec["payments"])
     offers = []
-    for kind in kinds:
-        if not matches_type(kind, spec["title"], spec["total"]):
-            continue
+    source_title = spec["title"] or (appt.services[0]["name"] if len(appt.services) == 1 else "")
+    candidates = [kind for kind in kinds if source_title and matches_type(kind, source_title, spec["total"])]
+    if not candidates and not spec["title"] and spec["price"] is not None:
+        candidates = [kind for kind in kinds if spec["total"] is None or kind.get("united_balance_services_count") == spec["total"]]
+    for kind in candidates:
         if kind.get("is_archived") or kind.get("is_united_balance") is not True or kind.get("is_united_balance_unlimited") is not False:
             continue
         price = integer(kind.get("cost"), positive=True)
@@ -96,16 +109,29 @@ async def purchase_offer(alt, appt, spec, loyalty):
                  and not row.get("deleted") and not row.get("is_archived") and integer(row.get("cost")) == price]
         if len(goods) != 1:
             continue
-        gap = price - cash_total - spec["debt"]
-        if gap < 0 or (spec["certificate"] is not None and gap != spec["certificate"]):
+        if spec["debt"] is not None:
+            gap = price - cash_total - spec["debt"]
+        elif spec["certificate"] is not None:
+            gap = spec["certificate"]
+        elif not valid_cards:
+            gap = 0
+        elif len(valid_cards) == 1 and not loyalty["abonements"]:
+            gap = integer(valid_cards[0]["balance"])
+            if spec.get("prepayment_left") is not None:
+                gap -= spec["prepayment_left"]
+        else:
+            continue  # Нельзя распределять чужой сертификат/общий долг между абонементами.
+        debt = price - cash_total - gap
+        if gap < 0 or debt < 0 or (spec["certificate"] is not None and gap != spec["certificate"]):
             continue
+        explicit_partial = spec["certificate"] is not None or spec.get("prepayment_left") is not None
         cards = [None] if gap == 0 else [card for card in valid_cards if integer(card["balance"]) == gap or
-                    (spec["certificate"] is not None and integer(card["balance"]) >= gap and (card.get("type") or {}).get("is_multi") is True)]
+                    (explicit_partial and integer(card["balance"]) >= gap and (card.get("type") or {}).get("is_multi") is True)]
         for card in cards:
-            offers.append((kind, goods[0], price, card, gap))
+            offers.append((kind, goods[0], price, card, gap, debt))
     if len(offers) != 1:
         fail("Не найден единственный абонемент из прайса, для которого цена = сегодняшняя оплата + сертификат + долг. Уточните название/число сеансов, цену или сумму сертификата; ничего не изменено.")
-    kind, product, price, card, gap = offers[0]
+    kind, product, price, card, gap, debt = offers[0]
     if any((row.get("type") or {}).get("id") == kind["id"] for row in loyalty["abonements"]):
         fail("У клиента уже есть такой абонемент. Повторно продавать его нельзя: уточните, нужна ли доплата за существующий.")
     detail = (await alt._request("GET", f"/chains/{integer(kind['salon_group_id'], positive=True)}/loyalty/membership_types/{kind['id']}"))["data"]
@@ -127,8 +153,9 @@ async def purchase_offer(alt, appt, spec, loyalty):
     if card and not str(card.get("number") or "").strip():
         fail("Altegio не вернул код сертификата для детализированной оплаты.")
     offer = {"type": kind["id"], "title": kind["title"], "product": integer(product.get("good_id"), positive=True),
-             "price": price, "total": spec["total"], "unit": integer(product.get("unit_id"), positive=True),
-             "storage": integer(stores[0]["id"], positive=True), "debt": spec["debt"],
+             "price": price, "total": integer(kind.get("united_balance_services_count"), positive=True), "unit": integer(product.get("unit_id"), positive=True),
+             "storage": integer(stores[0]["id"], positive=True), "debt": debt,
+             "sale_date": appt.dt.strftime("%Y-%m-%d %H:%M:%S"),
              "certificate": None if card is None else {"id": card["id"], "amount": gap, "before": integer(card["balance"])},
              "payments": payments, "loyalty": loyalty_stamp(loyalty), "type_state": digest(detail)}
     return offer, card
@@ -149,7 +176,17 @@ async def prepare_purchase(alt, appt, plan, *, preview):
     if not preview and quote != plan.execution_quote:
         fail("После подтверждения изменились цена, сертификат, касса, визит или следующее окно. Сформируйте новый план; ничего не изменено.")
     prepared.quote = quote
-    prepared.summary = [f"Новый абонемент из прайса Altegio: {offer['title']}. Цена: {offer['price']:,}.".replace(",", " "),
+    comment = "ост {balance}" + (f" долг {offer['debt']}" if offer["debt"] else "")
+    if plan.reported_prepayment:
+        comment += f" пред {plan.reported_prepayment}"
+    next_step = plan.steps[-1]
+    if preview:
+        next_step.args["comment_template"] = comment
+        next_step.text = next_step.text.split("; комментарий:")[0] + "; комментарий: " + comment
+    elif next_step.args["comment_template"] != comment:
+        fail("Комментарий следующей записи отличается от проверенных остатков и долга.")
+    prepared.summary = [f"Дата продажи абонемента: {appt.dt:%d.%m.%Y} — дата визита.",
+                        f"Новый абонемент из прайса Altegio: {offer['title']}. Цена: {offer['price']:,}.".replace(",", " "),
                         f"Сертификат в оплату покупки: {(offer['certificate'] or {}).get('amount', 0):,}.".replace(",", " "),
                         f"Сегодня получено: {sum(p['amount'] for p in offer['payments']):,}. Долг после оплаты: {offer['debt']:,}.".replace(",", " "),
                         f"После первого сеанса: ост {offer['total'] - 1}/{offer['total']}.", *prepared.summary]
@@ -194,6 +231,7 @@ async def document(alt, appt):
     verified = (await alt._request("GET", f"/storage_operations/documents/{alt.location_id}/{identity}"))["data"]
     if any(verified.get(key) != value for key, value in {"id": identity, "type_id": 1, "company_id": alt.location_id, "storage_id": offer["storage"]}.items()):
         fail("Созданный документ продажи не подтверждён. Повтор запрещён.")
+    verify_sale_date(verified, appt)
 
 
 async def validate_purchase_sale(alt, ctx):
@@ -341,6 +379,7 @@ async def prepare_redemption(alt, appt):
         fail("Долг после оплаты отличается от подтверждённого отчёта.")
     redemption = copy.deepcopy(ctx["plan"])
     redemption.membership_purchase = None
+    redemption.reported_debt = ctx["offer"]["debt"]
     redemption.selected_membership_id = ctx["member"]
     redemption.execution_quote = None
     redemption.steps = [Step("pay_membership", "Первый сеанс"), *redemption.steps[-2:]]

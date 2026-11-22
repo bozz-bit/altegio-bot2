@@ -8,7 +8,7 @@ import json
 
 from executor import execute_prepared_steps
 from loyalty_data import client_loyalty
-from membership_purchase import purchase_offer, loyalty_stamp, verify_created_membership, validate_purchase_sale
+from membership_purchase import purchase_offer, loyalty_stamp, verify_created_membership, validate_purchase_sale, verify_sale_date
 from recovery import _confirmed_plan
 from visit_closing import VisitClosing, fail, integer
 
@@ -91,6 +91,7 @@ async def recover_sold_membership(store, alt, key, owner, chat, *, apply=False):
         doc = (await alt._request("GET", f"/storage_operations/documents/{alt.location_id}/{document_id}"))["data"]
         if any(doc.get(k) != v for k, v in {"id": document_id, "type_id": 1, "company_id": alt.location_id, "storage_id": quote["purchase"]["storage"]}.items()):
             fail("Созданный документ не соответствует подтверждённой продаже.")
+        verify_sale_date(doc, appt)
         loyalty = await client_loyalty(alt, appt.client_id)
         members = [row for row in loyalty["abonements"] if row.get("goods_transaction_id") == item_id and (row.get("type") or {}).get("id") == quote["purchase"]["type"]]
         if len(members) != 1:
@@ -209,6 +210,7 @@ async def recover_purchased_booking(store, alt, key, owner, chat, *, apply=False
         doc = (await alt._request("GET", f"/storage_operations/documents/{alt.location_id}/{document_id}"))["data"]
         if any(doc.get(k) != v for k, v in {"id": document_id, "type_id": 1, "company_id": alt.location_id, "storage_id": offer["storage"]}.items()):
             fail("Не подтверждён документ продажи.")
+        verify_sale_date(doc, appt)
         purchase = await validate_purchase_sale(alt, {"document": document_id, "item": item_id, "offer": offer})
         transactions = purchase["state"]["loyalty_transactions"]
         certificate = offer["certificate"]
@@ -232,7 +234,7 @@ async def recover_purchased_booking(store, alt, key, owner, chat, *, apply=False
             all_ids.update(ids)
         if {r["id"] for r in cash_rows} != all_ids:
             fail("В покупке есть дополнительные денежные операции.")
-        finance = await financial_context(alt, raw, member_id, plan.reported_debt, plan.reported_prepayment)
+        finance = await financial_context(alt, raw, member_id, offer["debt"], plan.reported_prepayment)
         if finance.get("purchase_document") != document_id or finance.get("purchase_item") != item_id or finance["debt"] != offer["debt"]:
             fail("Долг относится к другой покупке или отличается от плана.")
         sale = await alt._sale(quote["document"])

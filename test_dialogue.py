@@ -84,7 +84,7 @@ class DialogueTests(unittest.IsolatedAsyncioTestCase):
         run.assert_not_awaited()
         bot.prepare_plan.assert_not_awaited()
         self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM plans').fetchone()[0], 0)
-        self.assertTrue(any('Укажите комплекс' in str(call) for call in Message.answer.await_args_list))
+        self.assertTrue(any('Укажите полученную' in str(call) for call in Message.answer.await_args_list))
 
     async def test_price_list_uses_selected_branch_without_parsing_report(self):
         from unittest.mock import AsyncMock
