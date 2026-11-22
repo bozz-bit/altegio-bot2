@@ -52,6 +52,7 @@ class Plan:
     membership_purchase: dict | None = None
     selected_membership_id: int | None = None
     skip_next_reason: str | None = None
+    service_description: str | None = None
 
 
 def money(n: int) -> str:
@@ -92,6 +93,7 @@ def build_plan(p: dict, today: date, location_id: int = 785553, *, skip_next=Fal
 
     plan.client = r.client.strip() if r.client else ""
     plan.reported_services = [service.model_dump() for service in r.main_services]
+    plan.service_description = r.service_description
     plan.reported_debt, plan.reported_prepayment = r.debt, r.prepayment_left
     plan.time = norm_time(r.time) if r.time else ""
     q = plan.questions

@@ -501,6 +501,9 @@ async def handle_report(m: Message):
         InlineKeyboardButton(text="✖ Отмена", callback_data=f"no:{key}"),
     ]])
     lines = "\n".join(f"{i}. {s.text}" for i, s in enumerate(plan.steps, 1))
+    if plan.service_description:
+        actual = '; '.join(f"{s['name']} — {s['price']:,}".replace(',', ' ') for s in plan.reported_services)
+        lines += f"\nОписание в отчёте: «{plan.service_description}».\nОплачиваем услугу записи Altegio: {actual}."
     preview = f"Филиал: {short_title(location_id)}\n{plan.client}, {plan.visit_date:%d.%m.%Y} {plan.time}\nСуммы — в валюте выбранного филиала, без конвертации.\n{lines}\n" + "\n".join(details)
     if len(preview) > 3500:
         await reply_chunks(m, preview)

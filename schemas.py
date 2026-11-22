@@ -43,6 +43,7 @@ class Report(StrictModel):
     time: Annotated[str, Field(pattern=r"^(?:[01]?\d|2[0-3]):[0-5]\d$")] | None
     report_date: DayMonth | None
     main_services: Annotated[list[Service], Field(max_length=30)]
+    service_description: Text | None = None
     promo: bool
     deposit_used: Amount
     payments: Annotated[list[Payment], Field(max_length=10)]

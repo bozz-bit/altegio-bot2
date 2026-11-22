@@ -5,6 +5,8 @@ from datetime import date, datetime
 
 from altegio import Altegio, AltegioError, Appointment, same_name
 from schemas import Report
+from price_book import identity as service_identity
+from service_descriptions import is_zone_description
 
 
 async def match_report(parsed: dict, alt: Altegio, today: date) -> Appointment | None:
@@ -85,6 +87,14 @@ def bind_report(parsed: dict, appointment: Appointment) -> dict:
     # Короткое «по акции всё тело» сверяем с полным названием единственной услуги.
     # Совпадение цены само по себе не разрешает подменять другую услугу.
     services = result.get("main_services") or []
+    if not result.get('membership_purchase') and not result.get('membership_visit') and len(services) == len(appointment.services) == 1:
+        reported, actual = services[0], appointment.services[0]
+        actual_kind = service_identity(actual['name'])
+        if (actual_kind and actual_kind[0] == 'complex' and is_zone_description(reported['name'])
+                and reported['price'] == actual['price']):
+            result['service_description'] = reported['name']
+            result['main_services'] = appointment_context(appointment)['main_services']
+            services = result['main_services']
     if result.get("promo") and len(services) == len(appointment.services) == 1:
         reported, actual = services[0], appointment.services[0]
         words = lambda name: set(re.findall(r"[а-яa-z]+", name.casefold().replace("ё", "е")))

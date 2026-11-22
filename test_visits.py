@@ -18,6 +18,27 @@ from visit_flow import bind_report, is_no_show_command
 
 
 class BindingTests(unittest.TestCase):
+    def test_free_zone_description_keeps_note_and_uses_selected_complex_at_exact_price(self):
+        selected = replace(appointment(), services=[{'id': 40, 'name': 'Комплекс 2', 'price': 702000}])
+        report = dict(SYMBAT, membership_visit=False, promo=False,
+                      main_services=[{'name': 'Ноги и руки полностью', 'price': 702000}])
+        result = bind_report(report, selected)
+        self.assertEqual(result['main_services'], [{'name': 'Комплекс 2', 'price': 702000}])
+        self.assertEqual(result['service_description'], 'Ноги и руки полностью')
+        self.assertEqual(report['main_services'][0]['name'], 'Ноги и руки полностью')
+
+    def test_zone_description_never_hides_wrong_price_explicit_service_or_multiple_items(self):
+        selected = replace(appointment(), services=[{'id': 40, 'name': 'Комплекс 2', 'price': 702000}])
+        for services in ([{'name': 'Ноги и руки полностью', 'price': 702001}],
+                         [{'name': 'Комплекс 1', 'price': 702000}],
+                         [{'name': 'Отбеливание', 'price': 702000}],
+                         [{'name': 'Ноги и руки не полностью', 'price': 702000}],
+                         [{'name': 'Ноги', 'price': 400000}, {'name': 'Руки', 'price': 302000}]):
+            with self.subTest(services=services):
+                result = bind_report(dict(SYMBAT, membership_visit=False, main_services=services), selected)
+                self.assertEqual(result['main_services'], services)
+                self.assertFalse(result.get('service_description'))
+
     def test_single_promo_alias_uses_real_service_but_rejects_other_service_or_price(self):
         selected = replace(appointment(), services=[{'id': 40, 'name': 'Акция Все тело без ограничений за 650000 сум', 'price': 650000}])
         report = dict(SYMBAT, time=None, client=None, membership_visit=False, promo=True,

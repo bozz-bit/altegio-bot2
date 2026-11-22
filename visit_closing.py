@@ -213,7 +213,8 @@ class VisitClosing:
             actual = sorted((normalized(s["name"]), s["price"]) for s in current.services)
             reported = sorted((normalized(s["name"]), s["price"]) for s in plan.reported_services)
             if actual != reported:
-                fail("Услуги или цены в отчёте отличаются от записи Altegio. Уточните отчёт или исправьте запись.")
+                detail = lambda rows: '; '.join(f"{s['name']} — {s['price']:,}".replace(',', ' ') for s in rows)
+                fail(f"В отчёте: {detail(plan.reported_services)}. В записи Altegio: {detail(current.services)}. Уточните услугу или сумму; оплата не выполнена.")
         payments = []
         summary = ["Запись без карточки: закрываем только текущий визит. Следующую запись не создаём."] if guest else []
         for step in plan.steps:
