@@ -134,6 +134,10 @@ class ClosingTests(unittest.IsolatedAsyncioTestCase):
                     self.sale["state"]["loyalty_transactions"].append(correction)
                 self.remaining = 0
             self.raw["attendance"] = 1
+            if self.mode == 'guest_card_created':
+                self.raw['client']['id'] = 200
+                self.raw['visit_id'] = 300
+                self.raw['documents'][0]['visit_id'] = 300
             if self.mode == "timeout_after_payment":
                 raise TimeoutError()
             return {"data": copy.deepcopy(self.sale)}
@@ -187,14 +191,85 @@ class ClosingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.raw['comment'], 'Текущий комментарий не менять')
         self.assertEqual(self.created['attendance'], 0)
 
-    async def test_unlinked_customer_or_missing_visit_has_clear_error_before_writes(self):
-        for field, value, expected in [('client', {'name': 'Тестовая Клиентка'}, 'карточку клиента'), ('visit_id', 0, 'оформленный визит')]:
-            with self.subTest(field=field):
-                raw = copy.deepcopy(self.raw)
-                raw[field] = value
-                with patch.object(self.alt, '_raw_record', new=AsyncMock(return_value=raw)):
-                    with self.assertRaisesRegex(AltegioError, expected):
-                        await self.alt.prepare_execution(self.alt._appointment(raw), self.plan(), preview=True)
+    def guest_plan(self, kind='transfer', **overrides):
+        self.raw['client'] = {'name': 'Тестовая Клиентка'}
+        self.raw['visit_id'] = 0
+        self.raw['documents'][0]['visit_id'] = 0
+        plan = self.plan(kind, **overrides)
+        plan.client_id = 0
+        return plan
+
+    async def test_guest_payment_without_card_or_visit_id_warns_and_never_books(self):
+        plan = self.guest_plan(promo=True)
+        await prepare_plan(plan, self.alt)
+        self.assertFalse(self.posts)
+        result = await execute(plan, self.alt, self.store)
+        self.assertNotIn('❌', result)
+        self.assertEqual(self.remaining, 0)
+        self.assertEqual(self.raw['attendance'], 1)
+        self.assertEqual(self.raw['comment'], 'Текущий комментарий не менять')
+        self.assertIn('Номер телефона не указан', result)
+        self.assertIn('Следующая запись не создавалась', result)
+        self.assertIsNone(self.created)
+        self.assertFalse(any(path.endswith('/appointments') for path, _ in self.posts))
+
+    async def test_guest_contacts_are_frozen_but_not_saved_in_quote(self):
+        plan = self.guest_plan()
+        self.raw['client'].update(phone='+10000000001', email='guest@example.test')
+        await prepare_plan(plan, self.alt)
+        quote = json.dumps(plan.execution_quote)
+        self.assertNotIn('+10000000001', quote)
+        self.assertNotIn('guest@example.test', quote)
+        self.raw['client']['phone'] = '+10000000002'
+        result = await execute(plan, self.alt, self.store)
+        self.assertIn('Ничего не изменено', result)
+        self.assertFalse(self.posts)
+
+    async def test_guest_with_phone_does_not_get_a_false_missing_phone_warning(self):
+        plan = self.guest_plan()
+        contact = {'name': 'Тестовая Клиентка', 'phone': '+10000000001', 'email': 'guest@example.test'}
+        self.raw['client'] = dict(contact)
+        await prepare_plan(plan, self.alt)
+        result = await execute(plan, self.alt, self.store)
+        self.assertNotIn('❌', result)
+        self.assertNotIn('Номер телефона не указан', result)
+        self.assertIn('Следующая запись не создавалась', result)
+        self.assertIsNone(self.created)
+
+    async def test_server_assigning_card_during_payment_does_not_break_closing(self):
+        plan = self.guest_plan()
+        self.mode = 'guest_card_created'
+        await prepare_plan(plan, self.alt)
+        result = await execute(plan, self.alt, self.store)
+        self.assertNotIn('❌', result)
+        self.assertEqual(self.raw['client']['id'], 200)
+        self.assertIsNone(self.created)
+
+    async def test_guest_uncertain_payment_never_repeats(self):
+        plan = self.guest_plan()
+        self.mode = 'timeout_after_payment'
+        await prepare_plan(plan, self.alt)
+        result = await execute(plan, self.alt, self.store)
+        self.assertIn('❌', result)
+        count = len(self.posts)
+        await execute(plan, self.alt, self.store)
+        self.assertEqual(len(self.posts), count)
+        self.assertEqual(len([p for p, _ in self.posts if p.endswith('/payment')]), 1)
+
+    async def test_guest_never_reads_future_schedule_or_service_metadata(self):
+        plan = self.guest_plan()
+        with patch.object(self.alt, 'list_appointments', new=AsyncMock(side_effect=AssertionError('Не нужен календарь'))), patch.object(self.alt, '_booking_services', new=AsyncMock(side_effect=AssertionError('Не нужны услуги следующего визита'))):
+            await prepare_plan(plan, self.alt)
+            result = await execute(plan, self.alt, self.store)
+        self.assertNotIn('❌', result)
+        self.assertIsNone(self.created)
+
+    async def test_guest_loyalty_operations_still_need_a_real_customer(self):
+        for kind in ('membership', 'deposit'):
+            with self.subTest(kind=kind):
+                plan = self.guest_plan(kind)
+                with self.assertRaisesRegex(AltegioError, 'Без карточки'):
+                    await prepare_plan(plan, self.alt)
                 self.assertFalse(self.posts)
 
     async def test_deposit_closing(self):

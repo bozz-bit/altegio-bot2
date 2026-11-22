@@ -51,6 +51,7 @@ class Plan:
     unsupported_operation: str | None = None
     membership_purchase: dict | None = None
     selected_membership_id: int | None = None
+    skip_next_reason: str | None = None
 
 
 def money(n: int) -> str:
@@ -75,8 +76,10 @@ def next_datetime(nv: dict, today: date) -> datetime:
     raise ValueError("Уточните дату следующего визита: она неверна или уже прошла.")
 
 
-def build_plan(p: dict, today: date, location_id: int = 785553) -> Plan:
+def build_plan(p: dict, today: date, location_id: int = 785553, *, skip_next=False) -> Plan:
     plan = Plan("", "", today, location_id=location_id)
+    if skip_next:
+        plan.skip_next_reason = "unlinked_client"
     if type(location_id) is not int or location_id <= 0:
         plan.questions.append("Выберите филиал перед обработкой отчёта.")
         return plan
@@ -148,7 +151,9 @@ def build_plan(p: dict, today: date, location_id: int = 785553) -> Plan:
     if r.pledge and not r.next_service:
         q.append("Какой комплекс ЛЭ поставить в следующую запись? Например, «1/3» — «ЛЭ Комплекс 1».")
     nv = None
-    if r.next_visit is None:
+    if skip_next:
+        pass  # Нет привязанной карточки: закрываем только текущую запись.
+    elif r.next_visit is None:
         q.append("Не указана дата следующей записи.")
     else:
         try:
@@ -174,6 +179,8 @@ def build_plan(p: dict, today: date, location_id: int = 785553) -> Plan:
         label = "наличные" if pledge_method == "cash" else "перевод"
         plan.steps.append(Step("create_certificate", f"Оформить сертификат на залог {money(r.pledge)} ({label})", {"amount": r.pledge, "method": pledge_method}))
     plan.steps.append(Step("mark_attended", "Текущий визит: «пришла», комментарий сохранить"))
+    if skip_next:
+        return plan
     parts = ["ост {balance}"] if r.membership_visit else []
     if r.debt:
         parts.append(f"долг {r.debt}")

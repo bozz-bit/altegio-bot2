@@ -441,7 +441,8 @@ async def handle_report(m: Message):
                 parsed = dict(parsed, questions=[*parsed.get("questions", []), str(exc)])
         if appointment:
             parsed = bind_report(parsed, appointment)
-        plan = build_plan(parsed, today, location_id=location_id)
+        plan = build_plan(parsed, today, location_id=location_id,
+                          skip_next=bool(appointment and appointment.client_id == 0))
         if appointment:
             plan.appointment_id, plan.client_id = appointment.id, appointment.client_id
     except ReportInputError as exc:

@@ -51,14 +51,40 @@ def state_fingerprint(sale):
                    for key in ("items", "payment_transactions", "loyalty_transactions")})
 
 
-def source_fingerprint(raw):
-    return digest({"id": raw["id"], "location": raw.get("company_id", raw.get("location_id")), "client": (raw.get("client") or {}).get("id"),
+def guest_client(raw):
+    """Контакты только в памяти и запросе Altegio; в котировку попадает лишь хеш."""
+    client = raw.get("client") or {}
+    name = " ".join(str(client.get(k) or "").strip() for k in ("name", "surname", "patronymic" )).strip()
+    name = " ".join(name.split()) or str(client.get("display_name") or "").strip()
+    if not name:
+        fail("У записи без карточки отсутствует имя клиента. Укажите его в Altegio.")
+    result = {"name": name}
+    for key in ("phone", "email"):
+        value = str(client.get(key) or "").strip()
+        if value:
+            result[key] = value
+    return result
+
+
+def guest_stamp(client):
+    return digest({"name": normalized(client["name"]),
+                   "phone": "".join(c for c in client.get("phone", "") if c.isdigit()),
+                   "email": client.get("email", "").strip().casefold()})
+
+
+def source_fingerprint(raw, *, guest=False):
+    client_id = (raw.get("client") or {}).get("id")
+    guest = guest or not client_id
+    value = {"id": raw["id"], "location": raw.get("company_id", raw.get("location_id")), "client": 0 if guest else client_id,
                    "staff": raw.get("staff_id", raw.get("team_member_id")),
                    "date": raw.get("datetime") or raw.get("date"),
                    "comment": raw.get("comment", ""),
                    "duration": raw.get("seance_length"), "technical_break": raw.get("technical_break_duration"),
                    "services": [{k: s.get(k) for k in ("id", "cost", "manual_cost", "amount", "discount")}
-                                for s in raw.get("services", [])]})
+                                for s in raw.get("services", [])]}
+    if guest:
+        value["guest"] = guest_stamp(guest_client(raw))
+    return digest(value)
 
 
 def membership_balance(member):
@@ -150,12 +176,14 @@ class VisitClosing:
             fail("Этот план создан до проверки оплат. Пришлите отчёт заново для нового подтверждения.")
         raw = await self._raw_record(appt.id)
         current = self._appointment(raw)
-        if current.client_id <= 0:
-            fail("Altegio не вернул привязанную карточку клиента у этой записи. Откройте запись в Altegio и проверьте привязку карточки клиента. Оплата не выполнена.")
-        if current.visit_id <= 0:
-            fail("Altegio не вернул оформленный визит у этой записи. Проверьте запись в Altegio: автоматическая оплата пока невозможна. Ничего не изменено.")
-        integer(current.client_id, positive=True)
-        integer(current.visit_id, positive=True)
+        integer(current.client_id)
+        integer(current.visit_id)
+        guest = current.client_id == 0
+        if guest != (plan.skip_next_reason == 'unlinked_client'):
+            fail("Порядок закрытия не совпадает с наличием карточки клиента. Подготовьте отчёт заново.")
+        if guest and (any(k in ('pay_membership', 'pay_deposit') for k in kinds) or plan.membership_purchase
+                      or plan.reported_debt or plan.reported_prepayment):
+            fail("Без карточки можно оплатить текущие услуги наличными или переводом. Для абонемента, депозита, долга или сертификата нужна однозначная карточка клиента.")
         if (current.location_id, current.client_id, current.dt, current.team_member_id) != (self.location_id, appt.client_id, appt.dt, appt.team_member_id) or current.attendance != 2 or current.deleted:
             fail("Запись или её статус изменились. Выберите её заново.")
         now = datetime.now(ZoneInfo(os.getenv("BUSINESS_TIMEZONE", "Asia/Qyzylorda"))).replace(tzinfo=None)
@@ -186,7 +214,8 @@ class VisitClosing:
             reported = sorted((normalized(s["name"]), s["price"]) for s in plan.reported_services)
             if actual != reported:
                 fail("Услуги или цены в отчёте отличаются от записи Altegio. Уточните отчёт или исправьте запись.")
-        payments, summary = [], []
+        payments = []
+        summary = ["Запись без карточки: закрываем только текущий визит. Следующую запись не создаём."] if guest else []
         for step in plan.steps:
             if _purchase_checks_only:
                 break
@@ -239,12 +268,27 @@ class VisitClosing:
             fail("Оплаты отчёта не покрывают точный остаток документа Altegio.")
         from financial_context import financial_context
         memberships = [p["method"]["loyalty_abonement_id"] for p in payments if p["kind"] == "pay_membership"]
-        finance = None if _purchase_checks_only else await financial_context(self, raw, memberships[0] if memberships else None,
+        finance = None if (_purchase_checks_only or guest) else await financial_context(self, raw, memberships[0] if memberships else None,
                                                                             plan.reported_debt, plan.reported_prepayment)
         if finance and (memberships or plan.reported_debt is not None):
             summary.append(f"Долг по выбранному абонементу проверен: {finance['debt']}.")
         if finance and finance["prepayment"] is not None:
             summary.append(f"Остаток сертификатов проверен: {finance['prepayment']}.")
+        if guest:
+            missing_phone = not guest_client(raw).get('phone')
+            if missing_phone:
+                summary.append('Номер телефона не указан. После закрытия бот отдельно сообщит об этом.')
+            quote = {"version": 2, "location": self.location_id, "appointment": current.id, "document": document_id,
+                     "source": source_fingerprint(raw), "state": state_fingerprint(sale), "due": amount_due,
+                     "payments": [{k: v for k, v in p.items() if k != "number"} for p in payments],
+                     "financial_context": None, "next": None,
+                     "skip_next_reason": "unlinked_client", "missing_phone": missing_phone}
+            if not preview and quote != plan.execution_quote:
+                fail("После подготовки изменились визит, данные клиента или касса. Подготовьте отчёт заново; оплата не выполнена.")
+            prepared = Prepared(current.team_member_id, None, None, quote=quote, summary=summary)
+            self._closing = {"appointment": current, "source": quote["source"], "sale": sale, "guest": True,
+                             "document": document_id, "payments": payments, "next_index": 0, "prepared": prepared}
+            return prepared
         next_args = plan.steps[-1].args
         auto_time = bool(next_args.get("auto_time") and preview)
         if (not auto_time and next_args["dt"] <= now) or next_args["dt"].date() < now.date() or next_args["dt"].second or next_args["dt"].minute % 5:
@@ -275,6 +319,7 @@ class VisitClosing:
             fail("После подготовки изменились визит, баланс, касса или следующее окно. Пришлите отчёт заново; деньги не списаны.")
         prepared.quote, prepared.summary = quote, summary
         self._closing = {"appointment": current, "source": quote["source"], "sale": sale,
+                         "guest": guest,
                          "document": document_id, "payments": payments, "next_index": 0,
                          "prepared": prepared, "duration": duration}
         return prepared
@@ -377,7 +422,7 @@ class VisitClosing:
         if not context:
             fail("Не выполнена подготовка визита.")
         raw, sale, _ = await asyncio.gather(self._raw_record(context["appointment"].id), self._sale(context["document"]), self._single_visit(context["appointment"].id))
-        if raw.get("attendance") not in allowed_attendance or raw.get("deleted") or raw.get("is_sale_bill_printed") or source_fingerprint(raw) != context["source"] or state_fingerprint(sale) != state_fingerprint(context["sale"]):
+        if raw.get("attendance") not in allowed_attendance or raw.get("deleted") or raw.get("is_sale_bill_printed") or source_fingerprint(raw, guest=context.get("guest", False)) != context["source"] or state_fingerprint(sale) != state_fingerprint(context["sale"]):
             fail("Визит изменился во время выполнения. Остановился; проверьте Altegio вручную.")
         return sale
 
@@ -444,17 +489,19 @@ class VisitClosing:
         if due(sale) != 0 or self._closing["next_index"] != len(self._closing["payments"]):
             fail("Оплаты ещё не завершены. Статус не изменён.")
         raw = await self._raw_record(appt.id)
-        if raw.get("attendance") not in (1, 2) or source_fingerprint(raw) != self._closing["source"]:
+        if raw.get("attendance") not in (1, 2) or source_fingerprint(raw, guest=self._closing.get("guest", False)) != self._closing["source"]:
             fail("Запись изменилась непосредственно перед сменой статуса.")
         if raw["attendance"] != 1:
             await self._request("POST", f"/locations/{self.location_id}/appointments/{appt.id}/attendance", json={"attendance": 1})
         verified = await self._raw_record(appt.id)
-        if verified.get("attendance") != 1 or source_fingerprint(verified) != self._closing["source"]:
+        if verified.get("attendance") != 1 or source_fingerprint(verified, guest=self._closing.get("guest", False)) != self._closing["source"]:
             fail("Статус «пришла» или сохранность текущего комментария не подтверждены.")
         await self._unchanged()
 
     async def create_appointment(self, appt, team_member_id, service, dt, comment, status="waiting"):
         context = self._context_for(appt)
+        if context.get('guest'):
+            fail('Для записи без карточки следующая запись не создаётся.')
         prepared = context["prepared"]
         if (team_member_id, service, dt, status) != (prepared.team_member_id, prepared.service, prepared.dt, "waiting"):
             fail("Следующая запись не совпадает с подготовленным планом.")
@@ -471,8 +518,9 @@ class VisitClosing:
         existing = await self.list_appointments(dt.date())
         if any(a.client_id == appt.client_id and a.dt == dt and a.attendance != -1 for a in existing):
             fail("Следующая запись уже появилась. Вторую не создаю.")
+        client = {"id": appt.client_id}
         body = {"staff_id": team_member_id, "services": [{"id": s["id"], "cost": s["price"], "first_cost": s["price"], "discount": 0} for s in self._next_services],
-                "client": {"id": appt.client_id}, "datetime": dt.isoformat(), "seance_length": context["duration"],
+                "client": client, "datetime": dt.isoformat(), "seance_length": context["duration"],
                 "technical_break_duration": self._technical_break,
                 "comment": comment, "attendance": 0, "save_if_busy": prepared.uses_waiting_list,
                 "send_sms": False, "sms_remain_hours": 0, "email_remain_hours": 0,
@@ -486,6 +534,7 @@ class VisitClosing:
         identity = integer(result[0].get("id"), positive=True)
         raw = await self._raw_record(identity)
         verified = self._appointment(raw)
-        if (verified.client_id, verified.team_member_id, verified.dt, verified.attendance) != (appt.client_id, team_member_id, dt, 0) or raw.get("comment") != comment or raw.get("seance_length") != context["duration"] or sorted((s["id"], s["price"]) for s in verified.services) != sorted((s["id"], s["price"]) for s in self._next_services):
+        client_matches = verified.client_id == client['id']
+        if not client_matches or (verified.team_member_id, verified.dt, verified.attendance) != (team_member_id, dt, 0) or raw.get("comment") != comment or raw.get("seance_length") != context["duration"] or sorted((s["id"], s["price"]) for s in verified.services) != sorted((s["id"], s["price"]) for s in self._next_services):
             fail("Параметры следующей записи не подтверждены. Проверьте её вручную.")
         self.last_result = {"next_appointment_id": identity}

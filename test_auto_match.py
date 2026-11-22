@@ -88,6 +88,18 @@ class AutoMatchBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((plan["appointment_id"], plan["client_id"], plan["time"]), (10, 20, "09:00"))
         self.assertIn("Подтвердить", Message.answer.await_args.kwargs["reply_markup"].inline_keyboard[0][0].text)
 
+    async def test_guest_without_next_date_gets_current_visit_only_confirmation(self):
+        current = replace(client_appointment(), client_id=0)
+        parsed = dict(SYMBAT, time=None, membership_visit=False, promo=True,
+                      main_services=[{'name': 'ЛЭ Комплекс 1', 'price': 100000}],
+                      payments=[{'method': 'transfer', 'amount': 100000}], total=100000, next_visit=None)
+        with patch.object(bot, 'parse_report', new=AsyncMock(return_value=parsed)), patch.object(Altegio, 'list_confirmed_appointments', new=AsyncMock(return_value=[current])), patch.object(bot, 'execute', new=AsyncMock()) as write:
+            await bot.handle_report(message())
+        plan = json.loads(self.store.db.execute('SELECT body FROM plans').fetchone()[0])
+        self.assertEqual(plan['skip_next_reason'], 'unlinked_client')
+        self.assertEqual([s['kind'] for s in plan['steps']], ['pay_account', 'mark_attended'])
+        write.assert_not_awaited()
+
     async def test_no_match_or_api_error_never_produces_executable_plan(self):
         for error in (AltegioError("Не найдено"), AltegioError("API недоступен")):
             with patch.object(bot, "parse_report", new=AsyncMock(return_value=dict(SYMBAT))), patch.object(bot, "match_report", new=AsyncMock(side_effect=error)):

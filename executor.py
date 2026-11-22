@@ -18,7 +18,14 @@ async def prepare_plan(plan: Plan, alt: Altegio) -> list[str]:
     if appt.dt.date() != plan.visit_date or appt.dt.strftime("%H:%M") != plan.time or not same_name(appt.client_name, plan.client) or (plan.client_id is not None and plan.client_id != appt.client_id):
         raise AltegioError("Запись клиента изменилась. Пришлите отчёт заново.")
     appt = await alt.validate_actionable(appt)
+    if appt.client_id == 0:
+        plan.skip_next_reason = "unlinked_client"
+        plan.steps = [step for step in plan.steps if step.kind != 'create_next']
     prepared = await alt.prepare_execution(appt, plan, preview=True)
+    if plan.skip_next_reason:
+        plan.appointment_id, plan.client_id = appt.id, appt.client_id
+        plan.execution_quote = prepared.quote
+        return prepared.summary
     next_step = plan.steps[-1]
     if next_step.args.get("auto_time"):
         next_step.args["dt"] = prepared.dt
@@ -43,7 +50,9 @@ async def execute(plan: Plan, alt: Altegio, store: Store) -> str:
     if plan.questions or not plan.steps:
         return "Нужны уточнения. Ничего не выполнено."
     kinds = [s.kind for s in plan.steps]
-    if any(k not in KINDS for k in kinds) or kinds[-2:] != ["mark_attended", "create_next"] or kinds.count("create_next") != 1 or kinds.count("mark_attended") != 1:
+    closing_only = plan.skip_next_reason == 'unlinked_client'
+    valid_ending = (kinds[-1:] == ['mark_attended'] and 'create_next' not in kinds) if closing_only else (kinds[-2:] == ['mark_attended', 'create_next'] and kinds.count('create_next') == 1)
+    if any(k not in KINDS for k in kinds) or not valid_ending or kinds.count("mark_attended") != 1:
         return "Некорректный план. Ничего не выполнено."
     try:
         if plan.appointment_id is not None:
@@ -55,7 +64,10 @@ async def execute(plan: Plan, alt: Altegio, store: Store) -> str:
         appt = await alt.validate_actionable(appt)
         prepared = await alt.prepare_execution(appt, plan)
         next_step = plan.steps[-1]
-        if prepared.dt != next_step.args["dt"] or prepared.service != next_step.args["service"] or prepared.team_member_id <= 0:
+        if closing_only:
+            if appt.client_id != 0 or not (prepared.quote or {}).get('skip_next_reason'):
+                raise ValueError('Режим без следующей записи не подтверждён Altegio.')
+        elif prepared.dt != next_step.args["dt"] or prepared.service != next_step.args["service"] or prepared.team_member_id <= 0:
             raise ValueError("Некорректный результат подготовки.")
     except AltegioError as exc:
         return str(exc) + " Ничего не изменено."
@@ -113,6 +125,11 @@ async def execute_prepared_steps(plan, alt, store, appt, prepared, *, start_numb
                 store.result(alt.location_id, appt.id, number, alt.last_result)
             done.append("✅ " + text)
         store.finish(alt.location_id, appt.id, "done")
+        if plan.skip_next_reason == 'unlinked_client':
+            if (prepared.quote or {}).get('missing_phone'):
+                done.append('ℹ️ Номер телефона не указан. Следующая запись не создавалась.')
+            else:
+                done.append('ℹ️ У записи нет привязанной карточки клиента. Следующая запись не создавалась.')
     except Exception as exc:
         if alt.last_result:
             try:
