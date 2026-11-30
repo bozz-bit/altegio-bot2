@@ -27,8 +27,10 @@ from appointment_menu import keyboard as appointments_keyboard, card as appointm
 from visit_flow import bind_report, is_no_show_command, match_report  # noqa: E402
 from learning import memory_context, save_learning  # noqa: E402
 from loyalty_view import is_loyalty_request, read_loyalty  # noqa: E402
+from watch_menu import WATCH, INBOX, register_watch  # noqa: E402
 
 ALLOWED = {int(x.strip()) for x in os.getenv("ALLOWED_USER_IDS", "").split(",") if x.strip()}
+WATCH_OWNER = int(os.getenv('TELEGRAM_REPORT_OWNER_ID','0') or '0') or (next(iter(ALLOWED)) if len(ALLOWED)==1 else 0)
 LOCAL_TZ = ZoneInfo(os.getenv("BUSINESS_TIMEZONE", "Asia/Qyzylorda"))
 dp = Dispatcher()
 store = None
@@ -40,7 +42,7 @@ NEW_REPORT = "📝 Новый отчёт"
 APPOINTMENTS = "📋 Записи за день"
 MEMORY = "🧠 Память"
 PRICES = "💰 Прайс абонементов"
-MAIN_MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=CHOOSE_LOCATION), KeyboardButton(text=APPOINTMENTS)], [KeyboardButton(text=NEW_REPORT), KeyboardButton(text=MEMORY)], [KeyboardButton(text=PRICES)]], resize_keyboard=True)
+MAIN_MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=CHOOSE_LOCATION), KeyboardButton(text=APPOINTMENTS)], [KeyboardButton(text=NEW_REPORT), KeyboardButton(text=MEMORY)], [KeyboardButton(text=PRICES)], [KeyboardButton(text=WATCH), KeyboardButton(text=INBOX)]], resize_keyboard=True)
 
 
 def locations_keyboard(owner: int, chat: int, page: int = 0):
@@ -356,6 +358,10 @@ async def on_appointment(c: CallbackQuery):
             await c.message.answer("Не удалось завершить действие. Проверьте запись в Altegio перед повтором.")
 
 
+register_watch(dp,lambda:store,lambda user:allowed(user) and user.id==WATCH_OWNER,LOCATIONS,short_title,locks,local_day,LOCAL_TZ,
+               lambda message:handle_report(message))
+
+
 @dp.message(F.text)
 async def on_report(m: Message):
     if not allowed(m.from_user):
@@ -549,7 +555,13 @@ async def main():
     store = Store(os.getenv("BOT_DB_PATH", "data/bot.sqlite3"))
     try:
         async with Bot(os.environ["TELEGRAM_BOT_TOKEN"]) as bot:
-            await dp.start_polling(bot)
+            from report_watch import run_watcher
+            watcher=asyncio.create_task(run_watcher(store,bot,ALLOWED & {WATCH_OWNER}))
+            try:
+                await dp.start_polling(bot)
+            finally:
+                watcher.cancel()
+                await asyncio.gather(watcher,return_exceptions=True)
     finally:
         store.close()
 

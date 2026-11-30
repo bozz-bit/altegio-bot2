@@ -1,0 +1,201 @@
+"""Локальная очередь отчётов. Чтение выбранных групп, без отправки от аккаунта."""
+import asyncio
+import json
+import logging
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+
+from telegram_account import TelegramFolderError, folder_groups
+
+ROOT = Path(__file__).resolve().parent
+
+
+def save_folder(folder_id, name, groups):
+    from dataclasses import asdict
+    target = ROOT / 'data/telegram_folder.json'
+    target.parent.mkdir(exist_ok=True)
+    temporary = target.with_suffix('.tmp')
+    temporary.write_text(json.dumps({'folder_id': folder_id, 'folder_name': name,
+                                    'groups': [asdict(g) for g in groups]}, ensure_ascii=False), encoding='utf-8')
+    temporary.replace(target)
+
+
+def report_candidate(text):
+    if not isinstance(text, str) or not 10 <= len(text) <= 12000:
+        return False
+    value = text.casefold().replace('ё', 'е')
+    markers = [r'след\s*(?:сеанс|визит|приход|оплат)', r'\b(?:оплат|налич|перевод|итого|общ\s*:|залог|предоплат)',
+               r'\b(?:по\s*аб|абонемент|без\s*аб|по\s*акци)', r'\d[\d .]{3,}']
+    return sum(bool(re.search(pattern, value)) for pattern in markers) >= 2
+
+
+class ReportInbox:
+    def __init__(self, db):
+        self.db = db
+        db.executescript('''
+          CREATE TABLE IF NOT EXISTS watch_groups (
+            group_id INTEGER PRIMARY KEY, owner INTEGER, title TEXT, location INTEGER,
+            cursor INTEGER, enabled INTEGER NOT NULL DEFAULT 1);
+          CREATE TABLE IF NOT EXISTS watch_settings (owner INTEGER PRIMARY KEY, enabled INTEGER);
+          CREATE TABLE IF NOT EXISTS watch_reports (
+            id INTEGER PRIMARY KEY, group_id INTEGER, message_id INTEGER, owner INTEGER,
+            location INTEGER, body TEXT, source_date TEXT, state TEXT DEFAULT 'queued',
+            UNIQUE(group_id,message_id));
+        ''')
+
+    def bind(self, owner, group_id, title, location):
+        with self.db:
+            previous = self.db.execute('SELECT owner FROM watch_groups WHERE group_id=?', (group_id,)).fetchone()
+            if previous and previous[0] != owner:
+                raise ValueError('Группа уже настроена другим администратором.')
+            self.db.execute('''INSERT INTO watch_groups VALUES (?,?,?,?,NULL,1)
+                ON CONFLICT(group_id) DO UPDATE SET title=excluded.title, location=excluded.location,
+                cursor=NULL,enabled=1''', (group_id,owner,title,location))
+
+    def enable(self, owner, enabled):
+        with self.db:
+            self.db.execute('INSERT INTO watch_settings VALUES (?,?) ON CONFLICT(owner) DO UPDATE SET enabled=excluded.enabled', (owner,int(enabled)))
+            if not enabled:
+                self.db.execute('UPDATE watch_groups SET cursor=NULL WHERE owner=?', (owner,))
+
+    def groups(self):
+        return self.db.execute('''SELECT g.group_id,g.owner,g.title,g.location,g.cursor FROM watch_groups g
+            JOIN watch_settings s ON s.owner=g.owner WHERE g.enabled=1 AND s.enabled=1''').fetchall()
+
+    def cursor(self, group_id, value, owner, location):
+        with self.db:
+            self.db.execute('''UPDATE watch_groups SET cursor=? WHERE group_id=? AND owner=? AND location=? AND enabled=1
+                AND EXISTS(SELECT 1 FROM watch_settings s WHERE s.owner=watch_groups.owner AND s.enabled=1)''', (value,group_id,owner,location))
+
+    def accept(self, group, message):
+        key,owner,_,location,_ = group
+        text = message.raw_text or ''
+        with self.db:
+            active=self.db.execute('''SELECT g.owner,g.location,g.cursor FROM watch_groups g JOIN watch_settings s ON s.owner=g.owner
+                WHERE g.group_id=? AND g.enabled=1 AND s.enabled=1''',(key,)).fetchone()
+            if not active or active[:2]!=(owner,location) or active[2] is None:
+                return False
+            if report_candidate(text):
+                self.db.execute('''INSERT OR IGNORE INTO watch_reports
+                    (group_id,message_id,owner,location,body,source_date) VALUES (?,?,?,?,?,?)''',
+                    (key,message.id,owner,location,text,message.date.isoformat()))
+            self.db.execute('UPDATE watch_groups SET cursor=MAX(cursor,?) WHERE group_id=?', (message.id,key))
+        return True
+
+    def queued(self, owner, limit=20):
+        return self.db.execute('''SELECT id,location,body,source_date FROM watch_reports
+            WHERE owner=? AND state='queued' ORDER BY id LIMIT ?''', (owner,limit)).fetchall()
+
+    def open(self, owner, key):
+        with self.db:
+            row = self.db.execute("SELECT location,body,source_date FROM watch_reports WHERE id=? AND owner=? AND state='queued'", (key,owner)).fetchone()
+            if row:
+                self.db.execute("UPDATE watch_reports SET state='opened' WHERE id=? AND owner=?", (key,owner))
+            return row
+
+    def dismiss(self, owner, key):
+        with self.db:
+            self.db.execute("UPDATE watch_reports SET state='dismissed' WHERE id=? AND owner=? AND state='queued'", (key,owner))
+
+
+async def scan_once(client, inbox, folder_name='МЫ', allowed=None, entity_cache=None):
+    try:
+        folder_id, groups = await folder_groups(client, folder_name,entity_cache=entity_cache)
+    except TelegramFolderError:
+        # Папка удалена/опустела/заменена широкой категорией: старую область
+        # не возобновляем молча после её восстановления. Нужна новая привязка.
+        with inbox.db:
+            for key,owner,*_ in inbox.groups():
+                if allowed is None or owner in allowed:
+                    inbox.db.execute('UPDATE watch_groups SET enabled=0,cursor=NULL WHERE group_id=?',(key,))
+        raise
+    save_folder(folder_id, folder_name, groups)
+    scope = {g.id for g in groups}
+    for group in inbox.groups():
+        key,owner,_,location,cursor = group
+        if allowed is not None and owner not in allowed:
+            continue
+        if key not in scope:
+            with inbox.db:
+                inbox.db.execute('UPDATE watch_groups SET enabled=0,cursor=NULL WHERE group_id=?', (key,))
+            continue
+        if cursor is None:
+            latest = await client.get_messages(key, limit=1)
+            inbox.cursor(key, latest[0].id if latest else 0,owner,location)
+            continue  # Первое подключение/включение: только будущие сообщения.
+        async for message in client.iter_messages(key, min_id=cursor, reverse=True, limit=100):
+            if not inbox.accept(group, message):  # Сначала очередь на диске, затем курсор.
+                break
+
+
+async def run_watcher(store, bot, allowed):
+    import os
+    from telethon import TelegramClient, errors
+    inbox = ReportInbox(store.db)
+    client = None
+    last_error = None
+    counts = {}
+    entity_cache={}
+    try:
+        while True:
+            active=[]
+            try:
+                backoff=ROOT/'data/telegram_watch_backoff.json'
+                if backoff.exists():
+                    remaining=json.loads(backoff.read_text())['until']-datetime.now(timezone.utc).timestamp()
+                    if remaining>0:
+                        await asyncio.sleep(min(remaining,60))
+                        continue
+                # Сообщения аккаунта никогда не отправляются; даже подключение
+                # выполняется лишь после явного включения через личный чат бота.
+                active = [g for g in inbox.groups() if g[1] in allowed]
+                if active:
+                    if client is None:
+                        api_id = int(os.getenv('TELEGRAM_API_ID','0'))
+                        api_hash = os.getenv('TELEGRAM_API_HASH','').strip()
+                        if not api_id or not api_hash or not (ROOT/'data/telegram-user.session').is_file():
+                            raise ValueError('Личный Telegram ещё не подключён.')
+                        client = TelegramClient(str(ROOT/'data/telegram-user'),api_id,api_hash,
+                            receive_updates=False,request_retries=0,connection_retries=1,
+                            flood_sleep_threshold=0,device_model='Lalaser report reader',app_version='1.0')
+                        await client.connect()
+                        if not await client.is_user_authorized():
+                            raise ValueError('Требуется повторный вход в личный Telegram.')
+                    await scan_once(client,inbox,os.getenv('TELEGRAM_REPORT_FOLDER','МЫ'),allowed,entity_cache)
+                    last_error = None
+                    for owner in {g[1] for g in active}:
+                        rows = inbox.queued(owner,100)
+                        newest = max((r[0] for r in rows),default=0)
+                        if newest > counts.get(owner,0):
+                            from aiogram.types import InlineKeyboardMarkup,InlineKeyboardButton
+                            await bot.send_message(owner,f'Из групп поступили новые отчёты. В очереди: {len(rows)}. Откройте «Входящие отчёты».',
+                                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='📥 Входящие отчёты',callback_data='watch:inbox')]]))
+                        counts[owner]=max(newest,counts.get(owner,0))
+                elif client is not None:
+                    await client.disconnect()
+                    client=None
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # Не печатаем исключения Telegram: они могут содержать контакты.
+                logging.warning('Group reader paused: %s',type(exc).__name__)
+                label=type(exc).__name__
+                if label != last_error:
+                    for owner in {g[1] for g in active if g[1] in allowed}:
+                        try:
+                            await bot.send_message(owner,'Чтение групп временно остановлено. Проверьте подключение Telegram и папку «МЫ». Визиты автоматически не менялись.')
+                        except Exception:
+                            pass
+                last_error=label
+                if client is not None:
+                    await client.disconnect()
+                    client=None
+                if isinstance(exc, errors.FloodWaitError):
+                    # FloodWait переживает перезапуск процесса: сохраняем срок.
+                    until=datetime.now(timezone.utc).timestamp()+exc.seconds
+                    (ROOT/'data/telegram_watch_backoff.json').write_text(json.dumps({'until':until}),encoding='utf-8')
+            await asyncio.sleep(30)
+    finally:
+        if client is not None:
+            await client.disconnect()

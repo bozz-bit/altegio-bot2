@@ -1,0 +1,115 @@
+import sqlite3
+import unittest
+from datetime import datetime,timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock,patch
+from zoneinfo import ZoneInfo
+
+from report_watch import ReportInbox,report_candidate,scan_once
+from telegram_account import FolderGroup, TelegramFolderError
+from watch_menu import source_report
+
+TEXT='Клиентка\nПо аб 1/5\nСлед сеанс: 25.12'
+
+
+def message(key=11,text=TEXT):
+    return SimpleNamespace(id=key,raw_text=text,date=datetime(2026,11,29,21,tzinfo=timezone.utc))
+
+
+class InboxTests(unittest.TestCase):
+    def setUp(self):
+        self.db=sqlite3.connect(':memory:')
+        self.inbox=ReportInbox(self.db)
+        self.inbox.bind(1,-10,'Группа',1357306)
+        self.inbox.enable(1,True)
+        self.inbox.cursor(-10,10,1,1357306)
+
+    def tearDown(self):
+        self.db.close()
+
+    def test_candidate_avoids_chat_but_accepts_monetary_and_membership_reports(self):
+        self.assertTrue(report_candidate(TEXT))
+        self.assertTrue(report_candidate('Имя\nК оплате 650.000\nОплата перевод'))
+        self.assertFalse(report_candidate('Доброе утро, кто сегодня работает?'))
+        self.assertFalse(report_candidate('x'*12001))
+
+    def test_dedup_and_owner_scoped_open_once(self):
+        group=self.inbox.groups()[0]
+        self.inbox.accept(group,message())
+        self.inbox.accept(group,message())
+        self.assertEqual(len(self.inbox.queued(1)),1)
+        self.assertEqual(self.inbox.queued(2),[])
+        key=self.inbox.queued(1)[0][0]
+        self.assertIsNone(self.inbox.open(2,key))
+        self.assertEqual(self.inbox.open(1,key)[1],TEXT)
+        self.assertIsNone(self.inbox.open(1,key))
+
+    def test_disable_or_rebind_during_network_read_cannot_queue_old_binding(self):
+        group=self.inbox.groups()[0]
+        self.inbox.enable(1,False)
+        self.assertFalse(self.inbox.accept(group,message()))
+        self.inbox.enable(1,True)
+        self.inbox.bind(1,-10,'Группа',785553)
+        self.assertFalse(self.inbox.accept(group,message()))
+        self.assertFalse(self.inbox.queued(1))
+
+    def test_date_is_original_message_local_day_not_processing_day(self):
+        result=source_report(TEXT,'2026-11-29T21:00:00+00:00',ZoneInfo('Asia/Qyzylorda'))
+        self.assertIn('Дата визита: 30.11.2026',result)
+        explicit=TEXT+'\nДата 21.11'
+        self.assertEqual(source_report(explicit,'2026-11-29T21:00:00+00:00',ZoneInfo('Asia/Qyzylorda')),explicit)
+
+
+class ScanTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.db=sqlite3.connect(':memory:')
+        self.inbox=ReportInbox(self.db)
+        self.inbox.bind(1,-10,'Группа',1357306)
+        self.inbox.enable(1,True)
+        self.client=AsyncMock()
+        self.patches=[patch('report_watch.folder_groups',new=AsyncMock(return_value=(3,[FolderGroup(-10,'Группа')]))),patch('report_watch.save_folder')]
+        for p in self.patches:p.start()
+
+    async def asyncTearDown(self):
+        for p in reversed(self.patches):p.stop()
+        self.db.close()
+
+    async def test_first_pass_only_records_boundary_not_old_reports(self):
+        self.client.get_messages.return_value=[message(100)]
+        await scan_once(self.client,self.inbox)
+        self.client.iter_messages.assert_not_called()
+        self.assertEqual(self.inbox.groups()[0][-1],100)
+        self.assertFalse(self.inbox.queued(1))
+
+    async def test_followup_reads_only_mapped_group_and_persists_queue(self):
+        from unittest.mock import MagicMock
+        self.inbox.cursor(-10,10,1,1357306)
+        async def stream(*args,**kwargs):
+            yield message(11)
+            yield message(12,'Служебное сообщение')
+        self.client.iter_messages=MagicMock(side_effect=stream)
+        await scan_once(self.client,self.inbox,allowed={1})
+        self.client.iter_messages.assert_called_once_with(-10,min_id=10,reverse=True,limit=100)
+        self.assertEqual(len(self.inbox.queued(1)),1)
+        self.assertEqual(self.inbox.groups()[0][-1],12)
+        self.client.send_message.assert_not_awaited()
+        self.client.send_read_acknowledge.assert_not_awaited()
+
+    async def test_removed_group_never_reads_messages_and_requires_rebind(self):
+        with patch('report_watch.folder_groups',new=AsyncMock(return_value=(3,[FolderGroup(-11,'Другая')]))):
+            await scan_once(self.client,self.inbox)
+        self.client.get_messages.assert_not_awaited()
+        self.client.iter_messages.assert_not_called()
+        self.assertEqual(self.inbox.groups(),[])
+
+    async def test_missing_folder_does_not_fall_back_to_dialogs(self):
+        with patch('report_watch.folder_groups',new=AsyncMock(side_effect=ValueError('Нет папки'))):
+            with self.assertRaises(ValueError):await scan_once(self.client,self.inbox)
+        self.client.get_messages.assert_not_awaited()
+        self.client.get_dialogs.assert_not_awaited()
+
+    async def test_deleted_folder_disables_old_scope_until_explicit_rebind(self):
+        with patch('report_watch.folder_groups',new=AsyncMock(side_effect=TelegramFolderError('Нет папки'))):
+            with self.assertRaises(TelegramFolderError):await scan_once(self.client,self.inbox)
+        self.assertEqual(self.inbox.groups(),[])
+        self.client.get_messages.assert_not_awaited()

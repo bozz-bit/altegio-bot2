@@ -25,7 +25,7 @@ def select_folder(filters, name: str):
     return found[0]
 
 
-async def folder_groups(client, name: str = "МЫ") -> tuple[int, list[FolderGroup]]:
+async def folder_groups(client, name: str = "МЫ", *, entity_cache=None) -> tuple[int, list[FolderGroup]]:
     """Получить только группы явной папки, включая закреплённые и общие папки.
 
     Автоматические категории требуют отдельной проверки семантики Telegram:
@@ -43,7 +43,14 @@ async def folder_groups(client, name: str = "МЫ") -> tuple[int, list[FolderGro
     for key, peer in peers.items():
         if key in excluded:
             continue
-        entity = await client.get_entity(peer)
+        import time
+        cached=entity_cache.get(key) if entity_cache is not None else None
+        if cached and cached[0]>time.monotonic():
+            entity=cached[1]
+        else:
+            entity = await client.get_entity(peer)
+            if entity_cache is not None:
+                entity_cache[key]=(time.monotonic()+180,entity)
         is_group = isinstance(entity, types.Chat) or (isinstance(entity, types.Channel) and entity.megagroup)
         if not is_group or getattr(entity, "deactivated", False) or getattr(entity, "left", False):
             continue
