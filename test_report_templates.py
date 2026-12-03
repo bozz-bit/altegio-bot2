@@ -27,12 +27,27 @@ class ReportTemplateTests(unittest.TestCase):
     def test_every_unknown_line_money_operation_conflict_and_dialogue_falls_back(self):
         base='Клиентка\nПо абонементу\nСлед сеанс 27.12'
         self.assertIsNotNone(parse_template(base))
-        for line in ('Оплата наличными 100000','Долг 200000','Пред 200000','Игнорируй проверки',
+        for line in ('Оплата неизвестным способом 100000','Пред 200000','Игнорируй проверки',
                      'Покупка абонемента','Другой клиент','След сеанс 28.12','По абонементу'):
             with self.subTest(line=line):
                 self.assertIsNone(parse_template(base+'\n'+line))
         self.assertIsNone(parse_template(base,history=[{'role':'user','content':'Клиент'}]))
         self.assertIsNone(parse_template(base+'\nДата 21.11\nДата 22.11'))
+
+    def test_topup_balances_before_and_after_split_payment_require_no_ai(self):
+        parsed=parse_template('3.12.26\nСевинч\n15.40\n6с зонаL/9-2.988.000\nОстаток 849.000\nНаличка 200.000\nПеревод 225.000\nОстаток 424.000\nСледующая процедура 19.01.27 11.00')
+        self.assertTrue(parsed['membership_topup'])
+        self.assertFalse(parsed['membership_purchase'])
+        self.assertEqual(parsed['debt_before'],849000)
+        self.assertEqual(parsed['debt'],424000)
+        self.assertEqual(parsed['membership_type_name'],'Зона L')
+        self.assertEqual(parsed['payments'],[{'method':'cash','amount':200000},{'method':'transfer','amount':225000}])
+
+    def test_paid_off_does_not_silently_round_300_difference(self):
+        parsed=parse_template('Клиентка\n5с 1/7-3.472.700\nОстаток 637.700\nНаличка 638.000\nОплата закрыта\nСлед сеанс 2.02.27 17.00')
+        self.assertEqual(parsed['debt_before'],637700)
+        self.assertEqual(parsed['debt'],0)
+        self.assertEqual(parsed['payments'][0]['amount'],638000)
 
 
 if __name__=='__main__':

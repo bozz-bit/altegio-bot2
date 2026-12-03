@@ -7,7 +7,7 @@ from rules import Plan
 from storage import Store
 
 KINDS = {"set_promo", "pay_deposit", "pay_account", "pay_membership", "create_certificate", "mark_attended", "create_next",
-         "create_membership_document", "sell_membership", "pay_purchase_certificate", "pay_purchase_account"}
+         "create_membership_document", "sell_membership", "pay_purchase_certificate", "pay_purchase_account", "pay_membership_topup_account"}
 
 
 async def prepare_plan(plan: Plan, alt: Altegio) -> list[str]:
@@ -41,6 +41,9 @@ async def prepare_plan(plan: Plan, alt: Altegio) -> list[str]:
         if prepared.quote.get("purchase"):
             purchase = prepared.quote["purchase"]
             next_step.text = next_step.text.replace("{balance}", f"{purchase['total'] - 1}/{purchase['total']}")
+        if prepared.quote.get('topup'):
+            topup=prepared.quote['topup']
+            next_step.text=next_step.text.replace('{balance}',f"{topup['before']-1}/{topup['total']}")
     return prepared.summary
 
 
@@ -90,7 +93,10 @@ async def execute_prepared_steps(plan, alt, store, appt, prepared, *, start_numb
             alt.last_result = None
             store.event(alt.location_id, appt.id, number, step.kind, "started")
             args, text = step.args, step.text
-            if step.kind in {"create_membership_document", "sell_membership", "pay_purchase_certificate", "pay_purchase_account"}:
+            if step.kind == 'pay_membership_topup_account':
+                from membership_topup import pay
+                await pay(alt,appt,args)
+            elif step.kind in {"create_membership_document", "sell_membership", "pay_purchase_certificate", "pay_purchase_account"}:
                 from membership_purchase import document, sell, pay
                 if not plan.membership_purchase:
                     raise AltegioError("Не подготовлен сценарий покупки абонемента.")
@@ -107,6 +113,9 @@ async def execute_prepared_steps(plan, alt, store, appt, prepared, *, start_numb
             elif step.kind == "pay_account":
                 await alt.pay_with_account(appt, args["method"], args["amount"])
             elif step.kind == "pay_membership":
+                if plan.membership_topup:
+                    from membership_topup import prepare_redemption as prepare_topup_redemption
+                    await prepare_topup_redemption(alt,appt)
                 if plan.membership_purchase:
                     from membership_purchase import prepare_redemption
                     await prepare_redemption(alt, appt)

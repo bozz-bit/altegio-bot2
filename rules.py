@@ -50,6 +50,7 @@ class Plan:
     reported_prepayment: int | None = None
     unsupported_operation: str | None = None
     membership_purchase: dict | None = None
+    membership_topup: dict | None = None
     selected_membership_id: int | None = None
     skip_next_reason: str | None = None
     service_description: str | None = None
@@ -120,6 +121,8 @@ def build_plan(p: dict, today: date, location_id: int = 785553, *, skip_next=Fal
         except ValueError:
             q.append("Уточните дату отчёта: такой даты нет в календаре.")
 
+    if r.membership_topup:
+        return topup_plan(plan, r, today, skip_next=skip_next)
     if r.membership_purchase:
         return purchase_plan(plan, r, today)
     paid_new = sum(x.amount for x in r.payments)
@@ -200,6 +203,42 @@ def build_plan(p: dict, today: date, location_id: int = 785553, *, skip_next=Fal
         args["auto_time"] = True
     plan.steps.append(Step("create_next", f"Следующая запись {when}: {r.next_service or 'та же услуга'}, «ожидает»; тот же мастер, иначе другой свободный, иначе «Лист ожидания»; комментарий: {comment or 'пустой'}", args))
     return plan
+
+
+def topup_plan(plan, r, today, *, skip_next=False):
+    """Existing sale payment, then exactly one redemption; no new membership."""
+    q = plan.questions
+    paid = sum(p.amount for p in r.payments)
+    if r.membership_purchase or not r.membership_visit:
+        q.append('Уточните сценарий: доплата по существующему абонементу и списание сегодняшнего сеанса.')
+    if not paid or any(p.amount<=0 for p in r.payments):
+        q.append('Укажите сегодняшнюю доплату и её способ: наличные или перевод.')
+    if r.main_services or r.promo or r.pledge or r.deposit_used or r.certificate_used:
+        q.append('Доплата с дополнительными услугами, депозитом или списанием сертификата требует отдельной проверки.')
+    if r.total is not None and r.total != paid:
+        q.append(f'«Итого» {money(r.total)}, а сегодняшняя доплата наличными и переводом = {money(paid)}.')
+    if r.debt_before is not None:
+        after = r.debt_before-paid
+        if after<0:
+            q.append(f'Доплата {money(paid)} превышает долг до оплаты {money(r.debt_before)} на {money(-after)}. Уточните суммы.')
+        elif r.debt is not None and after != r.debt:
+            q.append(f'Долг до оплаты {money(r.debt_before)} − доплата {money(paid)} = {money(after)}, а в отчёте остаток {money(r.debt)}.')
+    if q:
+        return plan
+    # Reuse the standard booking/comment/date checks without treating a top-up as service revenue.
+    base = r.model_dump()
+    base.update(membership_topup=False,membership_purchase=False,payments=[],total=None)
+    normal = build_plan(base,today,plan.location_id,skip_next=skip_next)
+    if normal.questions:
+        return normal
+    normal.membership_topup = {'title':r.membership_type_name,'total':r.membership_total_visits,
+                               'session':r.membership_session,'price':r.membership_price,
+                               'debt_before':r.debt_before,'debt':r.debt,
+                               'payments':[p.model_dump() for p in r.payments]}
+    normal.steps = [Step('pay_membership_topup_account',
+                        f'Доплата по существующему абонементу: {"наличные" if p.method=="cash" else "перевод"} {money(p.amount)}',
+                        p.model_dump()) for p in r.payments] + normal.steps
+    return normal
 
 
 def purchase_plan(plan, report, today):

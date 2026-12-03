@@ -1,0 +1,218 @@
+"""Pay the selected existing membership sale, then redeem exactly one visit.
+
+Preparation is GET-only. Each payment is journaled by the executor and verified
+by new transaction IDs and the selected sale-item debt, never the client balance.
+"""
+import asyncio
+import copy
+import os
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from financial_context import financial_context, item_debt
+from loyalty_data import client_loyalty
+from membership_purchase import matches_type
+from visit_closing import VisitClosing, digest, due, fail, integer, membership_balance, state_fingerprint
+
+
+def member_stamp(member):
+    return digest({k:member.get(k) for k in ('id','goods_transaction_id','type','number','is_frozen',
+                  'is_united_balance','is_united_balance_unlimited','united_balance',
+                  'united_balance_services_count','expiration_date')})
+
+
+def transaction_stamp(transaction):
+    return digest({k:transaction.get(k) for k in ('id','document_id','company_id','location_id',
+                  'client_id','type_id','good_id','cost','amount','master_id','storage_id','date','deleted')})
+
+
+async def snapshot(alt, appt, membership_id, item_id, document_id):
+    loyalty, transaction, sale = await asyncio.gather(
+        client_loyalty(alt,appt.client_id),
+        alt._request('GET',f'/storage_operations/goods_transactions/{alt.location_id}/{item_id}'),
+        alt._sale(document_id))
+    selected=[m for m in loyalty['abonements'] if m['id']==membership_id]
+    if len(selected)!=1 or selected[0].get('goods_transaction_id')!=item_id:
+        fail('Выбранный абонемент больше не связан с проверенной покупкой клиента.')
+    tx=transaction['data']
+    if (tx.get('id'),tx.get('document_id'),tx.get('company_id',tx.get('location_id')),tx.get('client_id'),tx.get('type_id')) != (item_id,document_id,alt.location_id,appt.client_id,1) or tx.get('deleted'):
+        fail('Не подтверждена принадлежность покупки абонемента клиенту и филиалу.')
+    if isinstance(tx.get('amount'),bool) or tx.get('amount') not in (1,-1):
+        fail('Покупка должна содержать одну единицу выбранного абонемента.')
+    items=[i for i in sale['state']['items'] if i['id']==item_id]
+    if len(items)!=1 or items[0].get('good_id')!=tx.get('good_id') or integer(items[0].get('amount'),positive=True)!=1 or items[0].get('service_id'):
+        fail('Не подтверждена единственная товарная позиция выбранного абонемента.')
+    debt,_=item_debt(sale,item_id)
+    # The API accepts a document payment, not an explicit item allocation.
+    # Every other item must already be settled, otherwise automatic allocation is ambiguous.
+    if debt!=due(sale):
+        fail('В документе есть долг по другим позициям. Доплату нельзя однозначно отнести к выбранному абонементу.')
+    return selected[0],tx,sale,debt
+
+
+async def prepare_topup(alt, appt, plan, *, preview):
+    alt._topup=None
+    spec=plan.membership_topup
+    if not appt.client_id or plan.skip_next_reason or plan.membership_purchase:
+        fail('Для доплаты нужна привязанная карточка и существующий абонемент.')
+    expected=['pay_membership_topup_account']*len(spec['payments'])+['pay_membership','mark_attended','create_next']
+    if [s.kind for s in plan.steps]!=expected or [s.args for s in plan.steps[:len(spec['payments'])]]!=spec['payments']:
+        fail('Нарушен порядок оплаты существующего абонемента и списания сеанса.')
+    prepared=await VisitClosing.prepare_execution(alt,appt,plan,preview=True,_purchase_checks_only=True)
+    base=copy.deepcopy(alt._closing)
+    options=[p for p in base['sale']['payment_methods'] if p.get('slug')=='loyalty_abonement'
+             and p.get('is_applicable') is True and p.get('applicable_count')==1
+             and integer(p.get('applicable_amount'))>=base['prepared'].quote['due']]
+    if plan.selected_membership_id is not None:
+        options=[p for p in options if p.get('loyalty_abonement_id')==plan.selected_membership_id]
+    if spec['title']:
+        options=[p for p in options if matches_type((p.get('loyalty_abonement') or {}).get('type',{}),spec['title'],spec['total'])]
+    elif spec['total'] is not None:
+        options=[p for p in options if membership_balance(p.get('loyalty_abonement',{}))[1]==spec['total']]
+    if len(options)!=1:
+        fail('Не найден единственный существующий абонемент, покрывающий этот визит. Уточните тип/число сеансов; новый абонемент автоматически не создаётся.')
+    option=options[0]
+    mid=integer(option.get('loyalty_abonement_id'),positive=True)
+    before,total=membership_balance(option['loyalty_abonement'])
+    if not before:
+        fail('В существующем абонементе не осталось сеансов.')
+    details=option['loyalty_abonement']
+    expiry=details.get('expiration_date')
+    if expiry and datetime.fromisoformat(expiry).replace(tzinfo=None)<=datetime.now(ZoneInfo(os.getenv('BUSINESS_TIMEZONE','Asia/Qyzylorda'))).replace(tzinfo=None):
+        fail('Срок выбранного абонемента истёк. Доплата автоматически не проводится.')
+    if details.get('type',{}).get('is_code_required') and not str(details.get('number') or '').strip():
+        fail('Не получен код абонемента для последующего списания сеанса.')
+    loyalty=await client_loyalty(alt,appt.client_id)
+    members=[m for m in loyalty['abonements'] if m['id']==mid]
+    if len(members)!=1 or not members[0].get('goods_transaction_id'):
+        fail('Не найдена покупка выбранного абонемента в карточке клиента.')
+    item=integer(members[0]['goods_transaction_id'],positive=True)
+    transaction=(await alt._request('GET',f'/storage_operations/goods_transactions/{alt.location_id}/{item}'))['data']
+    document=integer(transaction.get('document_id'),positive=True)
+    if document==base['document']:
+        fail('Покупка абонемента и текущая услуга находятся в одном документе. Нужна отдельная проверка распределения оплат.')
+    member,tx,sale,debt=await snapshot(alt,appt,mid,item,document)
+    if integer(member.get('united_balance',member.get('united_balance_services_count')))!=before:
+        fail('Остаток сеансов в лояльности не совпал с доступным способом оплаты визита.')
+    paid=sum(integer(p['amount'],positive=True) for p in spec['payments'])
+    after=debt-paid
+    errors=[]
+    if spec['debt_before'] is not None and spec['debt_before']!=debt:
+        errors.append(f'Долг до доплаты в отчёте {spec["debt_before"]}, а по выбранному абонементу Altegio {debt}.')
+    if after<0:
+        errors.append(f'Доплата {paid} превышает долг Altegio {debt} на {-after}.')
+    elif spec['debt'] is not None and spec['debt']!=after:
+        errors.append(f'После доплаты {paid} долг Altegio составит {after}, а в отчёте указан {spec["debt"]}.')
+    if spec['session'] is not None and spec['session']!=total-before+1:
+        errors.append(f'В отчёте сеанс №{spec["session"]}, а по остатку Altegio следующим будет №{total-before+1}.')
+    if spec['price'] is not None and (integer(tx.get('cost'))!=spec['price'] or next(i for i in sale['state']['items'] if i['id']==item)['cost_to_pay_total']!=spec['price']):
+        errors.append('Полная цена из отчёта отличается от исторической покупки выбранного абонемента.')
+    if errors:
+        fail('\n'.join(errors)+'\nУточните данные; деньги и визит не изменены.')
+    payments=[]
+    for requested in spec['payments']:
+        cash=requested['method']=='cash'
+        choices=[p for p in sale['payment_methods'] if p.get('slug')=='account' and p.get('is_applicable') is True
+                 and (p.get('account') or {}).get('is_cash') is cash]
+        if len(choices)!=1:
+            fail('Не найдена единственная касса для доплаты наличными или переводом.')
+        option=choices[0]
+        cap=integer(option.get('applicable_amount'))
+        if cap<requested['amount'] or (option.get('is_partial_allowed') is False and cap!=requested['amount']):
+            fail('Касса не разрешает указанную частичную доплату.')
+        payments.append({'method':{'slug':'account','account_id':integer(option.get('account_id'),positive=True)},
+                         'cash':cash,'amount':requested['amount']})
+    finance=await financial_context(alt,await alt._raw_record(appt.id),mid,debt,plan.reported_prepayment)
+    if finance['purchase_document']!=document or finance['purchase_item']!=item or finance['debt']!=debt:
+        fail('Покупка изменилась во время проверки доплаты.')
+    offer={'membership':mid,'title':(member.get('type') or {}).get('title'),
+           'before':before,'total':total,'document':document,'item':item,
+           'debt_before':debt,'debt':after,'payments':payments,'state':state_fingerprint(sale),
+           'member':member_stamp(member),'transaction':transaction_stamp(tx),'financial_before':finance}
+    quote=dict(prepared.quote,version=4,topup=offer)
+    if not preview and quote!=plan.execution_quote:
+        fail('Перед доплатой изменились долг, абонемент, касса, текущий визит или следующее окно. Деньги не проведены.')
+    comment='ост {balance}'+(f' долг {after}' if after else '')
+    if plan.reported_prepayment:
+        comment+=f' пред {plan.reported_prepayment}'
+    if preview:
+        plan.steps[-1].args['comment_template']=comment
+        plan.steps[-1].text=plan.steps[-1].text.split('; комментарий:')[0]+'; комментарий: '+comment
+    elif plan.steps[-1].args['comment_template']!=comment:
+        fail('Комментарий следующей записи не совпадает с проверенным долгом после доплаты.')
+    prepared.quote=quote
+    prepared.summary=[f'Доплата к существующему абонементу: {offer["title"]}.',
+                      f'Долг до оплаты {debt}; доплата {paid}; долг после оплаты {after}.',
+                      f'После сеанса: ост {before-1}/{total}.',*prepared.summary]
+    alt._topup={'plan':plan,'appt':appt,'base':base,'prepared':prepared,'offer':offer,'sale':sale,'paid':0}
+    return prepared
+
+
+def context(alt,appt):
+    ctx=getattr(alt,'_topup',None)
+    if not ctx or (ctx['appt'].id,ctx['appt'].client_id,ctx['appt'].location_id)!=(appt.id,appt.client_id,alt.location_id):
+        fail('Не подготовлена доплата для этого визита и клиента.')
+    return ctx
+
+
+async def pay(alt,appt,args):
+    ctx=context(alt,appt)
+    offer=ctx['offer']
+    index=ctx['paid']
+    if index>=len(offer['payments']) or args!=ctx['plan'].membership_topup['payments'][index]:
+        fail('Доплата не совпадает с подготовленным отчётом или уже выполнена.')
+    payment=offer['payments'][index]
+    alt._closing=ctx['base']
+    await alt._unchanged(allowed_attendance=(2,))
+    member,tx,before,debt=await snapshot(alt,appt,offer['membership'],offer['item'],offer['document'])
+    if state_fingerprint(before)!=state_fingerprint(ctx['sale']) or member_stamp(member)!=offer['member'] or transaction_stamp(tx)!=offer['transaction']:
+        fail('Покупка или остаток абонемента изменились перед доплатой.')
+    methods=[p for p in before['payment_methods'] if p.get('slug')=='account' and p.get('account_id')==payment['method']['account_id'] and p.get('is_applicable') is True]
+    if len(methods)!=1 or (methods[0].get('account') or {}).get('is_cash') is not payment['cash'] or integer(methods[0].get('applicable_amount'))<payment['amount'] or (methods[0].get('is_partial_allowed') is False and integer(methods[0].get('applicable_amount'))!=payment['amount']):
+        fail('Перед доплатой изменилась касса или допустимая сумма оплаты.')
+    await alt._request('POST',f'/locations/{alt.location_id}/sale/{offer["document"]}/payment',
+                       json={'payment':{'method':payment['method'],'amount':payment['amount']}})
+    after=await alt._sale(offer['document'])
+    old={r['id']:r for r in before['state']['payment_transactions']}
+    new={r['id']:r for r in after['state']['payment_transactions']}
+    added=[r for identity,r in new.items() if identity not in old]
+    alt.last_result={'document':offer['document'],'membership':offer['membership'],'item':offer['item'],
+                     'transaction_ids':[r['id'] for r in added]}
+    if not added or any(new.get(identity)!=row for identity,row in old.items()) or before['state']['items']!=after['state']['items'] or before['state']['loyalty_transactions']!=after['state']['loyalty_transactions']:
+        fail('Не подтверждена отдельная доплата. Повтор запрещён.')
+    single=len(before['state']['items'])==1
+    if any(r.get('account_id')!=payment['method']['account_id'] or r.get('document_id')!=offer['document'] or
+           (r.get('sale_item_id')!=offer['item'] and not (single and r.get('sale_item_id') in (None,0))) for r in added) or sum(integer(r.get('amount'),positive=True) for r in added)!=payment['amount']:
+        fail('Источник, сумма или позиция доплаты не подтверждены. Повтор запрещён.')
+    remaining,_=item_debt(after,offer['item'])
+    if remaining!=debt-payment['amount'] or due(after)!=due(before)-payment['amount']:
+        fail('Долг не уменьшился на точную сумму доплаты. Повтор запрещён.')
+    member,tx,verified,verified_debt=await snapshot(alt,appt,offer['membership'],offer['item'],offer['document'])
+    if member_stamp(member)!=offer['member'] or transaction_stamp(tx)!=offer['transaction'] or state_fingerprint(verified)!=state_fingerprint(after) or verified_debt!=remaining:
+        fail('После доплаты изменился абонемент или покупка. Автоматический повтор запрещён.')
+    ctx['sale'],ctx['paid']=after,index+1
+
+
+async def prepare_redemption(alt,appt):
+    ctx=context(alt,appt)
+    offer=ctx['offer']
+    if ctx['paid']!=len(offer['payments']):
+        fail('Доплата по абонементу ещё не завершена.')
+    _,_,sale,debt=await snapshot(alt,appt,offer['membership'],offer['item'],offer['document'])
+    if debt!=offer['debt'] or state_fingerprint(sale)!=state_fingerprint(ctx['sale']):
+        fail('После доплаты долг не совпал с проверенным отчётом.')
+    redemption=copy.deepcopy(ctx['plan'])
+    redemption.membership_topup=None
+    redemption.reported_debt=offer['debt']
+    redemption.selected_membership_id=offer['membership']
+    redemption.execution_quote=None
+    redemption.steps=[s for s in redemption.steps if s.kind!='pay_membership_topup_account']
+    redemption.steps[-1].args.pop('auto_time',None)
+    prepared=await VisitClosing.prepare_execution(alt,appt,redemption,preview=True)
+    frozen=ctx['prepared'].quote
+    if any(prepared.quote.get(k)!=frozen.get(k) for k in ('location','appointment','document','source','state','due','next')):
+        fail('После доплаты изменился текущий визит или следующее окно. Сеанс не списан.')
+    payments=prepared.quote['payments']
+    if len(payments)!=1 or payments[0]['method'].get('loyalty_abonement_id')!=offer['membership'] or (payments[0]['before'],payments[0]['total'])!=(offer['before'],offer['total']):
+        fail('Не подтверждено списание ровно одного сеанса с оплаченного абонемента.')
+    return prepared

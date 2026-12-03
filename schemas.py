@@ -56,6 +56,8 @@ class Report(StrictModel):
     debt: Amount | None = None
     prepayment_left: Amount | None = None
     membership_purchase: bool = False
+    membership_topup: bool = False
+    debt_before: Amount | None = None
     membership_type_name: Text | None = None
     membership_total_visits: Annotated[int, Field(ge=1, le=1000)] | None = None
     membership_session: Annotated[int, Field(ge=1, le=1000)] | None = None

@@ -1,13 +1,13 @@
 """Zero-token extraction for complete, known membership-only report formats.
 
-Every nonempty line must be recognised. Money operations, unknown lines and
-clarification conversations always return to the ordinary AI extraction.
+Every nonempty line must be recognised. Cash/transfer top-ups and explicit debt
+balances are supported; unknown operations and clarification conversations use AI.
 """
 import re
 
 from schemas import Report
 
-VERSION = 1
+VERSION = 2
 DATE = r'(\d{1,2})[./](\d{1,2})(?:[./](\d{4}|\d{2}))?'
 TIME = r'([01]?\d|2[0-3])[:.]([0-5]\d)'
 
@@ -24,7 +24,8 @@ def parse_template(text, *, history=None):
                   deposit_used=0,payments=[],membership_visit=True,pledge=0,
                   next_service=None,next_visit=None,total=None,questions=[])
     member = False
-    for original in text.splitlines():
+    balances, payment_lines = [], []
+    for line_index,original in enumerate(text.splitlines()):
         line = original.strip()
         if not line:
             continue
@@ -42,12 +43,28 @@ def parse_template(text, *, history=None):
                 return None
             parsed['next_visit']=dict(day_month(nv),time=f'{int(nv[4]):02}:{nv[5]}' if nv[4] else None)
             continue
-        if line.casefold() in ('полностью оплачен','полностью оплачено','полностью оплачена'):
+        money=re.fullmatch(r'(?:Оплата\s+)?(нал(?:ичные|ичными|ичка)?|перевод(?:ом)?)(?:\s+на\s+карту)?(?:\s*:\s*|-\s*|\s+)(\d[\d .]*\d|\d)',line,re.I)
+        if money:
+            parsed['payments'].append({'method':'cash' if money[1].casefold().startswith('нал') else 'transfer',
+                                       'amount':int(re.sub(r'[ .]','',money[2]))})
+            payment_lines.append(line_index)
+            continue
+        balance=re.fullmatch(r'(Остаток(?:\s+за\s+аб)?|Долг(?:\s+до\s+оплаты)?)(?:\s*:\s*|-\s*|\s+)(\d[\d .]*\d|\d)',line,re.I)
+        if balance:
+            balances.append((line_index,balance[1].casefold(),int(re.sub(r'[ .]','',balance[2]))))
+            continue
+        total=re.fullmatch(r'(?:Итого|Общ(?:ая\s+оплата|ий)?)(?:\s*:\s*|-\s*|\s+)(\d[\d .]*\d|\d)',line,re.I)
+        if total:
+            if parsed['total'] is not None:
+                return None
+            parsed['total']=int(re.sub(r'[ .]','',total[1]))
+            continue
+        if line.casefold() in ('полностью оплачен','полностью оплачено','полностью оплачена','оплата закрыта'):
             if parsed.get('debt') is not None:
                 return None
             parsed['debt']=0
             continue
-        shorthand=re.fullmatch(r'(\d+)\s*[сc]\s+(?:(зона)\s*(S|M|L|XL)|(\d+))\s*/\s*(\d+)\s*[-—–]\s*(\d[\d .]*\d)',line,re.I)
+        shorthand=re.fullmatch(r'(\d+)\s*[сc]\s*(?:(зона)\s*(XL|XЛ|ХЛ|S|С|M|М|L|Л)|(\d+))\s*/\s*(\d+)\s*[-—–]\s*(\d[\d .]*\d)',line,re.I)
         explicit=re.fullmatch(r'По\s*аб(?:онементу)?\s*(?:[N№]\s*(\d+)\s+(\d+)\s*/\s*(\d+))?',line,re.I)
         if shorthand or explicit:
             if member:
@@ -56,7 +73,7 @@ def parse_template(text, *, history=None):
             if shorthand:
                 session,total=int(shorthand[1]),int(shorthand[5])
                 parsed.update(membership_session=session,membership_total_visits=total,
-                              membership_type_name=f'Зона {shorthand[3].upper()}' if shorthand[2] else f'Комплекс {int(shorthand[4])}',
+                              membership_type_name=f'Зона {shorthand[3].upper().translate(str.maketrans({"Х":"X","Л":"L","М":"M","С":"S"}))}' if shorthand[2] else f'Комплекс {int(shorthand[4])}',
                               membership_price=int(re.sub(r'[ .]','',shorthand[6])))
             elif explicit[1]:
                 session,total=int(explicit[2]),int(explicit[3])
@@ -84,6 +101,23 @@ def parse_template(text, *, history=None):
         return None
     if not member or not parsed['client'] or not parsed['next_visit']:
         return None
+    if payment_lines:
+        parsed['membership_topup']=True
+    for index,label,value in balances:
+        if 'до оплаты' in label:
+            field='debt_before'
+        elif label!='остаток' or not payment_lines:
+            field='debt'
+        elif index<min(payment_lines):
+            field='debt_before'
+        elif index>max(payment_lines):
+            field='debt'
+        else:
+            return None  # An intermediate balance between split payments needs interpretation.
+        if parsed.get(field) is not None and parsed[field]!=value:
+            parsed['questions'].append('В отчёте противоречат друг другу остатки долга или указание «полностью оплачен».')
+        else:
+            parsed[field]=value
     try:
         return Report.model_validate(parsed).model_dump()
     except ValueError:
