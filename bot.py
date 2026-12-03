@@ -395,7 +395,7 @@ register_watch(dp,lambda:store,lambda user:allowed(user) and user.id==WATCH_OWNE
 async def on_report(m: Message):
     if not allowed(m.from_user):
         return
-    if auto_closer and not is_no_show_command(m.text) and await auto_closer.route(m):
+    if auto_closer and await auto_closer.route(m):
         return
     async with locks.setdefault((m.from_user.id, m.chat.id), asyncio.Lock()):
         await handle_report(m)

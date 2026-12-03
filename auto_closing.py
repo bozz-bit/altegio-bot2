@@ -19,10 +19,11 @@ from locations import LOCATIONS, short_title
 from report_parser import explicit_report_date, parse_report, report_messages
 from report_watch import ReportInbox, report_candidate
 from rules import build_plan
-from visit_flow import bind_report, match_report
+from visit_flow import bind_report, is_no_show_command, match_report
 from watch_menu import source_report
 from parser_cache import CachedParser
 from price_book import identity as service_identity
+from clarification_menu import QUESTION_STATES, back_keyboard, question_revision, report_card
 
 AUTO = '⚙️ Автозакрытие'
 
@@ -46,7 +47,18 @@ class AutoQueue:
           CREATE TABLE IF NOT EXISTS auto_progress (
             owner INTEGER, location INTEGER, day TEXT, fingerprint TEXT,
             PRIMARY KEY(owner,location,day));
+          CREATE TABLE IF NOT EXISTS auto_question_messages (
+            owner INTEGER, chat INTEGER, message INTEGER, case_id INTEGER, revision TEXT,
+            PRIMARY KEY(chat,message));
+          CREATE TABLE IF NOT EXISTS auto_reply_selection (
+            owner INTEGER, chat INTEGER, case_id INTEGER, PRIMARY KEY(owner,chat));
         ''')
+        # Preserve replies to the question already sent by an older bot version.
+        with db:
+            for (key,) in db.execute("SELECT id FROM auto_cases WHERE state='waiting' AND question_message IS NOT NULL").fetchall():
+                case = self.case(key)
+                db.execute('INSERT OR IGNORE INTO auto_question_messages VALUES (?,?,?,?,?)',
+                           (case['owner'],case['chat'],case['question_message'],key,question_revision(case)))
 
     def enabled(self, owner):
         row = self.db.execute('SELECT enabled FROM auto_settings WHERE owner=?', (owner,)).fetchone()
@@ -60,6 +72,7 @@ class AutoQueue:
     def expect_new(self, owner):
         with self.db:
             self.db.execute('UPDATE auto_settings SET expect_new=1 WHERE owner=?', (owner,))
+            self.db.execute('DELETE FROM auto_reply_selection WHERE owner=?', (owner,))
 
     def add(self, source_key, owner, chat, location, text, day, watch_id=None):
         # Freeze the visit day before any question/network failure; it may differ from send day.
@@ -137,6 +150,7 @@ class AutoCloser:
         self.preparer, self.executor = preparer, executor
         self.now = now or (lambda: datetime.now(tz))
         self.last_daily_check = 0
+        self.question_locks = {}
         # Reading is side-effect free; an interrupted write must be reconciled.
         with store.db:
             store.db.execute("UPDATE auto_cases SET state='queued' WHERE state='reading'")
@@ -152,24 +166,59 @@ class AutoCloser:
 
     async def route(self, message):
         owner, chat = message.from_user.id, message.chat.id
-        if message.chat.type != 'private' or owner != chat or not self.enabled(owner):
+        if message.chat.type != 'private' or owner != chat or owner not in self.owners:
             return False
+        async with self.question_locks.setdefault((owner,chat),asyncio.Lock()):
+            return await self.route_locked(message)
+
+    async def route_locked(self, message):
+        owner,chat = message.from_user.id,message.chat.id
         reply = getattr(message, 'reply_to_message', None)
+        prompt = self.store.db.execute('SELECT case_id,revision FROM auto_question_messages WHERE owner=? AND chat=? AND message=?',
+                                       (owner,chat,reply.message_id)).fetchone() if reply else None
+        target = self.store.db.execute('SELECT case_id FROM auto_reply_selection WHERE owner=? AND chat=?', (owner,chat)).fetchone()
+        if is_no_show_command(message.text):
+            if not prompt and not target:
+                return False
+            await message.answer('Для неявки используйте кнопку «Не пришёл» у нужного клиента в «Записи за день». Выбранный отчёт оставляю на уточнении.',reply_markup=back_keyboard())
+            return True
+        if not self.enabled(owner) and not prompt and not target:
+            return False
         rows = self.store.db.execute("SELECT id,question_message FROM auto_cases WHERE owner=? AND chat=? AND state='waiting'",
                                      (owner, chat)).fetchall()
-        selected = next((key for key, mid in rows if reply and reply.message_id == mid), None)
-        force_new = self.store.db.execute('SELECT expect_new FROM auto_settings WHERE owner=?', (owner,)).fetchone()[0]
+        selected = None
+        force_row = self.store.db.execute('SELECT expect_new FROM auto_settings WHERE owner=?', (owner,)).fetchone()
+        force_new = bool(force_row and force_row[0])
+        if prompt and not force_new:
+            case = self.queue.case(prompt[0])
+            if case and case['owner']==owner and case['chat']==chat and case['state'] in QUESTION_STATES and question_revision(case)==prompt[1]:
+                selected = case['id']
+        elif target and not reply and not force_new:
+            case = self.queue.case(target[0])
+            if case and case['owner']==owner and case['chat']==chat and case['state'] in QUESTION_STATES:
+                selected = case['id']
+            else:
+                with self.store.db:
+                    self.store.db.execute('DELETE FROM auto_reply_selection WHERE owner=? AND chat=?', (owner,chat))
+                await message.answer('Выбранный отчёт уже обрабатывается или закрыт. Выберите другой во «Входящих отчётах».',reply_markup=back_keyboard())
+                return True
         if force_new:
             selected = None
         if reply and selected is None and not force_new:
-            await message.answer('На этот вопрос уже ответили или он относится к другому отчёту. Ответьте на текущий вопрос бота либо нажмите «Новый отчёт».')
+            await message.answer('На этот вопрос уже ответили или он изменился. Откройте нужный отчёт во «Входящих отчётах».',reply_markup=back_keyboard())
             return True
         if selected is None and len(rows) == 1 and not force_new and not report_candidate(message.text):
             selected = rows[0][0]
         if selected:
-            self.queue.update(selected, next_text=message.text, state='queued', question_message=None)
-            await message.answer('Ответ сохранён. Проверю этот отчёт ещё раз и закрою, если всё сходится.')
+            with self.store.db:
+                self.store.db.execute("UPDATE auto_cases SET next_text=?,state='queued',question_message=NULL,updated=? WHERE id=? AND owner=? AND chat=? AND state IN ('waiting','needs_answer')",(message.text,time.time(),selected,owner,chat))
+                self.store.db.execute('DELETE FROM auto_reply_selection WHERE owner=? AND chat=?', (owner,chat))
+            active = self.enabled(owner) and self.queue.active_scope(self.queue.case(selected))
+            text = 'Ответ сохранён. Проверю этот отчёт ещё раз и закрою, если всё сходится.' if active else 'Ответ сохранён. Обработка приостановлена; продолжу после включения автозакрытия и наблюдения за группой.'
+            await message.answer(text,reply_markup=back_keyboard())
             return True
+        if not self.enabled(owner):
+            return False
         location = self.store.get_location(owner, chat)
         if location not in LOCATIONS:
             await message.answer('Сначала выберите филиал для этого отчёта.')
@@ -180,6 +229,45 @@ class AutoCloser:
             self.store.db.execute('UPDATE auto_settings SET expect_new=0 WHERE owner=?', (owner,))
         await message.answer('Отчёт сохранён. Проверю Altegio и закрою визит; если нужны данные — задам вопрос.')
         return True
+
+    async def show_question(self, owner, chat, key, *, select=True):
+        """Show a full case and bind the next answer without discarding other questions."""
+        if owner not in self.owners or chat!=owner:
+            return False
+        async with self.question_locks.setdefault((owner,chat),asyncio.Lock()):
+            case=self.queue.case(key)
+            if not case or case['owner']!=owner or case['chat']!=chat:
+                await self.send(chat,'Этот отчёт недоступен.',reply_markup=back_keyboard())
+                return False
+            if case['state']=='blocked':
+                await self.send(chat,report_card(case),reply_markup=back_keyboard())
+                await self.send(chat,'Нужна проверка:\n'+(case['result'] or case['question'] or 'Проверьте журнал и Altegio.')+'\nАвтоматический повтор этого отчёта не запускается.',reply_markup=back_keyboard())
+                return False
+            if case['state'] not in QUESTION_STATES:
+                await self.send(chat,'Этот отчёт уже обрабатывается или закрыт. Обновите список входящих.',reply_markup=back_keyboard())
+                return False
+            if not select and self.store.db.execute("SELECT 1 FROM auto_cases WHERE owner=? AND chat=? AND state='waiting'",(owner,chat)).fetchone():
+                return False
+            await self.send(chat,report_card(case),reply_markup=back_keyboard())
+            text='Нужно уточнить:\n'+case['question']+'\n\nОтветьте на это сообщение. Ответ будет относиться только к выбранному отчёту.'
+            if not self.enabled(owner) or not self.queue.active_scope(case):
+                text+='\nОбработка приостановлена; ответ сохраню до её включения.'
+            messages=[]
+            for offset in range(0,len(text),3500):
+                sent=await self.bot.send_message(chat,text[offset:offset+3500],reply_markup=ForceReply(selective=True))
+                messages.append(sent.message_id)
+            # route() and unsolicited questions share this lock, so card switching and
+            # replies cannot overwrite another case while Telegram delivery yields.
+            with self.store.db:
+                self.store.db.execute("UPDATE auto_cases SET state='needs_answer' WHERE owner=? AND chat=? AND state='waiting' AND id<>?",(owner,chat,key))
+                self.store.db.execute("UPDATE auto_cases SET state='waiting',question_message=?,updated=? WHERE id=?",(messages[-1],time.time(),key))
+                for mid in messages:
+                    self.store.db.execute('INSERT OR REPLACE INTO auto_question_messages VALUES (?,?,?,?,?)',
+                                          (owner,chat,mid,key,question_revision(case)))
+                if select:
+                    self.store.db.execute('INSERT INTO auto_reply_selection VALUES (?,?,?) ON CONFLICT(owner,chat) DO UPDATE SET case_id=excluded.case_id',(owner,chat,key))
+                    self.store.db.execute('UPDATE auto_settings SET expect_new=0 WHERE owner=?',(owner,))
+            return True
 
     def question(self, case, messages, text, *, blocked=False):
         self.queue.update(case['id'], state='blocked' if blocked else 'needs_answer',
@@ -311,9 +399,7 @@ class AutoCloser:
             row = self.store.db.execute("SELECT id FROM auto_cases WHERE owner=? AND state='needs_answer' ORDER BY id LIMIT 1", (owner,)).fetchone()
             if row:
                 case = self.queue.case(row[0])
-                text = f"{short_title(case['location'])} · {case['day']} · отчёт №{case['id']}\n{json.loads(case['history'])[0]['content'][:900]}\n\nНужно уточнить:\n{case['question']}\n\nОтветьте на это сообщение. Остальные понятные отчёты продолжу закрывать."
-                sent = await self.send(case['chat'], text, reply_markup=ForceReply(selective=True))
-                self.queue.update(case['id'], state='waiting', question_message=sent.message_id)
+                await self.show_question(owner,case['chat'],case['id'],select=False)
 
     async def day_finished(self, alt, day, masters):
         now = self.now()

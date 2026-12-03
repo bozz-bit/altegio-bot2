@@ -6,9 +6,11 @@ from datetime import datetime
 
 from aiogram import F
 from aiogram.filters import Command
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import InlineKeyboardButton as Button, InlineKeyboardMarkup as Markup
 
 from report_watch import ROOT, ReportInbox
+from clarification_menu import pending_page
 
 WATCH='👀 Группы Telegram'
 INBOX='📥 Входящие отчёты'
@@ -59,14 +61,30 @@ def register_watch(dp,get_store,allowed,locations,short_title,locks,local_day,tz
         closing='Проверенные отчёты закрываются автоматически; спорные ждут вашего ответа.' if auto and auto.enabled(owner) else 'Изменения Altegio — после вашего подтверждения.'
         await m.answer(f'Наблюдение {state}. Выберите группу и укажите её филиал. Затем нажмите «Включить».\nПри первом включении старые сообщения пропускаются. {closing}',reply_markup=Markup(inline_keyboard=rows))
 
-    async def inbox_menu(m,owner):
+    async def inbox_menu(m,owner,page=0,*,blocked=False,edit=False):
         auto=get_auto()
-        if auto and auto.enabled(owner):
-            auto.queue.import_reports(tz,auto.owners)
-            rows=get_store().db.execute('SELECT state,COUNT(*) FROM auto_cases WHERE owner=? GROUP BY state',(owner,)).fetchall()
-            names={'queued':'В очереди','reading':'Проверяю','executing':'Закрываю','needs_answer':'Ждут уточнения','waiting':'Ждут вашего ответа','done':'Закрыты','blocked':'Нужна проверка'}
-            await m.answer('Автозакрытие включено.\n'+'\n'.join(f'{names.get(state,state)}: {count}' for state,count in rows))
+        if auto and owner in auto.owners and (auto.enabled(owner) or get_store().db.execute('SELECT 1 FROM auto_cases WHERE owner=? AND chat=?',(owner,owner)).fetchone()):
+            if auto.enabled(owner):
+                auto.queue.import_reports(tz,auto.owners)
+            counts=dict(get_store().db.execute('SELECT state,COUNT(*) FROM auto_cases WHERE owner=? AND chat=? GROUP BY state',(owner,owner)).fetchall())
+            text,keyboard=pending_page(auto.queue,owner,page,blocked=blocked)
+            state='включено' if auto.enabled(owner) else 'приостановлено'
+            text=f'Автозакрытие {state}.\nЗакрыто: {counts.get("done",0)}. В работе: {sum(counts.get(s,0) for s in ("queued","reading","executing"))}.\n\n'+text
+            new_count=get_store().db.execute("SELECT COUNT(*) FROM watch_reports WHERE owner=? AND state='queued'",(owner,)).fetchone()[0]
+            if new_count:
+                keyboard.inline_keyboard.append([Button(text=f'Новые отчёты: {new_count}',callback_data='watch:new')])
+            if edit:
+                try:
+                    await m.edit_text(text,reply_markup=keyboard)
+                except TelegramBadRequest as exc:
+                    if 'message is not modified' not in exc.message:
+                        raise
+            else:
+                await m.answer(text,reply_markup=keyboard)
             return
+        await manual_inbox_menu(m,owner)
+
+    async def manual_inbox_menu(m,owner):
         rows=ReportInbox(get_store().db).queued(owner)
         if not rows:
             await m.answer('Новых отчётов в очереди пока нет.')
@@ -100,6 +118,26 @@ def register_watch(dp,get_store,allowed,locations,short_title,locks,local_day,tz
         action=parts[1]
         if action=='inbox':
             await inbox_menu(c.message,owner)
+        elif action in ('pending','blocked'):
+            try:
+                page=int(parts[2])
+            except (ValueError,IndexError):
+                await c.message.answer('Обновите список входящих отчётов.')
+                return
+            await inbox_menu(c.message,owner,page,blocked=action=='blocked',edit=True)
+        elif action=='case':
+            try:
+                key=int(parts[2])
+            except (ValueError,IndexError):
+                await c.message.answer('Обновите список входящих отчётов.')
+                return
+            auto=get_auto()
+            if auto:
+                await auto.show_question(owner,c.message.chat.id,key)
+            else:
+                await c.message.answer('Откройте входящие отчёты заново.')
+        elif action=='new':
+            await manual_inbox_menu(c.message,owner)
         elif action=='groups':
             await menu(c.message,owner,int(parts[2]))
         elif action in ('on','off'):
