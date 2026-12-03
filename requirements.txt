@@ -5,3 +5,4 @@ python-dotenv>=1.0
 pydantic>=2.7,<3
 tzdata>=2024.1
 Telethon>=1.45,<2
+qrcode>=8,<9

@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import html
+import io
 import json
 import os
 from pathlib import Path
@@ -32,6 +33,10 @@ class TelegramSetup:
         self.lock=asyncio.Lock()
         self.deadline=time.time()+30*60
         self.url=None
+        self.qr_task=None
+        self.qr_svg=None
+        self.qr_version=0
+        self.notice=''
 
     def status(self):
         self.state_path.parent.mkdir(parents=True,exist_ok=True)
@@ -43,11 +48,16 @@ class TelegramSetup:
             content='<h1>Telegram подключён</h1><p>Сеанс сохранён на этом компьютере. Вернитесь в чат и напишите «готово».</p><p>Чтение групп включается отдельно в боте.</p>'
         else:
             fields={
-              'credentials':'<label>api_id<input name="api_id" inputmode="numeric" required></label><label>api_hash<input name="api_hash" type="password" required></label><label>Номер Telegram с кодом страны<input name="phone" type="tel" placeholder="+998…" required></label>',
-              'code':'<label>Код входа из Telegram<input name="login_code" type="password" autocomplete="one-time-code" required></label>',
+              'credentials':'<label>api_id<input name="api_id" inputmode="numeric" required></label><label>api_hash<input name="api_hash" type="password" required></label><p>Для QR-кода номер телефона не нужен.</p><label>Номер Telegram — только для входа по коду<input name="phone" type="tel" placeholder="+998…"></label>',
+              'code':'<label>Код входа из Telegram<input name="login_code" type="password" autocomplete="one-time-code" required></label><button name="method" value="qr" formnovalidate>Код не приходит — войти по QR</button>',
               'password':'<label>Пароль двухэтапной проверки Telegram<input name="password" type="password" required></label>',
+              'qr':f'<p>На телефоне откройте Telegram → Настройки → Устройства → Подключить устройство. Отсканируйте QR-код ниже и подтвердите вход в аккаунт, из которого нужно читать папку «МЫ».</p>'+ (f'<img src="/qr.svg?session={secret}&amp;v={self.qr_version}" alt="QR-код входа в Telegram" width="280" height="280">' if self.qr_svg else '<p>Готовлю QR-код…</p>')+'<p>Код и страница обновляются автоматически. Сообщение с кодом входа не требуется.</p>',
+              'qr_error':'<p>Не удалось завершить вход по QR. Можно повторить попытку кнопкой ниже.</p><button name="method" value="qr">Получить QR-код</button>',
               'folder':'<p>Вход выполнен. Проверьте, что в Telegram есть папка «МЫ» с явно добавленными группами.</p>'}[self.stage]
-            content=f'<h1>Подключение Telegram</h1><p>Локальная форма для аккаунта, из которого будут читаться группы папки «МЫ».</p><p>Код входа и пароль не сохраняются. Telegram покажет новый сеанс в «Устройствах».</p><p class="error">{html.escape(error)}</p><form method="post" action="/connect" autocomplete="off"><input type="hidden" name="session" value="{secret}">{fields}<button>Продолжить</button></form>'
+            buttons='<button name="method" value="qr">Войти по QR-коду</button> <button name="method" value="code">Получить код</button>' if self.stage=='credentials' else ('<button>Продолжить</button>' if self.stage not in ('qr','qr_error') else '')
+            content=f'<h1>Подключение Telegram</h1><p>Локальная форма для аккаунта, из которого будут читаться группы папки «МЫ».</p><p>Код входа и пароль не сохраняются. Telegram покажет новый сеанс в «Устройствах».</p><p class="error">{html.escape(error or self.notice)}</p><form method="post" action="/connect" autocomplete="off"><input type="hidden" name="session" value="{secret}">{fields}{buttons}</form>'
+        if self.stage=='qr':
+            content=f'<meta http-equiv="refresh" content="3;url=/?session={secret}">'+content
         return '<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Telegram — подключение</title><style>body{font:17px system-ui;background:#f3f5f9;color:#172033;padding:28px}main{max-width:600px;margin:auto;background:white;padding:30px;border-radius:16px}label{display:block;margin:18px 0}input{display:block;width:100%;box-sizing:border-box;padding:12px;margin-top:6px;font:inherit}button{padding:13px 20px;background:#3156d3;color:white;border:0;border-radius:8px;font:inherit}.error{color:#a21d24}</style><main>'+content+'</main></html>'
 
     async def finish(self):
@@ -63,16 +73,90 @@ class TelegramSetup:
         self.client=None
         self.stage='connected'
 
+    async def begin_qr(self):
+        from telethon import TelegramClient
+        if self.qr_task and not self.qr_task.done():
+            self.qr_task.cancel()
+            await asyncio.gather(self.qr_task,return_exceptions=True)
+        if self.client:
+            await self.client.disconnect()
+        # QR-авторизация требует UpdateLoginToken. Подписку выключаем сразу
+        # после сканирования; читать группы при входе не начинаем.
+        self.client=TelegramClient(str(ROOT/'data/telegram-user'),self.api_id,self.api_hash,
+            receive_updates=True,request_retries=0,connection_retries=1,flood_sleep_threshold=0,
+            device_model='Lalaser report reader',app_version='1.0')
+        await self.client.connect()
+        if await self.client.is_user_authorized():
+            await self.client.set_receive_updates(False)
+            self.stage='folder'
+            await self.finish()
+            return
+        self.qr_svg=None
+        self.notice=''
+        self.stage='qr'
+        self.qr_task=asyncio.create_task(self.wait_for_qr())
+
+    async def wait_for_qr(self):
+        from telethon import errors
+        import qrcode
+        from qrcode.image.svg import SvgPathImage
+        waiter=None
+        try:
+            while time.time()<self.deadline and self.stage=='qr':
+                login=await self.client.qr_login()
+                waiter=asyncio.create_task(login.wait())
+                await asyncio.sleep(0)  # Обработчик уже ждёт до публикации QR.
+                image=qrcode.make(login.url,image_factory=SvgPathImage,border=4)
+                output=io.BytesIO()
+                image.save(output)
+                self.qr_svg=output.getvalue()
+                self.qr_version+=1
+                self.status()
+                try:
+                    await waiter
+                except asyncio.TimeoutError:
+                    self.qr_svg=None
+                    continue
+                except errors.SessionPasswordNeededError:
+                    self.stage='password'
+                    return
+                self.qr_svg=None
+                await self.client.set_receive_updates(False)
+                self.stage='folder'
+                await self.finish()
+                return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.notice='QR-код не получен или вход не завершён. Проверьте подключение и повторите попытку.'
+            if isinstance(exc,errors.FloodWaitError):
+                self.notice='Telegram ограничил попытки входа. Подождите перед новым подключением.'
+                self.deadline=0
+            if self.stage!='folder':
+                self.stage='qr_error'
+        finally:
+            if waiter and not waiter.done():
+                waiter.cancel()
+                await asyncio.gather(waiter,return_exceptions=True)
+            self.qr_svg=None if self.stage!='qr' else self.qr_svg
+            if self.client:
+                await self.client.set_receive_updates(False)
+            self.status()
+
     async def submit(self,data):
         from telethon import TelegramClient,errors
         if self.stage=='credentials':
             api_id=data.get('api_id','').strip()
             api_hash=data.get('api_hash','').strip()
             phone=data.get('phone','').strip()
-            if not api_id.isascii() or not api_id.isdigit() or int(api_id)<=0 or not re.fullmatch('[a-fA-F0-9]{32}',api_hash) or not re.fullmatch(r'\+\d{8,15}',phone):
+            use_qr=data.get('method')=='qr'
+            if not api_id.isascii() or not api_id.isdigit() or int(api_id)<=0 or not re.fullmatch('[a-fA-F0-9]{32}',api_hash) or (not use_qr and not re.fullmatch(r'\+\d{8,15}',phone)):
                 raise ValueError('Проверьте api_id, api_hash и номер с кодом страны.')
             self.api_id,self.api_hash,self.phone=int(api_id),api_hash,phone
             (ROOT/'data').mkdir(exist_ok=True)
+            if use_qr:
+                await self.begin_qr()
+                return
             if self.client:
                 await self.client.disconnect()
             self.client=TelegramClient(str(ROOT/'data/telegram-user'),self.api_id,self.api_hash,
@@ -87,6 +171,9 @@ class TelegramSetup:
             self.phone_code_hash=sent.phone_code_hash
             self.stage='code'
         elif self.stage=='code':
+            if data.get('method')=='qr':
+                await self.begin_qr()
+                return
             try:
                 await self.client.sign_in(self.phone,data.get('login_code','').strip(),phone_code_hash=self.phone_code_hash)
                 self.stage='folder'
@@ -99,6 +186,8 @@ class TelegramSetup:
             await self.finish()
         elif self.stage=='folder':
             await self.finish()
+        elif self.stage=='qr_error' and data.get('method')=='qr':
+            await self.begin_qr()
 
 
 async def create_app(setup):
@@ -108,7 +197,7 @@ async def create_app(setup):
             raise web.HTTPForbidden(text='Откройте действующую ссылку из чата.')
         response=await handler(request)
         response.headers.update({'Cache-Control':'no-store','Referrer-Policy':'no-referrer',
-            'Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+            'Content-Security-Policy':"default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
             'X-Content-Type-Options':'nosniff'})
         return response
     app=web.Application(middlewares=[protect],client_max_size=16384)
@@ -145,6 +234,13 @@ async def create_app(setup):
             setup.status()
             return web.Response(text=setup.page(error),content_type='text/html')
     app.router.add_get('/',page)
+    async def qr_image(request):
+        if not secrets.compare_digest(request.query.get('session',''),setup.secret):
+            raise web.HTTPForbidden()
+        if setup.stage!='qr' or setup.qr_svg is None:
+            raise web.HTTPNotFound()
+        return web.Response(body=setup.qr_svg,content_type='image/svg+xml')
+    app.router.add_get('/qr.svg',qr_image)
     app.router.add_post('/connect',submit)
     return app
 
@@ -169,6 +265,9 @@ async def run(state_path):
                 await asyncio.sleep(60)
                 return
     finally:
+        if setup.qr_task and not setup.qr_task.done():
+            setup.qr_task.cancel()
+            await asyncio.gather(setup.qr_task,return_exceptions=True)
         if setup.client:
             await setup.client.disconnect()
         await runner.cleanup()
