@@ -84,7 +84,7 @@ class TelegramSetup:
         # после сканирования; читать группы при входе не начинаем.
         self.client=TelegramClient(str(ROOT/'data/telegram-user'),self.api_id,self.api_hash,
             receive_updates=True,request_retries=0,connection_retries=1,flood_sleep_threshold=0,
-            device_model='Lalaser report reader',app_version='1.0')
+            device_model='Asus VivoBook S 15',app_version='1.0')
         await self.client.connect()
         if await self.client.is_user_authorized():
             await self.client.set_receive_updates(False)
@@ -161,7 +161,7 @@ class TelegramSetup:
                 await self.client.disconnect()
             self.client=TelegramClient(str(ROOT/'data/telegram-user'),self.api_id,self.api_hash,
                 receive_updates=False,request_retries=0,connection_retries=1,flood_sleep_threshold=0,
-                device_model='Lalaser report reader',app_version='1.0')
+                device_model='Asus VivoBook S 15',app_version='1.0')
             await self.client.connect()
             if await self.client.is_user_authorized():
                 self.stage='folder'
