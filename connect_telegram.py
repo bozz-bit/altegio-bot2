@@ -36,7 +36,7 @@ async def connect(api_id, api_hash):
     directory = ROOT / "data"
     directory.mkdir(exist_ok=True)
     client = TelegramClient(str(directory / "telegram-user"), api_id, api_hash,
-                            device_model="Asus VivoBook S 15", app_version="1.0",
+                            device_model="Asus VivoBook S 15", app_version="15",
                             request_retries=0, connection_retries=1,
                             flood_sleep_threshold=0, receive_updates=False)
     try:

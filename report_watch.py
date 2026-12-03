@@ -158,7 +158,7 @@ async def run_watcher(store, bot, allowed):
                             raise ValueError('Личный Telegram ещё не подключён.')
                         client = TelegramClient(str(ROOT/'data/telegram-user'),api_id,api_hash,
                             receive_updates=False,request_retries=0,connection_retries=1,
-                            flood_sleep_threshold=0,device_model='Asus VivoBook S 15',app_version='1.0')
+                            flood_sleep_threshold=0,device_model='Asus VivoBook S 15',app_version='15')
                         await client.connect()
                         if not await client.is_user_authorized():
                             raise ValueError('Требуется повторный вход в личный Telegram.')
