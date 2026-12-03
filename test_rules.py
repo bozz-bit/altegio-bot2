@@ -63,6 +63,13 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(steps[-1].args["comment_template"], "ост {balance}")
         self.assertEqual(steps[-1].args["status"], "waiting")
 
+    def test_existing_membership_third_session_does_not_become_new_purchase(self):
+        plan = self.plan(SYMBAT,membership_type_name='Комплекс 1',membership_total_visits=5,
+                         membership_session=3,membership_price=2662000,membership_purchase=False)
+        self.assertFalse(plan.questions)
+        self.assertIsNone(plan.membership_purchase)
+        self.assertEqual([s.kind for s in plan.steps],['pay_membership','mark_attended','create_next'])
+
     def test_low_pledge(self):
         self.blocked(OYGUL, pledge=100000, total=650000)
 

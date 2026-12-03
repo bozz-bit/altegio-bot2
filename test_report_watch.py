@@ -32,6 +32,9 @@ class InboxTests(unittest.TestCase):
         self.assertTrue(report_candidate('Имя\nК оплате 650.000\nОплата перевод'))
         self.assertFalse(report_candidate('Доброе утро, кто сегодня работает?'))
         self.assertFalse(report_candidate('x'*12001))
+        self.assertTrue(report_candidate('3.12.26\nКлиентка\n14.30\n3с 1/5- 2.662.000\nСледующая процедура 12.01.27 10.00'))
+        self.assertFalse(report_candidate('Добрый день, а где наличные 600 за вчера?'))
+        self.assertFalse(report_candidate('Мастер\n#Отчёт 03.12\nНаличные 300000\nКоличество клиентов - 3\nРасходники'))
 
     def test_dedup_and_owner_scoped_open_once(self):
         group=self.inbox.groups()[0]
