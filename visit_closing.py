@@ -250,6 +250,7 @@ class VisitClosing:
                 if expiration and datetime.fromisoformat(expiration).replace(tzinfo=None) <= now:
                     fail("Срок абонемента истёк.")
                 payment.update(before=before, total=total, amount=amount_due)
+                payment['type_title'] = option['loyalty_abonement'].get('type', {}).get('title')
                 number = str(option["loyalty_abonement"].get("number") or "")
                 if option["loyalty_abonement"].get("type", {}).get("is_code_required") and not number:
                     fail("Для списания требуется номер абонемента.")

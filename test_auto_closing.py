@@ -208,6 +208,26 @@ class AutomaticClosingTests(unittest.IsolatedAsyncioTestCase):
         key=self.engine.queue.add('dated',OWNER,OWNER,FIRST,'Имя\nДата 21.10',datetime(2026,11,3).date())
         self.assertEqual(self.engine.queue.case(key)['day'],'2026-10-21')
 
+    async def test_membership_type_total_and_session_conflicts_stop_before_any_write(self):
+        for changes in ({'membership_type_name':'Комплекс 2'},
+                        {'membership_total_visits':7}, {'membership_session':4}):
+            with self.subTest(changes=changes):
+                self.parser.return_value=dict(SYMBAT,**changes)
+                async def prepare(plan,alt):
+                    plan.execution_quote={'payments':[{'kind':'pay_membership','total':5,'before':3,'type_title':'Комплекс 1 х5'}]}
+                self.prepare.side_effect=prepare
+                key=self.add(str(changes),str(changes))
+                await self.engine.tick()
+                self.assertIn(self.engine.queue.case(key)['state'],('waiting','needs_answer'))
+        self.execute.assert_not_awaited()
+
+    async def test_complete_template_avoids_ai_entirely(self):
+        text='Сымбат 09:00\nПо абонементу\nСлед сеанс 31.01\nДата 2.11.2026'
+        self.add(text=text)
+        await self.engine.tick()
+        self.parser.assert_not_awaited()
+        self.execute.assert_awaited_once()
+
 
 if __name__=='__main__':
     unittest.main()

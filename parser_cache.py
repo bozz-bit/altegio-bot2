@@ -5,6 +5,7 @@ import time
 
 from report_parser import BACKUP_MODEL, MODEL, SYSTEM, parse_report
 from schemas import Report
+from report_templates import parse_template
 
 
 class CachedParser:
@@ -17,6 +18,10 @@ class CachedParser:
                                                  ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
     async def __call__(self, text, *, owner, location, history=None, memories=None):
+        # Learned terminology may change meaning: use the AI whenever relevant memories exist.
+        direct = parse_template(text,history=history) if not memories else None
+        if direct is not None:
+            return direct
         source = [self.version, owner, location, text, history or [], memories or []]
         key = hashlib.sha256(json.dumps(source, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
         row = self.db.execute('SELECT body FROM parser_cache WHERE key=? AND created>?', (key, time.time()-30*86400)).fetchone()

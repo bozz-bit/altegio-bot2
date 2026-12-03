@@ -22,6 +22,7 @@ from rules import build_plan
 from visit_flow import bind_report, match_report
 from watch_menu import source_report
 from parser_cache import CachedParser
+from price_book import identity as service_identity
 
 AUTO = '⚙️ Автозакрытие'
 
@@ -209,6 +210,8 @@ class AutoCloser:
             report_messages(case['next_text'], history)
             parsed = await self.cached_parser(case['next_text'], owner=owner, location=location, history=history,
                                              memories=memory_context(self.store, owner, location, case['next_text'], history, relevant_only=True))
+            # This is an internal binder field, never evidence supplied by the model.
+            parsed['service_description'] = None
             appt = await match_report(parsed, alt, self.now().date())
             if appt:
                 self.queue.update(case['id'], appointment=appt.id, day=appt.dt.date().isoformat())
@@ -227,7 +230,7 @@ class AutoCloser:
             if plan.unsupported_operation:
                 self.question(case, messages, 'В отчёте нужна операция, которая пока не подключена: доплата за существующий абонемент. Визит и деньги не изменены. Этот отчёт оставлен на проверке.', blocked=True)
                 return
-            if plan.service_description:
+            if plan.service_description and not plan.questions:
                 actual = '; '.join(s['name'] for s in plan.reported_services)
                 # Equal prices do not establish that different body zones are the same service.
                 self.question(case, messages, f'В отчёте указано «{plan.service_description}», а в записи — «{actual}». Укажите точное название оказанной услуги или исправьте запись Altegio.')
@@ -236,6 +239,17 @@ class AutoCloser:
                 self.question(case, messages, '\n'.join(questions_for_user(plan)))
                 return
             await self.preparer(plan, alt)
+            for payment in (plan.execution_quote or {}).get('payments',[]):
+                if payment['kind'] != 'pay_membership' or plan.membership_purchase:
+                    continue
+                total, before = payment['total'], payment['before']
+                if parsed.get('membership_total_visits') is not None and parsed['membership_total_visits'] != total:
+                    raise AltegioError(f'В отчёте абонемент на {parsed["membership_total_visits"]} сеансов, а выбранный в Altegio — на {total}. Уточните абонемент.')
+                if parsed.get('membership_session') is not None and parsed['membership_session'] != total-before+1:
+                    raise AltegioError(f'В отчёте сеанс №{parsed["membership_session"]}, а по остатку Altegio следующим будет №{total-before+1}. Уточните номер сеанса или остаток.')
+                expected = service_identity(parsed.get('membership_type_name'))
+                if expected and expected != service_identity(payment.get('type_title')):
+                    raise AltegioError(f'В отчёте указан «{parsed["membership_type_name"]}», а в Altegio — «{payment.get("type_title") or "тип не получен"}». Уточните абонемент.')
             if not self.enabled(owner) or not self.queue.active_scope(case):
                 self.queue.update(case['id'], state='queued')
                 return
