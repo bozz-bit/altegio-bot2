@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -46,6 +47,8 @@ class ReportInbox:
             id INTEGER PRIMARY KEY, group_id INTEGER, message_id INTEGER, owner INTEGER,
             location INTEGER, body TEXT, source_date TEXT, state TEXT DEFAULT 'queued',
             UNIQUE(group_id,message_id));
+          CREATE TABLE IF NOT EXISTS watch_scans (
+            group_id INTEGER PRIMARY KEY, checked REAL, caught_up INTEGER DEFAULT 0);
         ''')
 
     def bind(self, owner, group_id, title, location):
@@ -56,12 +59,14 @@ class ReportInbox:
             self.db.execute('''INSERT INTO watch_groups VALUES (?,?,?,?,NULL,1)
                 ON CONFLICT(group_id) DO UPDATE SET title=excluded.title, location=excluded.location,
                 cursor=NULL,enabled=1''', (group_id,owner,title,location))
+            self.db.execute('DELETE FROM watch_scans WHERE group_id=?', (group_id,))
 
     def enable(self, owner, enabled):
         with self.db:
             self.db.execute('INSERT INTO watch_settings VALUES (?,?) ON CONFLICT(owner) DO UPDATE SET enabled=excluded.enabled', (owner,int(enabled)))
             if not enabled:
                 self.db.execute('UPDATE watch_groups SET cursor=NULL WHERE owner=?', (owner,))
+                self.db.execute('DELETE FROM watch_scans WHERE group_id IN (SELECT group_id FROM watch_groups WHERE owner=?)', (owner,))
 
     def groups(self):
         return self.db.execute('''SELECT g.group_id,g.owner,g.title,g.location,g.cursor FROM watch_groups g
@@ -104,6 +109,10 @@ class ReportInbox:
 
 
 async def scan_once(client, inbox, folder_name='МЫ', allowed=None, entity_cache=None):
+    with inbox.db:
+        for key,owner,*_ in inbox.groups():
+            if allowed is None or owner in allowed:
+                inbox.db.execute('INSERT INTO watch_scans VALUES (?,0,0) ON CONFLICT(group_id) DO UPDATE SET caught_up=0', (key,))
     try:
         folder_id, groups = await folder_groups(client, folder_name,entity_cache=entity_cache)
     except TelegramFolderError:
@@ -127,10 +136,17 @@ async def scan_once(client, inbox, folder_name='МЫ', allowed=None, entity_cach
         if cursor is None:
             latest = await client.get_messages(key, limit=1)
             inbox.cursor(key, latest[0].id if latest else 0,owner,location)
+            with inbox.db:
+                inbox.db.execute('UPDATE watch_scans SET checked=?,caught_up=1 WHERE group_id=?', (time.time(),key))
             continue  # Первое подключение/включение: только будущие сообщения.
+        count, accepted = 0, True
         async for message in client.iter_messages(key, min_id=cursor, reverse=True, limit=100):
+            count += 1
             if not inbox.accept(group, message):  # Сначала очередь на диске, затем курсор.
+                accepted = False
                 break
+        with inbox.db:
+            inbox.db.execute('UPDATE watch_scans SET checked=?,caught_up=? WHERE group_id=?', (time.time(),int(accepted and count<100),key))
 
 
 async def run_watcher(store, bot, allowed):
@@ -172,6 +188,11 @@ async def run_watcher(store, bot, allowed):
                         rows = inbox.queued(owner,100)
                         newest = max((r[0] for r in rows),default=0)
                         if newest > counts.get(owner,0):
+                            auto_table=inbox.db.execute("SELECT 1 FROM sqlite_master WHERE name='auto_settings'").fetchone()
+                            auto=inbox.db.execute('SELECT enabled FROM auto_settings WHERE owner=?',(owner,)).fetchone() if auto_table else None
+                            if auto and auto[0]:
+                                counts[owner]=newest
+                                continue
                             from aiogram.types import InlineKeyboardMarkup,InlineKeyboardButton
                             await bot.send_message(owner,f'Из групп поступили новые отчёты. В очереди: {len(rows)}. Откройте «Входящие отчёты».',
                                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='📥 Входящие отчёты',callback_data='watch:inbox')]]))

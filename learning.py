@@ -45,8 +45,11 @@ def save_learning(store, owner, location, parsed, answer, history, names=()):
     return count
 
 
-def memory_context(store, owner, location, text, history):
+def memory_context(store, owner, location, text, history, *, relevant_only=False):
     records = store.memories(owner, location)
     source = norm(text + " " + " ".join(item["content"] for item in history))
+    if relevant_only:
+        records = [row for row in records if norm(row['trigger']) in source]
+        records = records[:8]
     records.sort(key=lambda row: row["trigger"] not in source)
     return [{key: row[key] for key in ("trigger", "rule", "kind")} for row in records[:MAX_CONTEXT_RULES]]

@@ -72,6 +72,12 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.store.close()
         self.tmp.cleanup()
 
+    async def test_automatic_pause_guard_runs_after_preflight_before_first_write(self):
+        alt=FakeAltegio()
+        await execute(build_plan(SYMBAT,TODAY),alt,self.store,before_write=lambda:False)
+        self.assertEqual(alt.calls,[])
+        self.assertEqual(self.store.db.execute('SELECT COUNT(*) FROM executions').fetchone()[0],0)
+
     async def test_membership_comment_and_attendance(self):
         alt = FakeAltegio()
         result = await execute(build_plan(SYMBAT, TODAY), alt, self.store)

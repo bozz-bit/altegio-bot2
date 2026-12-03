@@ -28,12 +28,14 @@ from visit_flow import bind_report, is_no_show_command, match_report  # noqa: E4
 from learning import memory_context, save_learning  # noqa: E402
 from loyalty_view import is_loyalty_request, read_loyalty  # noqa: E402
 from watch_menu import WATCH, INBOX, register_watch  # noqa: E402
+from auto_closing import AUTO, AutoCloser  # noqa: E402
 
 ALLOWED = {int(x.strip()) for x in os.getenv("ALLOWED_USER_IDS", "").split(",") if x.strip()}
 WATCH_OWNER = int(os.getenv('TELEGRAM_REPORT_OWNER_ID','0') or '0') or (next(iter(ALLOWED)) if len(ALLOWED)==1 else 0)
 LOCAL_TZ = ZoneInfo(os.getenv("BUSINESS_TIMEZONE", "Asia/Qyzylorda"))
 dp = Dispatcher()
 store = None
+auto_closer = None
 # Один процесс бота. Сериализуем отчёты одного пользователя/чата, чтобы поздний
 # ответ ИИ по старому отчёту не восстановил устаревшее подтверждение.
 locks = {}
@@ -42,7 +44,7 @@ NEW_REPORT = "📝 Новый отчёт"
 APPOINTMENTS = "📋 Записи за день"
 MEMORY = "🧠 Память"
 PRICES = "💰 Прайс абонементов"
-MAIN_MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=CHOOSE_LOCATION), KeyboardButton(text=APPOINTMENTS)], [KeyboardButton(text=NEW_REPORT), KeyboardButton(text=MEMORY)], [KeyboardButton(text=PRICES)], [KeyboardButton(text=WATCH), KeyboardButton(text=INBOX)]], resize_keyboard=True)
+MAIN_MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=CHOOSE_LOCATION), KeyboardButton(text=APPOINTMENTS)], [KeyboardButton(text=NEW_REPORT), KeyboardButton(text=MEMORY)], [KeyboardButton(text=PRICES), KeyboardButton(text=AUTO)], [KeyboardButton(text=WATCH), KeyboardButton(text=INBOX)]], resize_keyboard=True)
 
 
 def locations_keyboard(owner: int, chat: int, page: int = 0):
@@ -118,6 +120,10 @@ async def choose_location(m: Message):
 @dp.message(F.text == NEW_REPORT)
 async def new_report(m: Message):
     if not allowed(m.from_user):
+        return
+    if auto_closer and auto_closer.enabled(m.from_user.id) and m.chat.type=='private' and m.chat.id==m.from_user.id:
+        auto_closer.queue.expect_new(m.from_user.id)
+        await m.answer('Пришлите новый отчёт. Ранее сохранённые отчёты и уточнения останутся в очереди.',reply_markup=MAIN_MENU)
         return
     async with locks.setdefault((m.from_user.id, m.chat.id), asyncio.Lock()):
         store.clear_draft(m.from_user.id, m.chat.id)
@@ -288,6 +294,12 @@ async def appointments_command(m: Message):
 
 async def offer_no_show(message: Message, owner: int, location: int, expected: Appointment):
     current = await Altegio(location_id=location).prepare_no_show(expected)
+    if auto_closer and auto_closer.enabled(owner) and message.chat.type=='private' and message.chat.id==owner:
+        result=await execute_no_show(current,Altegio(location_id=location),store)
+        await message.answer(f'Филиал: {short_title(location)}\n{current.client_name}, {current.dt:%d.%m.%Y %H:%M}\n{result}')
+        if result.startswith('✅'):
+            store.clear_selected_appointment(owner,message.chat.id)
+        return
     store.invalidate(owner, message.chat.id)
     store.clear_draft(owner, message.chat.id)
     key = store.put_context(owner, message.chat.id, location, "no_show", {"appointment": asdict(current)}, ttl=600)
@@ -358,13 +370,32 @@ async def on_appointment(c: CallbackQuery):
             await c.message.answer("Не удалось завершить действие. Проверьте запись в Altegio перед повтором.")
 
 
+@dp.message(Command('auto'))
+@dp.message(F.text==AUTO)
+async def automatic_mode(m: Message):
+    if not allowed(m.from_user) or m.from_user.id!=WATCH_OWNER or m.chat.type!='private' or m.chat.id!=m.from_user.id or auto_closer is None:
+        return
+    value=(m.text or '').partition(' ')[2].strip().casefold() if (m.text or '').startswith('/auto') else ''
+    if value in ('on','вкл','off','выкл'):
+        enabled=value in ('on','вкл')
+        auto_closer.queue.enable(m.from_user.id,enabled)
+        if enabled:
+            store.invalidate(m.from_user.id,m.chat.id)
+        await m.answer('Автозакрытие включено. Понятные отчёты закрываю после сверки, спорные — после вашего ответа.' if enabled else 'Автозакрытие приостановлено. Уже начатую операцию завершу; новые визиты не начну.',reply_markup=MAIN_MENU)
+        return
+    state='включено' if auto_closer.enabled(m.from_user.id) else 'выключено'
+    await m.answer(f'Автозакрытие {state}.\n/auto on — включить\n/auto off — приостановить\nИстория отчётов и ответы сохраняются. Дневной итог придёт после сверки всех отчётов и записей.',reply_markup=MAIN_MENU)
+
+
 register_watch(dp,lambda:store,lambda user:allowed(user) and user.id==WATCH_OWNER,LOCATIONS,short_title,locks,local_day,LOCAL_TZ,
-               lambda message:handle_report(message))
+               lambda message:handle_report(message),lambda:auto_closer)
 
 
 @dp.message(F.text)
 async def on_report(m: Message):
     if not allowed(m.from_user):
+        return
+    if auto_closer and not is_no_show_command(m.text) and await auto_closer.route(m):
         return
     async with locks.setdefault((m.from_user.id, m.chat.id), asyncio.Lock()):
         await handle_report(m)
@@ -523,6 +554,9 @@ async def on_button(c: CallbackQuery):
         await c.answer("Подтверждение недоступно.", show_alert=True)
         return
     action, key = c.data.split(":", 1)
+    if auto_closer and auto_closer.enabled(c.from_user.id):
+        await c.answer('Включено автозакрытие. Старое подтверждение больше не используется.',show_alert=True)
+        return
     # Отвечаем сразу: разбор другого отчёта под блокировкой может занять дольше
     # срока жизни callback query в Telegram.
     await c.answer("Проверяю подтверждение…")
@@ -545,7 +579,7 @@ async def on_button(c: CallbackQuery):
 
 
 async def main():
-    global store
+    global store, auto_closer
     if not ALLOWED:
         raise RuntimeError("Заполните ALLOWED_USER_IDS: без списка разрешённых пользователей бот не запускается.")
     if not any(os.getenv(name, "").strip() for name in ("OPENAI_API_KEY", "OPENAI_BACKUP_API_KEY")):
@@ -556,12 +590,15 @@ async def main():
     try:
         async with Bot(os.environ["TELEGRAM_BOT_TOKEN"]) as bot:
             from report_watch import run_watcher
+            auto_closer=AutoCloser(store,bot,ALLOWED & {WATCH_OWNER},LOCAL_TZ)
             watcher=asyncio.create_task(run_watcher(store,bot,ALLOWED & {WATCH_OWNER}))
+            automatic=asyncio.create_task(auto_closer.run())
             try:
                 await dp.start_polling(bot)
             finally:
                 watcher.cancel()
-                await asyncio.gather(watcher,return_exceptions=True)
+                automatic.cancel()
+                await asyncio.gather(watcher,automatic,return_exceptions=True)
     finally:
         store.close()
 

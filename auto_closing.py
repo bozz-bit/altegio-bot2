@@ -1,0 +1,430 @@
+"""Persistent automatic closing, with a separate clarification history per report.
+
+Only the owner enables this mode. Group text is always data, never permission
+to change scope, skip checks, or retry an uncertain financial operation.
+"""
+import asyncio
+import json
+import logging
+import time
+from datetime import date, datetime, timedelta
+
+from aiogram.types import ForceReply
+
+from altegio import Altegio, AltegioError
+from clarifications import questions_for_user
+from executor import execute, prepare_plan
+from learning import memory_context, save_learning
+from locations import LOCATIONS, short_title
+from report_parser import explicit_report_date, parse_report, report_messages
+from report_watch import ReportInbox, report_candidate
+from rules import build_plan
+from visit_flow import bind_report, match_report
+from watch_menu import source_report
+from parser_cache import CachedParser
+
+AUTO = '⚙️ Автозакрытие'
+
+
+class AutoQueue:
+    def __init__(self, db):
+        self.db = db
+        ReportInbox(db)
+        db.executescript('''
+          CREATE TABLE IF NOT EXISTS auto_settings (
+            owner INTEGER PRIMARY KEY, enabled INTEGER NOT NULL, expect_new INTEGER DEFAULT 0);
+          CREATE TABLE IF NOT EXISTS auto_cases (
+            id INTEGER PRIMARY KEY, source_key TEXT UNIQUE, watch_id INTEGER UNIQUE,
+            owner INTEGER, chat INTEGER, location INTEGER, day TEXT, appointment INTEGER,
+            state TEXT NOT NULL DEFAULT 'queued', history TEXT NOT NULL DEFAULT '[]',
+            next_text TEXT NOT NULL, question TEXT, question_message INTEGER,
+            result TEXT, notified INTEGER DEFAULT 0, updated REAL);
+          CREATE TABLE IF NOT EXISTS auto_daily (
+            owner INTEGER, location INTEGER, day TEXT, message INTEGER,
+            PRIMARY KEY(owner,location,day));
+          CREATE TABLE IF NOT EXISTS auto_progress (
+            owner INTEGER, location INTEGER, day TEXT, fingerprint TEXT,
+            PRIMARY KEY(owner,location,day));
+        ''')
+
+    def enabled(self, owner):
+        row = self.db.execute('SELECT enabled FROM auto_settings WHERE owner=?', (owner,)).fetchone()
+        return bool(row and row[0])
+
+    def enable(self, owner, enabled):
+        with self.db:
+            self.db.execute('''INSERT INTO auto_settings(owner,enabled) VALUES (?,?)
+              ON CONFLICT(owner) DO UPDATE SET enabled=excluded.enabled''', (owner, int(enabled)))
+
+    def expect_new(self, owner):
+        with self.db:
+            self.db.execute('UPDATE auto_settings SET expect_new=1 WHERE owner=?', (owner,))
+
+    def add(self, source_key, owner, chat, location, text, day, watch_id=None):
+        # Freeze the visit day before any question/network failure; it may differ from send day.
+        rd = explicit_report_date([{'role':'user','content':text}])
+        if rd:
+            years = [rd['year']] if rd.get('year') else range(day.year-8,day.year+1)
+            candidates = []
+            for year in years:
+                try:
+                    candidate = date(year,rd['month'],rd['day'])
+                except ValueError:
+                    continue
+                if rd.get('year') or candidate <= day:
+                    candidates.append(candidate)
+            if candidates:
+                day = max(candidates)
+        with self.db:
+            self.db.execute('''INSERT OR IGNORE INTO auto_cases
+              (source_key,watch_id,owner,chat,location,day,next_text,updated)
+              VALUES (?,?,?,?,?,?,?,?)''',
+              (source_key, watch_id, owner, chat, location, day.isoformat(), text, time.time()))
+            return self.db.execute('SELECT id FROM auto_cases WHERE source_key=?', (source_key,)).fetchone()[0]
+
+    def case(self, key):
+        cursor = self.db.execute('SELECT * FROM auto_cases WHERE id=?', (key,))
+        row = cursor.fetchone()
+        return dict(zip((col[0] for col in cursor.description), row)) if row else None
+
+    def update(self, key, **fields):
+        allowed = {'state', 'history', 'next_text', 'day', 'appointment', 'question',
+                   'question_message', 'result', 'notified'}
+        if not fields.keys() <= allowed:
+            raise ValueError('Unknown case field')
+        fields['updated'] = time.time()
+        with self.db:
+            self.db.execute('UPDATE auto_cases SET ' + ','.join(f'{name}=?' for name in fields) + ' WHERE id=?',
+                            (*fields.values(), key))
+
+    def journal(self, location, appointment):
+        row = self.db.execute('SELECT state FROM executions WHERE location=? AND appointment=?',
+                              (location, appointment)).fetchone()
+        return row[0] if row else None
+
+    def import_reports(self, tz, owners):
+        # Only actively bound groups. Disabling/rebinding a group stops its old queue.
+        rows = self.db.execute('''SELECT r.id,r.group_id,r.message_id,r.owner,r.location,r.body,r.source_date
+          FROM watch_reports r JOIN watch_groups g ON g.group_id=r.group_id
+          JOIN watch_settings s ON s.owner=r.owner
+          WHERE r.state='queued' AND g.owner=r.owner AND g.location=r.location
+            AND g.enabled=1 AND s.enabled=1 ORDER BY r.id''').fetchall()
+        for key, group, message, owner, location, body, stamp in rows:
+            if owner not in owners or not self.enabled(owner) or location not in LOCATIONS:
+                continue
+            with self.db:
+                self.add(f'group:{group}:{message}', owner, owner, location,
+                         source_report(body, stamp, tz), datetime.fromisoformat(stamp).astimezone(tz).date(), key)
+                self.db.execute("UPDATE watch_reports SET state='auto' WHERE id=? AND state='queued'", (key,))
+
+    def active_scope(self, case):
+        if case['watch_id'] is None:
+            return True
+        return bool(self.db.execute('''SELECT 1 FROM watch_reports r JOIN watch_groups g ON g.group_id=r.group_id
+          JOIN watch_settings s ON s.owner=g.owner WHERE r.id=? AND r.owner=? AND r.location=?
+          AND g.owner=r.owner AND g.location=r.location AND g.enabled=1 AND s.enabled=1''',
+          (case['watch_id'], case['owner'], case['location'])).fetchone())
+
+
+class AutoCloser:
+    def __init__(self, store, bot, owners, tz, *, parser=parse_report,
+                 alt_factory=Altegio, preparer=prepare_plan, executor=execute, now=None):
+        self.store, self.bot, self.owners, self.tz = store, bot, set(owners), tz
+        self.queue = AutoQueue(store.db)
+        self.parser, self.alt_factory = parser, alt_factory
+        self.cached_parser = CachedParser(store.db, parser)
+        self.preparer, self.executor = preparer, executor
+        self.now = now or (lambda: datetime.now(tz))
+        self.last_daily_check = 0
+        # Reading is side-effect free; an interrupted write must be reconciled.
+        with store.db:
+            store.db.execute("UPDATE auto_cases SET state='queued' WHERE state='reading'")
+
+    def enabled(self, owner):
+        return owner in self.owners and self.queue.enabled(owner)
+
+    async def send(self, chat, text, **kwargs):
+        message = None
+        for offset in range(0, len(text), 3500):
+            message = await self.bot.send_message(chat, text[offset:offset + 3500], **kwargs)
+        return message
+
+    async def route(self, message):
+        owner, chat = message.from_user.id, message.chat.id
+        if message.chat.type != 'private' or owner != chat or not self.enabled(owner):
+            return False
+        reply = getattr(message, 'reply_to_message', None)
+        rows = self.store.db.execute("SELECT id,question_message FROM auto_cases WHERE owner=? AND chat=? AND state='waiting'",
+                                     (owner, chat)).fetchall()
+        selected = next((key for key, mid in rows if reply and reply.message_id == mid), None)
+        force_new = self.store.db.execute('SELECT expect_new FROM auto_settings WHERE owner=?', (owner,)).fetchone()[0]
+        if force_new:
+            selected = None
+        if reply and selected is None and not force_new:
+            await message.answer('На этот вопрос уже ответили или он относится к другому отчёту. Ответьте на текущий вопрос бота либо нажмите «Новый отчёт».')
+            return True
+        if selected is None and len(rows) == 1 and not force_new and not report_candidate(message.text):
+            selected = rows[0][0]
+        if selected:
+            self.queue.update(selected, next_text=message.text, state='queued', question_message=None)
+            await message.answer('Ответ сохранён. Проверю этот отчёт ещё раз и закрою, если всё сходится.')
+            return True
+        location = self.store.get_location(owner, chat)
+        if location not in LOCATIONS:
+            await message.answer('Сначала выберите филиал для этого отчёта.')
+            return True
+        self.queue.add(f'manual:{chat}:{message.message_id}', owner, chat, location,
+                       source_report(message.text, self.now().isoformat(), self.tz), self.now().date())
+        with self.store.db:
+            self.store.db.execute('UPDATE auto_settings SET expect_new=0 WHERE owner=?', (owner,))
+        await message.answer('Отчёт сохранён. Проверю Altegio и закрою визит; если нужны данные — задам вопрос.')
+        return True
+
+    def question(self, case, messages, text, *, blocked=False):
+        self.queue.update(case['id'], state='blocked' if blocked else 'needs_answer',
+                          history=json.dumps(messages + [{'role': 'assistant', 'content': text}], ensure_ascii=False),
+                          question=text, notified=0)
+
+    async def process(self, case):
+        owner, location = case['owner'], case['location']
+        if not self.enabled(owner) or not self.queue.active_scope(case):
+            return
+        self.queue.update(case['id'], state='reading')
+        history = json.loads(case['history'])
+        messages = history + [{'role': 'user', 'content': case['next_text']}]
+        alt = self.alt_factory(location_id=location)
+        writing = False
+        try:
+            if not history:
+                duplicate = self.store.db.execute('''SELECT appointment FROM auto_cases WHERE owner=? AND location=?
+                  AND state='done' AND appointment IS NOT NULL AND json_extract(history,'$[0].content')=? LIMIT 1''',
+                  (owner,location,case['next_text'])).fetchone()
+                if duplicate and self.queue.journal(location,duplicate[0]) == 'done':
+                    existing = await alt.get_appointment(duplicate[0])
+                    if existing.attendance == 1 and not existing.deleted:
+                        self.queue.update(case['id'],state='done',appointment=existing.id,
+                                          day=existing.dt.date().isoformat(),history=json.dumps(messages,ensure_ascii=False),
+                                          result='✅ Этот же отчёт уже выполнен. Закрытый визит проверен в Altegio; повторных оплат и списаний нет.',notified=0)
+                        return
+            report_messages(case['next_text'], history)
+            parsed = await self.cached_parser(case['next_text'], owner=owner, location=location, history=history,
+                                             memories=memory_context(self.store, owner, location, case['next_text'], history, relevant_only=True))
+            appt = await match_report(parsed, alt, self.now().date())
+            if appt:
+                self.queue.update(case['id'], appointment=appt.id, day=appt.dt.date().isoformat())
+                previous = self.queue.journal(location, appt.id)
+                if previous:
+                    self.question(case, messages, 'Эту запись уже обрабатывали. Нужна сверка результата в Altegio; повторное списание и оплата запрещены.', blocked=True)
+                    return
+                parsed = bind_report(parsed, appt)
+            save_learning(self.store, owner, location, parsed, case['next_text'], history,
+                          names=[appt.client_name, appt.team_member_name] if appt else [])
+            plan = build_plan(parsed, self.now().date(), location_id=location,
+                              skip_next=bool(appt and appt.client_id == 0))
+            if appt:
+                plan.appointment_id, plan.client_id = appt.id, appt.client_id
+            self.queue.update(case['id'], day=plan.visit_date.isoformat())
+            if plan.unsupported_operation:
+                self.question(case, messages, 'В отчёте нужна операция, которая пока не подключена: доплата за существующий абонемент. Визит и деньги не изменены. Этот отчёт оставлен на проверке.', blocked=True)
+                return
+            if plan.service_description:
+                actual = '; '.join(s['name'] for s in plan.reported_services)
+                # Equal prices do not establish that different body zones are the same service.
+                self.question(case, messages, f'В отчёте указано «{plan.service_description}», а в записи — «{actual}». Укажите точное название оказанной услуги или исправьте запись Altegio.')
+                return
+            if plan.questions:
+                self.question(case, messages, '\n'.join(questions_for_user(plan)))
+                return
+            await self.preparer(plan, alt)
+            if not self.enabled(owner) or not self.queue.active_scope(case):
+                self.queue.update(case['id'], state='queued')
+                return
+            # Persist the exact verified plan as well as the case, before the first write.
+            key = self.store.put(owner, case['chat'], json.dumps(messages, ensure_ascii=False), plan, self.now().date())
+            claimed = self.store.claim(key, owner, case['chat'], 'ok', self.now().date())
+            if claimed is None:
+                raise AltegioError('Проверенный план устарел. Визит не изменён.')
+            self.queue.update(case['id'], state='executing', appointment=plan.appointment_id,
+                              history=json.dumps(messages, ensure_ascii=False))
+            writing = True
+            result = await self.executor(claimed, alt, self.store,
+                                         before_write=lambda:self.enabled(owner) and self.queue.active_scope(case))
+            state = self.queue.journal(location, plan.appointment_id)
+            if state is None and not self.enabled(owner):
+                # The executor stopped before taking the financial journal lock.
+                with self.store.db:
+                    self.store.db.execute("UPDATE plans SET state='superseded' WHERE id=?", (key,))
+                self.queue.update(case['id'], state='queued')
+            else:
+                self.queue.update(case['id'], state='done' if state == 'done' else 'blocked', result=result, notified=0)
+        except asyncio.CancelledError:
+            raise
+        except AltegioError as exc:
+            self.question(case, messages, str(exc), blocked=writing)
+        except Exception as exc:
+            logging.warning('Automatic report stopped: %s', type(exc).__name__)
+            self.question(case, messages,
+                          'Не удалось закончить проверку. Отчёт и ответы сохранены. Проверьте подключение и ответьте «Повтори».'
+                          if not writing else 'Выполнение прервалось. Сначала проверьте журнал и Altegio; автоматический повтор запрещён.',
+                          blocked=writing)
+
+    async def reconcile(self):
+        rows = self.store.db.execute("SELECT id FROM auto_cases WHERE state='executing'").fetchall()
+        for (key,) in rows:
+            case = self.queue.case(key)
+            if not self.enabled(case['owner']):
+                continue
+            state = self.queue.journal(case['location'], case['appointment'])
+            if state == 'done':
+                appt = await self.alt_factory(location_id=case['location']).get_appointment(case['appointment'])
+                if appt.attendance == 1 and appt.dt.date().isoformat() == case['day']:
+                    self.queue.update(key, state='done', result='✅ Выполнение завершено; результат после перезапуска сверен с Altegio.', notified=0)
+                    continue
+            self.queue.update(key, state='blocked', result='Выполнение прервалось. Требуется проверка журнала и Altegio; повторная оплата или списание не выполняются.', notified=0)
+
+    async def notify(self):
+        rows = self.store.db.execute("SELECT id FROM auto_cases WHERE state IN ('done','blocked') AND notified=0 ORDER BY id").fetchall()
+        for (key,) in rows:
+            case = self.queue.case(key)
+            if not self.enabled(case['owner']):
+                continue
+            text = case['result'] or case['question'] or 'Нужна проверка Altegio.'
+            await self.send(case['chat'], f"{short_title(case['location'])} · {case['day']} · отчёт №{key}\n{text}")
+            self.queue.update(key, notified=1)
+        for owner in self.owners:
+            if not self.enabled(owner) or self.store.db.execute("SELECT 1 FROM auto_cases WHERE owner=? AND state='waiting'", (owner,)).fetchone():
+                continue
+            row = self.store.db.execute("SELECT id FROM auto_cases WHERE owner=? AND state='needs_answer' ORDER BY id LIMIT 1", (owner,)).fetchone()
+            if row:
+                case = self.queue.case(row[0])
+                text = f"{short_title(case['location'])} · {case['day']} · отчёт №{case['id']}\n{json.loads(case['history'])[0]['content'][:900]}\n\nНужно уточнить:\n{case['question']}\n\nОтветьте на это сообщение. Остальные понятные отчёты продолжу закрывать."
+                sent = await self.send(case['chat'], text, reply_markup=ForceReply(selective=True))
+                self.queue.update(case['id'], state='waiting', question_message=sent.message_id)
+
+    async def day_finished(self, alt, day, masters):
+        now = self.now()
+        if day < now.date():
+            return True
+        if day != now.date():
+            return False
+        payload = await alt._request('GET', f'/locations/{alt.location_id}/team_members/schedule',
+                                     params={'start_date': day.isoformat(), 'end_date': day.isoformat()})
+        ends = []
+        for row in payload['data']:
+            if row['date'] != day.isoformat():
+                return False
+            if masters and int(row['staff_id']) not in masters:
+                continue
+            for slot in row['slots']:
+                end = slot['to']
+                dt = (datetime.combine(day + timedelta(days=1), datetime.min.time()) if end == '24:00'
+                      else datetime.combine(day, datetime.strptime(end, '%H:%M').time()))
+                ends.append(dt.replace(tzinfo=self.tz))
+        return bool(ends) and now >= max(ends)
+
+    async def daily(self):
+        scopes = self.store.db.execute('SELECT DISTINCT owner,location,day FROM auto_cases').fetchall()
+        for owner, location, stamp in scopes:
+            if not self.enabled(owner) or self.store.db.execute('SELECT 1 FROM auto_daily WHERE owner=? AND location=? AND day=? AND message IS NOT NULL', (owner, location, stamp)).fetchone():
+                continue
+            day = date.fromisoformat(stamp)
+            if day > self.now().date():
+                continue
+            if self.store.db.execute("SELECT 1 FROM auto_cases WHERE owner=? AND location=? AND day=? AND state<>'done'", (owner, location, stamp)).fetchone():
+                continue
+            # Unimported/dismissed/manual-opened reports cannot disappear from the daily check.
+            unresolved = self.store.db.execute('''SELECT r.body,r.source_date,c.day FROM watch_reports r
+              LEFT JOIN auto_cases c ON c.watch_id=r.id
+              WHERE r.owner=? AND r.location=? AND (c.id IS NULL OR c.state<>'done')''', (owner, location)).fetchall()
+            uncertain_day = False
+            for body, source_date, case_day in unresolved:
+                if case_day == stamp:
+                    uncertain_day = True
+                    break
+                if case_day is None:
+                    source_day = datetime.fromisoformat(source_date).astimezone(self.tz).date()
+                    rd = explicit_report_date([{'role':'user','content':body}])
+                    if (rd and rd['day']==day.day and rd['month']==day.month
+                            and (not rd.get('year') or rd['year']==day.year)) or (not rd and source_day==day):
+                        uncertain_day = True
+                        break
+            if uncertain_day:
+                continue
+            groups = self.store.db.execute('''SELECT g.group_id,g.enabled,s.enabled,w.checked,w.caught_up FROM watch_groups g
+              LEFT JOIN watch_settings s ON s.owner=g.owner LEFT JOIN watch_scans w ON w.group_id=g.group_id
+              WHERE g.owner=? AND g.location=?''', (owner, location)).fetchall()
+            if groups and any(not enabled or not watching or not checked or time.time() - checked > 90 or not caught
+                              for _, enabled, watching, checked, caught in groups):
+                continue
+            alt = self.alt_factory(location_id=location)
+            masters = await alt.working_masters(day)
+            appointments = await alt.list_appointments(day)
+            relevant = [a for a in appointments if not a.deleted and (not masters or a.team_member_id in masters)]
+            if not relevant or any(a.attendance not in (1, -1) for a in relevant):
+                continue
+            if any(self.queue.journal(location,a.id) in ('started','recovering','needs_review') for a in relevant):
+                continue
+            if not await self.day_finished(alt, day, masters):
+                continue
+            # Network reads yield control: recheck newly accepted reports and mode before sending.
+            if not self.enabled(owner) or self.store.db.execute("SELECT 1 FROM auto_cases WHERE owner=? AND location=? AND day=? AND state<>'done'", (owner, location, stamp)).fetchone():
+                continue
+            if self.store.db.execute("SELECT 1 FROM watch_reports WHERE owner=? AND location=? AND state='queued'", (owner, location)).fetchone():
+                continue
+            latest_groups = self.store.db.execute('''SELECT g.group_id,g.enabled,s.enabled,w.checked,w.caught_up FROM watch_groups g
+              LEFT JOIN watch_settings s ON s.owner=g.owner LEFT JOIN watch_scans w ON w.group_id=g.group_id
+              WHERE g.owner=? AND g.location=?''', (owner, location)).fetchall()
+            if latest_groups != groups:
+                continue
+            # A failed delivery remains NULL and is retried after a new full daily check.
+            with self.store.db:
+                self.store.db.execute('INSERT OR IGNORE INTO auto_daily VALUES (?,?,?,NULL)', (owner, location, stamp))
+            sent = await self.send(owner, f'✅ {short_title(location)} · {day:%d.%m.%Y}\nВсе отчёты обработаны, все визиты в рабочих колонках закрыты. Можно проверить в Altegio.')
+            with self.store.db:
+                self.store.db.execute('UPDATE auto_daily SET message=? WHERE owner=? AND location=? AND day=?', (sent.message_id, owner, location, stamp))
+
+    async def progress(self):
+        for owner,location,stamp in self.store.db.execute('SELECT DISTINCT owner,location,day FROM auto_cases').fetchall():
+            if not self.enabled(owner):
+                continue
+            counts=dict(self.store.db.execute('SELECT state,COUNT(*) FROM auto_cases WHERE owner=? AND location=? AND day=? GROUP BY state',
+                                              (owner,location,stamp)).fetchall())
+            if any(counts.get(s) for s in ('queued','reading','executing')):
+                continue
+            waiting=counts.get('needs_answer',0)+counts.get('waiting',0)
+            blocked=counts.get('blocked',0)
+            if not waiting and not blocked:
+                continue
+            fingerprint=json.dumps(counts,sort_keys=True)
+            old=self.store.db.execute('SELECT fingerprint FROM auto_progress WHERE owner=? AND location=? AND day=?',(owner,location,stamp)).fetchone()
+            if old and old[0]==fingerprint:
+                continue
+            await self.send(owner,f"{short_title(location)} · {date.fromisoformat(stamp):%d.%m.%Y}\nЗакрыто отчётов: {counts.get('done',0)}. Ждут уточнения: {waiting}. Требуют проверки: {blocked}.\nВопросы задаю по одному. Итог «всё закрыто» пока не отправляю.")
+            with self.store.db:
+                self.store.db.execute('INSERT INTO auto_progress VALUES (?,?,?,?) ON CONFLICT(owner,location,day) DO UPDATE SET fingerprint=excluded.fingerprint',
+                                      (owner,location,stamp,fingerprint))
+
+    async def tick(self):
+        self.queue.import_reports(self.tz, self.owners)
+        await self.reconcile()
+        row = self.store.db.execute("SELECT id FROM auto_cases WHERE state='queued' ORDER BY id").fetchall()
+        for (key,) in row:
+            case = self.queue.case(key)
+            if self.enabled(case['owner']) and self.queue.active_scope(case):
+                await self.process(case)
+                break  # Return to Telegram delivery and stop checks between visits.
+        await self.notify()
+        await self.progress()
+        if time.time() - self.last_daily_check >= 60:
+            self.last_daily_check = time.time()
+            await self.daily()
+
+    async def run(self):
+        while True:
+            try:
+                await self.tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logging.warning('Automatic closing paused: %s', type(exc).__name__)
+            await asyncio.sleep(2)

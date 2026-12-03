@@ -30,7 +30,7 @@ def source_report(body,source_date,tz):
     return body+f'\nДата визита: {day:%d.%m.%Y}'
 
 
-def register_watch(dp,get_store,allowed,locations,short_title,locks,local_day,tz,handle_report):
+def register_watch(dp,get_store,allowed,locations,short_title,locks,local_day,tz,handle_report,get_auto=lambda:None):
     def permitted(message,user):
         return message.chat.type=='private' and message.chat.id==user.id and allowed(user)
 
@@ -55,9 +55,18 @@ def register_watch(dp,get_store,allowed,locations,short_title,locks,local_day,tz
         rows.append([Button(text='▶ Включить',callback_data='watch:on'),Button(text='⏸ Выключить',callback_data='watch:off')])
         rows.append([Button(text=INBOX,callback_data='watch:inbox')])
         state='включено' if enabled and enabled[0] else 'выключено'
-        await m.answer(f'Наблюдение {state}. Выберите группу и укажите её филиал. Затем нажмите «Включить».\nПри первом включении старые сообщения пропускаются. Новые отчёты поступают в очередь; изменения Altegio — только после вашего подтверждения.',reply_markup=Markup(inline_keyboard=rows))
+        auto=get_auto()
+        closing='Проверенные отчёты закрываются автоматически; спорные ждут вашего ответа.' if auto and auto.enabled(owner) else 'Изменения Altegio — после вашего подтверждения.'
+        await m.answer(f'Наблюдение {state}. Выберите группу и укажите её филиал. Затем нажмите «Включить».\nПри первом включении старые сообщения пропускаются. {closing}',reply_markup=Markup(inline_keyboard=rows))
 
     async def inbox_menu(m,owner):
+        auto=get_auto()
+        if auto and auto.enabled(owner):
+            auto.queue.import_reports(tz,auto.owners)
+            rows=get_store().db.execute('SELECT state,COUNT(*) FROM auto_cases WHERE owner=? GROUP BY state',(owner,)).fetchall()
+            names={'queued':'В очереди','reading':'Проверяю','executing':'Закрываю','needs_answer':'Ждут уточнения','waiting':'Ждут вашего ответа','done':'Закрыты','blocked':'Нужна проверка'}
+            await m.answer('Автозакрытие включено.\n'+'\n'.join(f'{names.get(state,state)}: {count}' for state,count in rows))
+            return
         rows=ReportInbox(get_store().db).queued(owner)
         if not rows:
             await m.answer('Новых отчётов в очереди пока нет.')
@@ -120,9 +129,17 @@ def register_watch(dp,get_store,allowed,locations,short_title,locks,local_day,tz
                 return
             await c.message.answer(f'Сохранено: {title} → {short_title(location)}. Новая привязка начнёт читать только новые сообщения.')
         elif action=='skip':
+            auto=get_auto()
+            if auto and auto.enabled(owner):
+                await c.message.answer('Включено автозакрытие. Состояние отчёта смотрите во «Входящих отчётах».')
+                return
             inbox.dismiss(owner,int(parts[2]))
             await c.message.edit_reply_markup(reply_markup=None)
         elif action=='open':
+            auto=get_auto()
+            if auto and auto.enabled(owner):
+                await inbox_menu(c.message,owner)
+                return
             store=get_store()
             async with locks.setdefault((owner,c.message.chat.id),asyncio.Lock()):
                 active=store.db.execute("SELECT 1 FROM plans WHERE owner=? AND chat=? AND state='pending' AND expires>?",(owner,owner,time.time())).fetchone()

@@ -44,7 +44,7 @@ async def prepare_plan(plan: Plan, alt: Altegio) -> list[str]:
     return prepared.summary
 
 
-async def execute(plan: Plan, alt: Altegio, store: Store) -> str:
+async def execute(plan: Plan, alt: Altegio, store: Store, *, before_write=None) -> str:
     if plan.location_id != alt.location_id:
         return "Филиал плана не совпадает с подключением Altegio. Ничего не выполнено."
     if plan.questions or not plan.steps:
@@ -75,6 +75,8 @@ async def execute(plan: Plan, alt: Altegio, store: Store) -> str:
         logging.warning("Preflight stopped: %s", type(exc).__name__)
         return "Проверка Altegio не пройдена: проверьте подключение API, запись, баланс и доступность следующей записи. Ничего не изменено."
 
+    if before_write is not None and not before_write():
+        return 'Автозакрытие приостановлено до начала изменений. Ничего не выполнено.'
     if not store.begin_execution(alt.location_id, appt.id):
         return "Эту запись уже начали обрабатывать. Автоматический повтор запрещён; проверьте журнал и Altegio."
     return await execute_prepared_steps(plan, alt, store, appt, prepared)
