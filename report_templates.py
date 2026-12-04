@@ -57,7 +57,7 @@ def parse_template(text, *, history=None):
                 return None
             parsed['report_date']=value
             continue
-        nv = re.fullmatch(r'(?:След(?:ующая|ующий)?\s*(?:сеанс|визит|приход|процедура)|Дата\s+след\.?\s*визита)\s*:?\s*' + DATE + r'(?:\s+(?:в\s+)?' + TIME + r')?',line,re.I)
+        nv = re.fullmatch(r'(?:След(?:ующая|ующий)?\.?\s*(?:при[её]м|сеанс|визит|приход|процедура)|Дата\s+след\.?\s*визита)\s*:?\s*' + DATE + r'(?:\s+(?:в\s+)?' + TIME + r')?',line,re.I)
         if nv:
             if parsed['next_visit']:
                 return None

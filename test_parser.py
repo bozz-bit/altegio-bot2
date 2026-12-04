@@ -15,6 +15,24 @@ from test_rules import DURDONA, OYGUL, SYMBAT, TODAY
 
 
 class ParserTests(unittest.IsolatedAsyncioTestCase):
+    def test_next_reception_date_is_separate_from_visit_even_after_an_emoji_number(self):
+        for label in ('СЛЕД ПРИЕМ','След приём:','След. прием','Дата след. приёма'):
+            text=f'4️⃣\n04.12.26\nКлиентка\n11:30\n{label} 06.01.27 в 11:30'
+            messages=[{'role':'user','content':text}]
+            wrong=dict(SYMBAT,report_date={'day':6,'month':1,'year':2027},next_visit=None)
+            result=report_parser.apply_report_dates(wrong,messages)
+            self.assertEqual(result['report_date'],{'day':4,'month':12,'year':2026})
+            self.assertEqual(result['next_visit'],{'day':6,'month':1,'year':2027,'time':'11:30'})
+
+    def test_next_date_alone_never_becomes_current_and_explicit_year_is_not_changed(self):
+        messages=[{'role':'user','content':'Клиентка\nСлед прием 06.01.26'}]
+        result=report_parser.apply_report_dates(dict(SYMBAT,report_date={'day':6,'month':1,'year':2026}),messages)
+        self.assertIsNone(result['report_date'])
+        self.assertEqual(result['next_visit'],{'day':6,'month':1,'year':2026,'time':None})
+        messages += [{'role':'assistant','content':'След прием 03.02.2027'},
+                     {'role':'user','content':'След прием 09.01.27 15:00'}]
+        self.assertEqual(report_parser.explicit_next_visit(messages),{'day':9,'month':1,'year':2027,'time':'15:00'})
+
     def test_only_explicit_human_visit_date_is_carried_across_followups(self):
         history = [{'role': 'user', 'content': 'Имя клиента\nСлед сеанс 19.12'},
                    {'role': 'assistant', 'content': 'Дата 22.11'},

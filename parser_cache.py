@@ -3,7 +3,7 @@ import hashlib
 import json
 import time
 
-from report_parser import BACKUP_MODEL, MODEL, SYSTEM, parse_report
+from report_parser import BACKUP_MODEL, MODEL, SYSTEM, parse_report,apply_report_dates
 from schemas import Report
 from report_templates import parse_template,SUPPORTED_MEMORIES
 from parser_wire import CompactReport,VERSION as WIRE_VERSION
@@ -40,6 +40,8 @@ class CachedParser:
                             (key,json.dumps(validated,ensure_ascii=False),reviewer,time.time()))
 
     async def __call__(self, text, *, owner, location, history=None, memories=None):
+        def dated(value):
+            return Report.model_validate(apply_report_dates(value,[*(history or []),{'role':'user','content':text}])).model_dump()
         key=self.key(text,owner,location,history,memories)
         legacy=self.key(text,owner,location,history,memories,version=self.legacy_version) if self.legacy_version else None
         if legacy and legacy!=key:
@@ -55,14 +57,14 @@ class CachedParser:
         if reviewed:
             result=Report.model_validate(json.loads(reviewed[0])).model_dump()
             with self.db:self.db.execute('UPDATE parser_reviews SET hits=hits+1 WHERE key=?',(key,))
-            return result
+            return dated(result)
         # Only exact built-in terminology can bypass AI with memory present.
         # A future owner correction with the same trigger must still reach the AI.
         known=all(isinstance(m,dict) and m.get('kind')=='terminology' and
                   m.get('rule')==SUPPORTED_MEMORIES.get(m.get('trigger')) for m in (memories or []))
         direct = parse_template(text,history=history) if known else None
         if direct is not None:
-            return direct
+            return dated(direct)
         row = self.db.execute('SELECT body FROM parser_cache WHERE key=? AND created>?', (key, time.time()-30*86400)).fetchone()
         if row:
             try:
@@ -72,9 +74,9 @@ class CachedParser:
             else:
                 with self.db:
                     self.db.execute('UPDATE parser_cache SET hits=hits+1 WHERE key=?', (key,))
-                return parsed
+                return dated(parsed)
         result = await self.parser(text, history=history, memories=memories)
-        parsed = Report.model_validate(result).model_dump()
+        parsed = dated(result)
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO parser_cache VALUES (?,?,?,0)',
                             (key, json.dumps(parsed, ensure_ascii=False, separators=(',', ':')), time.time()))

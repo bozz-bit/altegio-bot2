@@ -32,6 +32,16 @@ class ParserReviewTests(unittest.IsolatedAsyncioTestCase):
         self.parser.assert_not_awaited()
         self.assertEqual(self.db.execute('SELECT reviewer,hits FROM parser_reviews').fetchone(),('Codex',2))
 
+    async def test_cached_wrong_date_is_fixed_from_next_reception_label_without_an_ai_call(self):
+        text='Клиент\nДата 04.12.2026\nСЛЕД ПРИЕМ 09.01.27 в 15:00'
+        wrong=dict(self.result,report_date={'day':9,'month':1,'year':2027},next_visit=None)
+        self.cache.remember_reviewed(text,wrong,owner=1,location=2,reviewer='Fixture')
+        value=await self.cache(text,owner=1,location=2)
+        self.assertEqual(value['report_date'],{'day':4,'month':12,'year':2026})
+        self.assertEqual(value['next_visit'],{'day':9,'month':1,'year':2027,'time':'15:00'})
+        self.assertEqual(value['payments'],wrong['payments'])
+        self.parser.assert_not_awaited()
+
     async def test_owner_branch_history_and_rules_changes_invalidate_review(self):
         for kwargs in ({'owner':3,'location':2},{'owner':1,'location':3},
                        {'owner':1,'location':2,'history':[{'role':'user','content':'Поправка'}]},

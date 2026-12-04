@@ -79,7 +79,8 @@ def explicit_report_date(messages):
     for message in messages:
         if message["role"] != "user":
             continue
-        first=next((line.strip() for line in message['content'].splitlines() if line.strip()),'')
+        first=next((line.strip() for line in message['content'].splitlines() if line.strip()
+                    and not re.fullmatch(r'(?:\d[\ufe0f\u20e3]*)+|№?\d+[.)]?',line.strip())), '')
         header=re.fullmatch(r'(\d{1,2})[./-](\d{1,2})[./-](\d{4}|\d{2})',first)
         if header:
             day,month,year=map(int,header.groups())
@@ -100,6 +101,41 @@ def explicit_report_date(messages):
     return value
 
 
+def explicit_next_visit(messages):
+    """A labelled next appointment is never evidence of the current visit date."""
+    pattern=re.compile(r'(?:^|\n)\s*(?:дата\s+)?след(?:ующ(?:ая|ий|ее|его|ей))?\.?\s*'
+        r'(?:при[её]м[а]?|сеанс[а]?|визит[а]?|приход[а]?|процедур[ауы]|запис[ьи])\s*[:=-]?\s*'
+        r'(\d{1,2})\s*[./-]+\s*(\d{1,2})(?:[./-](\d{4}|\d{2}))?(?!\d)'
+        r'(?:\s*(?:в\s+|[/]+\s*)?([01]?\d|2[0-3])[:.]([0-5]\d))?',re.I)
+    value=None
+    for message in messages:
+        if message['role']!='user':continue
+        values=[]
+        for m in pattern.finditer(message['content']):
+            year=int(m[3]) if m[3] else None
+            if year is not None and year<100:year+=2000
+            try:date(year or 2000,int(m[2]),int(m[1]))
+            except ValueError:raise ReportInputError('Уточните дату следующего приёма: такой даты нет в календаре.') from None
+            found={'day':int(m[1]),'month':int(m[2]),'year':year,
+                   'time':f'{int(m[4]):02}:{m[5]}' if m[4] else None}
+            if found not in values:values.append(found)
+        if len(values)>1:raise ReportInputError('В отчёте несколько разных дат следующего приёма. Уточните нужную дату.')
+        if values:value=values[0]
+    return value
+
+
+def apply_report_dates(parsed,messages):
+    result=dict(parsed)
+    current=explicit_report_date(messages)
+    following=explicit_next_visit(messages)
+    if current is not None:result['report_date']=current
+    elif following and result.get('report_date'):
+        rd=result['report_date']
+        if (rd['day'],rd['month'])==(following['day'],following['month']):result['report_date']=None
+    if following is not None:result['next_visit']=following
+    return result
+
+
 async def parse_report(text: str, *, history: list[dict] | None = None, context: dict | None = None, memories: list[dict] | None = None) -> dict:
     messages = report_messages(text, history)
     visit_date = explicit_report_date(messages)
@@ -113,9 +149,7 @@ async def parse_report(text: str, *, history: list[dict] | None = None, context:
     if backup_enabled():
         providers.append(("openai_backup", lambda: parse_backup(messages)))
     result = await _router.parse(providers)
-    if visit_date is not None:
-        result = dict(result, report_date=visit_date)
-    return result
+    return apply_report_dates(result,messages)
 
 
 async def parse_openai(messages):
