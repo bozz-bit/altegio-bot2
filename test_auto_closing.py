@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from aiogram.types import Message
 
 from auto_closing import AutoCloser
+from ai_fallback import AIUnavailable
 from parser_cache import CachedParser
 from storage import Store
 from test_altegio import appointment
@@ -74,6 +75,23 @@ class AutomaticClosingTests(unittest.IsolatedAsyncioTestCase):
         await self.engine.process(self.engine.queue.case(key))
         self.parser.assert_not_awaited()
         self.execute.assert_not_awaited()
+
+    async def test_ai_limit_persists_retry_without_questions_or_repeated_calls(self):
+        key=self.add()
+        self.parser.side_effect=AIUnavailable('Лимит',retry_after=300)
+        await self.engine.tick()
+        case=self.engine.queue.case(key)
+        self.assertEqual(case['state'],'queued')
+        self.assertGreater(case['retry_after'],time.time()+290)
+        self.assertEqual(json.loads(case['history']),[])
+        self.assertIsNone(case['question'])
+        self.execute.assert_not_awaited()
+        await self.engine.tick()
+        self.parser.assert_awaited_once()
+        restarted=self.make_engine()
+        restarted.last_daily_check=time.time()
+        await restarted.tick()
+        self.parser.assert_awaited_once()
 
     async def asyncTearDown(self):
         self.store.close()

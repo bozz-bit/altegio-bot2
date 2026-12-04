@@ -9,6 +9,9 @@ from email.utils import parsedate_to_datetime
 
 class AIUnavailable(RuntimeError):
     """Сообщение без ключей, текста отчёта и сырых ответов провайдеров."""
+    def __init__(self,message,retry_after=60):
+        super().__init__(message)
+        self.retry_after=max(1,min(86400,float(retry_after)))
 
 
 def retryable(exc):
@@ -80,4 +83,5 @@ class ParserRouter:
         reserve = any(name == "openai_backup" for name, _ in providers)
         message = ("ИИ временно недоступны из-за лимита или ошибки связи. Попробуйте позже." if reserve else
                    "OpenAI временно недоступен из-за лимита или ошибки связи. Второй ключ OpenAI ещё не подключён.")
-        raise AIUnavailable(message)
+        waits=[self.blocked_until.get(name,0)-self.clock() for name,_ in providers]
+        raise AIUnavailable(message,retry_after=min((wait for wait in waits if wait>0),default=60))

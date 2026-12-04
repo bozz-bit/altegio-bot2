@@ -5,7 +5,7 @@ import time
 
 from report_parser import BACKUP_MODEL, MODEL, SYSTEM, parse_report
 from schemas import Report
-from report_templates import parse_template
+from report_templates import parse_template,SUPPORTED_MEMORIES
 
 
 class CachedParser:
@@ -39,8 +39,11 @@ class CachedParser:
             result=Report.model_validate(json.loads(reviewed[0])).model_dump()
             with self.db:self.db.execute('UPDATE parser_reviews SET hits=hits+1 WHERE key=?',(key,))
             return result
-        # Learned terminology may change meaning: use the AI whenever relevant memories exist.
-        direct = parse_template(text,history=history) if not memories else None
+        # Only exact built-in terminology can bypass AI with memory present.
+        # A future owner correction with the same trigger must still reach the AI.
+        known=all(isinstance(m,dict) and m.get('kind')=='terminology' and
+                  m.get('rule')==SUPPORTED_MEMORIES.get(m.get('trigger')) for m in (memories or []))
+        direct = parse_template(text,history=history) if known else None
         if direct is not None:
             return direct
         row = self.db.execute('SELECT body FROM parser_cache WHERE key=? AND created>?', (key, time.time()-30*86400)).fetchone()

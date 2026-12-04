@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from parser_cache import CachedParser
 from schemas import Report
+from report_templates import SUPPORTED_MEMORIES
 
 
 class ParserReviewTests(unittest.IsolatedAsyncioTestCase):
@@ -51,4 +52,13 @@ class ParserReviewTests(unittest.IsolatedAsyncioTestCase):
         self.cache.remember_reviewed('Отчёт',self.result,owner=1,location=2,reviewer='Codex')
         self.db.execute('UPDATE parser_reviews SET created=0')
         await self.cache('Отчёт',owner=1,location=2)
+        self.parser.assert_awaited_once()
+
+    async def test_builtin_paid_before_memory_uses_template_but_new_rule_does_not(self):
+        text='Клиентка 10:30\nПо аб N1 4/5\nПроплата\nСлед сеанс 4.01'
+        memory={'trigger':'проплата','rule':SUPPORTED_MEMORIES['проплата'],'kind':'terminology'}
+        parsed=await self.cache(text,owner=1,location=2,memories=[memory])
+        self.assertEqual(parsed['debt'],0)
+        self.parser.assert_not_awaited()
+        await self.cache(text,owner=1,location=2,memories=[dict(memory,rule='Другая трактовка пользователя')])
         self.parser.assert_awaited_once()

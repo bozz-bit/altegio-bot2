@@ -24,6 +24,7 @@ from watch_menu import source_report
 from parser_cache import CachedParser
 from price_book import identity as service_identity
 from clarification_menu import QUESTION_STATES, back_keyboard, question_revision, report_card
+from ai_fallback import AIUnavailable
 
 AUTO = '⚙️ Автозакрытие'
 
@@ -53,6 +54,8 @@ class AutoQueue:
           CREATE TABLE IF NOT EXISTS auto_reply_selection (
             owner INTEGER, chat INTEGER, case_id INTEGER, PRIMARY KEY(owner,chat));
         ''')
+        if 'retry_after' not in {r[1] for r in db.execute('PRAGMA table_info(auto_cases)')}:
+            db.execute('ALTER TABLE auto_cases ADD COLUMN retry_after REAL NOT NULL DEFAULT 0')
         # Preserve replies to the question already sent by an older bot version.
         with db:
             for (key,) in db.execute("SELECT id FROM auto_cases WHERE state='waiting' AND question_message IS NOT NULL").fetchall():
@@ -103,7 +106,7 @@ class AutoQueue:
 
     def update(self, key, **fields):
         allowed = {'state', 'history', 'next_text', 'day', 'appointment', 'question',
-                   'question_message', 'result', 'notified'}
+                   'question_message', 'result', 'notified', 'retry_after'}
         if not fields.keys() <= allowed:
             raise ValueError('Unknown case field')
         fields['updated'] = time.time()
@@ -128,6 +131,9 @@ class AutoQueue:
                 continue
             if not self.inbox.in_scope(owner,group,location):
                 continue
+            if not report_candidate(body):
+                with self.db:self.db.execute("UPDATE watch_reports SET state='dismissed' WHERE id=? AND state='queued'",(key,))
+                continue  # Recheck old queued messages using the current local filter, before AI.
             with self.db:
                 self.add(f'group:{group}:{message}', owner, owner, location,
                          source_report(body, stamp, tz), datetime.fromisoformat(stamp).astimezone(tz).date(), key)
@@ -154,6 +160,7 @@ class AutoCloser:
         self.now = now or (lambda: datetime.now(tz))
         self.last_daily_check = 0
         self.question_locks = {}
+        self.ai_notice_until={}
         # Reading is side-effect free; an interrupted write must be reconciled.
         with store.db:
             store.db.execute("UPDATE auto_cases SET state='queued' WHERE state='reading'")
@@ -364,6 +371,16 @@ class AutoCloser:
                 self.queue.update(case['id'], state='done' if state == 'done' else 'blocked', result=result, notified=0)
         except asyncio.CancelledError:
             raise
+        except AIUnavailable as exc:
+            if writing:
+                self.question(case,messages,'Выполнение прервалось. Сначала сверьте Altegio и журнал; повторная оплата или списание запрещены.',blocked=True)
+                return
+            # No execution has started: retain the exact question/answer history
+            # and wait for the provider's reset, across process restarts.
+            self.queue.update(case['id'],state='queued',retry_after=time.time()+exc.retry_after)
+            if self.ai_notice_until.get(owner,0)<=time.time():
+                self.ai_notice_until[owner]=time.time()+max(300,exc.retry_after)
+                await self.send(case['chat'],'ИИ временно недоступен из-за лимита или связи. Отчёты и ответы сохранены; продолжу автоматически. Повторно отправлять их не нужно.')
         except AltegioError as exc:
             self.question(case, messages, str(exc), blocked=writing)
         except Exception as exc:
@@ -510,7 +527,7 @@ class AutoCloser:
     async def tick(self):
         self.queue.import_reports(self.tz, self.owners)
         await self.reconcile()
-        row = self.store.db.execute("SELECT id FROM auto_cases WHERE state='queued' ORDER BY id").fetchall()
+        row = self.store.db.execute("SELECT id FROM auto_cases WHERE state='queued' AND retry_after<=? ORDER BY id",(time.time(),)).fetchall()
         for (key,) in row:
             case = self.queue.case(key)
             if self.enabled(case['owner']) and self.queue.active_scope(case):
