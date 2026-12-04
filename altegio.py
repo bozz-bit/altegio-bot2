@@ -183,7 +183,7 @@ class Altegio(VisitClosing):
             result = {}
             for row in rows:
                 key, name = int(row["id"]), row["attributes"]["name"]
-                if key <= 0 or not isinstance(name, str) or not name.strip() or key in result:
+                if key <= 0 or not isinstance(name, str) or key in result:
                     raise ValueError
                 result[key] = name.strip()
             return result
@@ -209,6 +209,8 @@ class Altegio(VisitClosing):
                 key, slots = int(row["staff_id"]), row["slots"]
                 if key not in members or not isinstance(slots, list):
                     raise ValueError
+                if slots and not members[key]:
+                    raise ValueError  # An unnamed working column cannot be classified safely.
                 for slot in slots:
                     start = datetime.strptime(slot["from"], "%H:%M")
                     # Конец смены в полночь API может вернуть как 24:00.

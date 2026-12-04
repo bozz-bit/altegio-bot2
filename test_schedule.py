@@ -10,6 +10,17 @@ from test_altegio import DAY, LOCATION, appointment
 
 
 class ScheduleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unnamed_inactive_staff_does_not_hide_named_working_columns(self):
+        alt=Altegio(LOCATION)
+        members={'data':[{'id':'30','attributes':{'name':'Мастер'}},{'id':'31','attributes':{'name':''}}]}
+        rows=[{'staff_id':30,'date':DAY.isoformat(),'slots':[{'from':'09:00','to':'18:00'}]},
+              {'staff_id':31,'date':DAY.isoformat(),'slots':[]}]
+        async def request(method,path,**kw):return {'data':rows} if path.endswith('/schedule') else members
+        with patch.object(alt,'_request',new=request):
+            self.assertEqual(await alt.working_masters(DAY),{30:'Мастер'})
+            rows[1]['slots']=[{'from':'09:00','to':'18:00'}]
+            with self.assertRaises(AltegioError):await alt.working_masters(DAY)
+
     async def test_schedule_excludes_waiting_list_and_days_off(self):
         alt = Altegio(LOCATION)
         rows = [{"staff_id": key, "date": DAY.isoformat(), "slots": slots} for key, slots in

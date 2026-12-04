@@ -105,7 +105,7 @@ def explicit_next_visit(messages):
     """A labelled next appointment is never evidence of the current visit date."""
     pattern=re.compile(r'(?:^|\n)\s*(?:дата\s+)?след(?:ующ(?:ая|ий|ее|его|ей))?\.?\s*'
         r'(?:при[её]м[а]?|сеанс[а]?|визит[а]?|приход[а]?|процедур[ауы]|запис[ьи])\s*[:=-]?\s*'
-        r'(\d{1,2})\s*[./-]+\s*(\d{1,2})(?:[./-](\d{4}|\d{2}))?(?!\d)'
+        r'(\d{1,2})\s*[./-]+\s*(\d{1,2})(?:[./-](\d{4}|\d{2})(?!\d|:\d|\.\d{2}\b))?(?!\d)'
         r'(?:\s*(?:в\s+|[/]+\s*)?([01]?\d|2[0-3])[:.]([0-5]\d))?',re.I)
     value=None
     for message in messages:

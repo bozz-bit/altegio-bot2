@@ -33,6 +33,13 @@ class ParserTests(unittest.IsolatedAsyncioTestCase):
                      {'role':'user','content':'След прием 09.01.27 15:00'}]
         self.assertEqual(report_parser.explicit_next_visit(messages),{'day':9,'month':1,'year':2027,'time':'15:00'})
 
+    def test_slash_before_next_time_is_not_a_two_digit_year(self):
+        for value in ('20.01/14:30','20.01/14.30','20.01//14:30'):
+            result=report_parser.explicit_next_visit([{'role':'user','content':'Следующая запись: '+value}])
+            self.assertEqual(result,{'day':20,'month':1,'year':None,'time':'14:30'})
+        self.assertEqual(report_parser.explicit_next_visit([{'role':'user','content':'След прием 06.01.26 в 11:00'}]),
+                         {'day':6,'month':1,'year':2026,'time':'11:00'})
+
     def test_only_explicit_human_visit_date_is_carried_across_followups(self):
         history = [{'role': 'user', 'content': 'Имя клиента\nСлед сеанс 19.12'},
                    {'role': 'assistant', 'content': 'Дата 22.11'},
