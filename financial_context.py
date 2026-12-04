@@ -50,7 +50,10 @@ def item_debt(sale, item_id):
     return integer(balances[item_id]), linked_certificates
 
 
-async def financial_context(alt, raw, membership_id, reported_debt, reported_prepayment, *, read_prepayment=False, certificate_ids=None):
+async def financial_context(alt, raw, membership_id, reported_debt, reported_prepayment, *, read_prepayment=False, certificate_ids=None, prepayment_is_snapshot=False):
+    from closing_policy import COMMENT_MINIMUM, meaningful_prepayment
+    if not prepayment_is_snapshot:
+        reported_prepayment=meaningful_prepayment(reported_prepayment)
     result = {"debt": 0, "prepayment": None, "membership": membership_id, "reported_debt": reported_debt}
     if membership_id is None and reported_debt is None and reported_prepayment is None and not read_prepayment:
         return result
@@ -79,10 +82,7 @@ async def financial_context(alt, raw, membership_id, reported_debt, reported_pre
         debt, linked_certificates = item_debt(sale, transaction_id)
         result.update(debt=debt, purchase_document=document_id, purchase_item=transaction_id,
                       purchase_state=digest(sale["state"]))
-    if reported_debt is not None and reported_debt != result["debt"]:
-        fail(f"Долг в отчёте {reported_debt}, а по выбранному абонементу в Altegio {result['debt']}. Уточните сумму; ничего не списано.")
-    if result["debt"] and reported_debt is None:
-        fail(f"По выбранному абонементу в Altegio долг {result['debt']}. Укажите долг в отчёте для сверки.")
+    # Exact verified debt of this sale item wins over a rounded/missing report value.
     if reported_prepayment is not None or read_prepayment:
         certificates = loyalty["certificates"]
         positive = [card for card in certificates if amount(card.get("balance")) > 0]
@@ -98,7 +98,10 @@ async def financial_context(alt, raw, membership_id, reported_debt, reported_pre
         if any(card.get("expiration_date") and datetime.fromisoformat(card["expiration_date"]).replace(tzinfo=None) <= now for card in positive):
             fail("Среди остатков есть просроченный сертификат. Проверьте предоплату вручную.")
         balance = integer(sum((amount(card["balance"]) for card in positive), Decimal(0)))
-        if reported_prepayment is not None and balance != reported_prepayment:
-            fail(f"Предоплата в отчёте {reported_prepayment}, а проверенный остаток сертификатов в Altegio {balance}. Уточните сумму; ничего не списано.")
+        display_balance=integer(sum((amount(card['balance']) for card in positive if amount(card['balance'])>=COMMENT_MINIMUM),Decimal(0)))
+        expected_balance=balance if prepayment_is_snapshot else display_balance
+        if reported_prepayment is not None and expected_balance != reported_prepayment:
+            fail(f"Предоплата в отчёте {reported_prepayment}, а проверенный остаток сертификатов в Altegio {expected_balance}. Уточните сумму; ничего не списано.")
+        result['display_prepayment']=display_balance
         result.update(prepayment=balance, certificates=sorted([{"id": integer(card["id"], positive=True), "balance": format(amount(card["balance"]).normalize(), "f")} for card in positive], key=lambda card: card["id"]))
     return result

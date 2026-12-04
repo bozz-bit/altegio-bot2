@@ -71,7 +71,7 @@ async def execute(plan: Plan, alt: Altegio, store: Store, *, before_write=None) 
         prepared = await alt.prepare_execution(appt, plan)
         next_step = plan.steps[-1]
         if closing_only:
-            expected=skip_reason(alt.location_id,guest=appt.client_id==0,self_booking=plan.client_self_booking)
+            expected=skip_reason(alt.location_id,guest=appt.client_id==0,self_booking=plan.client_self_booking,missing_date=plan.next_date_missing)
             if not expected or plan.skip_next_reason!=expected or (prepared.quote or {}).get('skip_next_reason')!=expected:
                 raise ValueError('Режим без следующей записи не подтверждён Altegio.')
         elif prepared.dt != next_step.args["dt"] or prepared.service != next_step.args["service"] or prepared.team_member_id <= 0:
@@ -168,6 +168,8 @@ async def execute_prepared_steps(plan, alt, store, appt, prepared, *, start_numb
             done.append('ℹ️ По правилу филиала следующая запись не создавалась.')
         elif plan.skip_next_reason=='client_self_booking':
             done.append('ℹ️ Клиент запишется сам. Следующая запись не создавалась.')
+        elif plan.skip_next_reason=='no_next_date':
+            done.append('ℹ️ Дата следующего визита не указана. Следующая запись не создавалась.')
     except Exception as exc:
         if alt.last_result:
             try:

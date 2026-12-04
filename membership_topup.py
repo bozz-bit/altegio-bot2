@@ -53,7 +53,7 @@ async def snapshot(alt, appt, membership_id, item_id, document_id):
 async def prepare_topup(alt, appt, plan, *, preview, via_visit=False):
     alt._topup=None
     spec=plan.membership_topup
-    if not appt.client_id or plan.skip_next_reason not in (None,'location_policy','client_self_booking') or plan.membership_purchase:
+    if not appt.client_id or plan.skip_next_reason not in (None,'location_policy','client_self_booking','no_next_date') or plan.membership_purchase:
         fail('Для доплаты нужна привязанная карточка и существующий абонемент.')
     expected=['pay_membership_topup_account']*len(spec['payments'])+['pay_membership','mark_attended']+([] if plan.skip_next_reason else ['create_next'])
     if [s.kind for s in plan.steps]!=expected or [s.args for s in plan.steps[:len(spec['payments'])]]!=spec['payments']:
@@ -98,12 +98,8 @@ async def prepare_topup(alt, appt, plan, *, preview, via_visit=False):
     excess=max(0,paid-debt)
     after=max(0,debt-paid)
     errors=[]
-    if spec['debt_before'] is not None and spec['debt_before']!=debt:
-        errors.append(f'Долг до доплаты в отчёте {spec["debt_before"]}, а по выбранному абонементу Altegio {debt}.')
     if excess and not via_visit:
         errors.append('Переплата проводится только сертификатами в карточке текущего визита.')
-    elif spec['debt'] is not None and spec['debt']!=after:
-        errors.append(f'После доплаты {paid} долг Altegio составит {after}, а в отчёте указан {spec["debt"]}.')
     if spec['session'] is not None and spec['session']!=total-before+1:
         errors.append(f'В отчёте сеанс №{spec["session"]}, а по остатку Altegio следующим будет №{total-before+1}.')
     if spec['price'] is not None and (integer(tx.get('cost'))!=spec['price'] or next(i for i in sale['state']['items'] if i['id']==item)['cost_to_pay_total']!=spec['price']):
@@ -129,8 +125,10 @@ async def prepare_topup(alt, appt, plan, *, preview, via_visit=False):
     finance=await financial_context(alt,await alt._raw_record(appt.id),mid,debt,
                                     None if excess else plan.reported_prepayment,read_prepayment=bool(excess))
     prepayment_after=(finance['prepayment'] or 0)+excess
-    if excess and plan.reported_prepayment is not None and plan.reported_prepayment!=prepayment_after:
-        fail(f'После погашения долга остаток сертификатов составит {prepayment_after}, а в отчёте предоплата {plan.reported_prepayment}. Деньги не проведены.')
+    from closing_policy import meaningful_prepayment
+    display_after=(finance.get('display_prepayment') or 0)+(meaningful_prepayment(excess) or 0)
+    if excess and plan.reported_prepayment is not None and plan.reported_prepayment!=display_after:
+        fail(f'После погашения долга учитываемая предоплата составит {display_after}, а в отчёте предоплата {plan.reported_prepayment}. Деньги не проведены.')
     if finance['purchase_document']!=document or finance['purchase_item']!=item or finance['debt']!=debt:
         fail('Покупка изменилась во время проверки доплаты.')
     offer={'membership':mid,'title':(member.get('type') or {}).get('title'),
@@ -141,7 +139,8 @@ async def prepare_topup(alt, appt, plan, *, preview, via_visit=False):
     quote=dict(prepared.quote,version=4,topup=offer)
     if not preview and quote!=plan.execution_quote:
         fail('Перед доплатой изменились долг, абонемент, касса, текущий визит или следующее окно. Деньги не проведены.')
-    comment='ост {balance}'+(f' долг {after}' if after else '')
+    from closing_policy import debt_suffix
+    comment='ост {balance}'+debt_suffix(after)
     prepayment=plan.reported_prepayment
     if prepayment:
         comment+=f' пред {prepayment}'

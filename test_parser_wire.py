@@ -60,7 +60,10 @@ class CompactReportTests(unittest.TestCase):
         result=expand_report(short)
         self.assertIsNone(result['next_visit'])
         self.assertTrue(result['questions'])
-        self.assertFalse(build_plan(result,TODAY).steps)
+        plan=build_plan(result,TODAY)
+        self.assertFalse(plan.questions)
+        self.assertEqual(plan.skip_next_reason,'no_next_date')
+        self.assertNotIn('create_next',[step.kind for step in plan.steps])
 
     def test_schema_is_strict_and_smaller_without_removing_local_validation(self):
         old=type_to_text_format_param(Report);new=type_to_text_format_param(CompactReport)

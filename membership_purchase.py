@@ -173,14 +173,18 @@ async def prepare_purchase(alt, appt, plan, *, preview):
     loyalty = await client_loyalty(alt, appt.client_id)
     offer, card = await purchase_offer(alt, appt, plan.membership_purchase, loyalty)
     if plan.reported_prepayment is not None:
-        after_balance = sum(integer(c["balance"]) for c in loyalty["certificates"] if certificate_valid(c)) - (offer["certificate"] or {}).get("amount", 0)
+        from closing_policy import meaningful_prepayment
+        used=offer['certificate'] or {}
+        after_balance=sum(meaningful_prepayment(integer(c['balance'])-(used.get('amount',0) if c['id']==used.get('id') else 0)) or 0
+                          for c in loyalty['certificates'] if certificate_valid(c))
         if after_balance != plan.reported_prepayment:
             fail("Остаток сертификатов после покупки не совпадёт с предоплатой из отчёта.")
     quote = dict(prepared.quote, version=3, purchase=offer)
     if not preview and quote != plan.execution_quote:
         fail("После подтверждения изменились цена, сертификат, касса, визит или следующее окно. Сформируйте новый план; ничего не изменено.")
     prepared.quote = quote
-    comment = "ост {balance}" + (f" долг {offer['debt']}" if offer["debt"] else "")
+    from closing_policy import debt_suffix
+    comment = "ост {balance}" + debt_suffix(offer['debt'])
     if plan.reported_prepayment:
         comment += f" пред {plan.reported_prepayment}"
     next_step = next((s for s in plan.steps if s.kind=='create_next'),None)

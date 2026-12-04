@@ -6,7 +6,8 @@ import re
 from pydantic import ValidationError
 
 from schemas import Report
-from booking_policy import skip_reason,booking_only_question
+from booking_policy import skip_reason,booking_only_question,debt_only_question
+from closing_policy import debt_suffix, meaningful_prepayment
 
 PROMO_MIN_PLEDGE = 200_000
 QUESTION_LANGUAGE_FALLBACK = "Не удалось однозначно разобрать часть отчёта. Уточните смысл сумм и условия оплаты текущего визита."
@@ -56,6 +57,7 @@ class Plan:
     skip_next_reason: str | None = None
     service_description: str | None = None
     client_self_booking: bool = False
+    next_date_missing: bool = False
 
 
 def money(n: int) -> str:
@@ -87,8 +89,6 @@ def next_datetime(nv: dict, today: date) -> datetime:
 def build_plan(p: dict, today: date, location_id: int = 1309808, *, skip_next=False,self_booking=False) -> Plan:
     plan = Plan("", "", today, location_id=location_id)
     plan.client_self_booking=bool(self_booking)
-    plan.skip_next_reason=skip_reason(location_id,guest=skip_next,self_booking=plan.client_self_booking)
-    skip_next=bool(plan.skip_next_reason)
     if type(location_id) is not int or location_id <= 0:
         plan.questions.append("Выберите филиал перед обработкой отчёта.")
         return plan
@@ -99,13 +99,20 @@ def build_plan(p: dict, today: date, location_id: int = 1309808, *, skip_next=Fa
         plan.questions.append("Уточните отсутствующие или некорректные поля: " + ", ".join(fields))
         return plan
 
+    plan.next_date_missing = r.next_visit is None
+    plan.skip_next_reason=skip_reason(location_id,guest=skip_next,self_booking=plan.client_self_booking,missing_date=plan.next_date_missing)
+    skip_next=bool(plan.skip_next_reason)
+    r.prepayment_left = meaningful_prepayment(r.prepayment_left)
+
     plan.client = r.client.strip() if r.client else ""
     plan.reported_services = [service.model_dump() for service in r.main_services]
     plan.service_description = r.service_description
     plan.reported_debt, plan.reported_prepayment = r.debt, r.prepayment_left
     plan.time = norm_time(r.time) if r.time else ""
     q = plan.questions
-    q.extend(russian_questions([question for question in r.questions if not (skip_next and booking_only_question(question))]))
+    q.extend(russian_questions([question for question in r.questions
+        if not (skip_next and booking_only_question(question))
+        and not (r.membership_visit and not r.membership_purchase and debt_only_question(question))]))
     if not plan.client:
         q.append("Укажите имя клиента.")
     if not plan.time:
@@ -194,9 +201,9 @@ def build_plan(p: dict, today: date, location_id: int = 1309808, *, skip_next=Fa
     if skip_next:
         return plan
     parts = ["ост {balance}"] if r.membership_visit else []
-    if r.debt:
-        parts.append(f"долг {r.debt}")
-    if r.pledge or r.prepayment_left:
+    if debt_suffix(r.debt):
+        parts.append(debt_suffix(r.debt).strip())
+    if meaningful_prepayment(r.pledge) or r.prepayment_left:
         if r.pledge and r.prepayment_left is not None and r.pledge != r.prepayment_left:
             plan.questions.append("Сумма залога и указанной оставленной предоплаты отличаются. Уточните предоплату.")
             plan.steps.clear()
@@ -224,10 +231,7 @@ def topup_plan(plan, r, today, *, skip_next=False):
         q.append('Доплата с дополнительными услугами, депозитом или списанием сертификата требует отдельной проверки.')
     if r.total is not None and r.total != paid:
         q.append(f'«Итого» {money(r.total)}, а сегодняшняя доплата наличными и переводом = {money(paid)}.')
-    if r.debt_before is not None:
-        after = max(0,r.debt_before-paid)
-        if r.debt is not None and after != r.debt:
-            q.append(f'Долг до оплаты {money(r.debt_before)} − доплата {money(paid)} = {money(after)}, а в отчёте остаток {money(r.debt)}.')
+    # Reported debt is context; the selected historical sale provides the exact debt.
     if q:
         return plan
     # Reuse the standard booking/comment/date checks without treating a top-up as service revenue.
@@ -278,7 +282,7 @@ def purchase_plan(plan, report, today,*,skip_next=False):
     if skip_next:
         visit_checkout_steps(plan,'purchase')
         return plan
-    comment = "ост {balance}" + (f" долг {r.debt}" if r.debt else "")
+    comment = "ост {balance}" + debt_suffix(r.debt)
     if r.prepayment_left:
         comment += f" пред {r.prepayment_left}"
     args = {"dt": nv, "service": r.next_service, "comment_template": comment, "status": "waiting"}

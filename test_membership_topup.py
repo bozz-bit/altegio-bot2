@@ -22,6 +22,15 @@ def report(**changes):
 
 
 class TopupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rounded_paid_report_keeps_exact_small_debt_without_comment(self):
+        plan=await self.prepared(payments=[{'method':'transfer','amount':599360}],total=599360,
+                                 debt=0,debt_before=599360)
+        self.assertEqual(plan.execution_quote['topup']['debt'],640)
+        result=await execute(plan,self.alt,self.store)
+        self.assertNotIn('❌',result,result)
+        self.assertEqual(self.remaining,640)
+        self.assertEqual(self.f.created['comment'],'ост 2/7')
+
     def setUp(self):
         self.f=fixtures.ClosingTests()
         self.f.setUp()
@@ -192,7 +201,7 @@ class TopupTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(self.f.posts)
 
     def test_arithmetic_and_mixed_operations_are_questions_with_no_steps(self):
-        for changes in ({'debt':300001},{'debt_before':299999},{'total':1},
+        for changes in ({'total':1},
                         {'membership_purchase':True},{'deposit_used':100000}):
             with self.subTest(changes=changes):
                 plan=build_plan(report(**changes),date(2026,12,4),LOCATION)

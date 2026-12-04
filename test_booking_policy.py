@@ -13,6 +13,12 @@ import test_visit_checkout as checkout
 
 
 class BookingPolicyTests(unittest.TestCase):
+    def test_exact_debt_policy_drops_only_debt_questions_not_unknown_money(self):
+        from booking_policy import debt_only_question
+        self.assertTrue(debt_only_question('Укажите долг после сегодняшней оплаты или «полностью оплачен».'))
+        self.assertFalse(debt_only_question('Уточните долг и оплату следующего визита.'))
+        self.assertFalse(debt_only_question('Укажите долг и способ оплаты: наличные или перевод?'))
+
     def test_three_locations_never_require_or_plan_a_next_visit(self):
         self.assertEqual(NO_NEXT_LOCATIONS,{759379,960963,931882})
         for location in NO_NEXT_LOCATIONS:
@@ -22,7 +28,9 @@ class BookingPolicyTests(unittest.TestCase):
                     self.assertFalse(p.questions,p.questions)
                     self.assertEqual(p.skip_next_reason,'location_policy')
                     self.assertEqual([s.kind for s in p.steps],['pay_membership','mark_attended'])
-        self.assertTrue(build_plan(dict(SYMBAT,next_visit=None),TODAY,1309808).questions)
+        plan=build_plan(dict(SYMBAT,next_visit=None),TODAY,1309808)
+        self.assertFalse(plan.questions)
+        self.assertEqual(plan.skip_next_reason,'no_next_date')
 
     def test_booking_questions_are_irrelevant_but_financial_questions_remain(self):
         p=build_plan(dict(SYMBAT,next_visit=None,questions=['Укажите дату следующей записи.']),TODAY,931882)
@@ -44,6 +52,21 @@ class BookingPolicyTests(unittest.TestCase):
 
 
 class NoNextExecutionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_date_closes_ordinary_branch_without_any_future_calendar(self):
+        f=closing.ClosingTests();f.setUp()
+        try:
+            with patch.object(f.alt,'_booking_services',new=AsyncMock(side_effect=AssertionError('No future service reads'))) as future:
+                report=dict(SYMBAT,client=f.raw['client']['name'],report_date={'day':2,'month':1,'year':2020},next_visit=None)
+                p=build_plan(report,TODAY,LOCATION)
+                p.appointment_id,p.client_id=10,20
+                self.assertEqual(p.skip_next_reason,'no_next_date')
+                await prepare_plan(p,f.alt)
+                result=await execute(p,f.alt,f.store)
+                self.assertNotIn('❌',result,result)
+                self.assertEqual(f.raw['attendance'],1)
+                self.assertIsNone(f.created)
+                future.assert_not_awaited()
+        finally:f.tearDown()
     async def test_ordinary_redemption_checks_money_without_loading_any_future_calendar(self):
         f=closing.ClosingTests();f.setUp()
         try:

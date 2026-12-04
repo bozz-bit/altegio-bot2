@@ -499,17 +499,46 @@ class ClosingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.purchase_debt, 100000)
         self.assertEqual(len([path for path, _ in self.posts if path.endswith("/payment")]), 1)
 
-    async def test_missing_or_incorrect_debt_stops_before_any_write(self):
+    async def test_small_debt_and_certificate_are_preserved_without_comments_or_spending(self):
+        self.purchase_debt=9999
+        self.certificates=[{'id':500,'balance':9999,'expiration_date':None}]
+        plan=await self.prepared('membership',debt=0,prepayment_left=9999)
+        result=await execute(plan,self.alt,self.store)
+        self.assertNotIn('❌',result,result)
+        self.assertEqual(self.created['comment'],'ост 2/7')
+        self.assertEqual(self.purchase_debt,9999)
+        self.assertEqual(self.certificates[0]['balance'],9999)
+
+    async def test_exact_threshold_debt_still_appears(self):
+        self.purchase_debt=10000
+        plan=await self.prepared('membership',debt=0)
+        self.assertEqual(plan.steps[-1].args['comment_template'],'ост {balance} долг 10000')
+
+    async def test_small_separate_certificate_does_not_inflate_reported_prepayment(self):
+        self.certificates=[{'id':500,'balance':200000,'expiration_date':None},
+                           {'id':501,'balance':9999,'expiration_date':None}]
+        plan=await self.prepared(prepayment_left=200000)
+        finance=plan.execution_quote['financial_context']
+        self.assertEqual(finance['prepayment'],209999)
+        self.assertEqual(finance['display_prepayment'],200000)
+        result=await execute(plan,self.alt,self.store)
+        self.assertNotIn('❌',result,result)
+        self.assertEqual(self.created['comment'],'пред 200000')
+        self.assertEqual(sum(c['balance'] for c in self.certificates),209999)
+
+    async def test_missing_or_rounded_report_debt_uses_exact_selected_debt(self):
         self.purchase_debt = 100000
         for debt in (None, 0, 200000):
-            with self.subTest(debt=debt), self.assertRaises(AltegioError):
-                await self.prepared("membership", debt=debt)
+            with self.subTest(debt=debt):
+                plan=await self.prepared("membership", debt=debt)
+                self.assertEqual(plan.steps[-1].args['comment_template'],'ост {balance} долг 100000')
+                self.assertEqual(plan.execution_quote['financial_context']['debt'],100000)
         self.assertFalse(self.posts)
 
     async def test_explicit_zero_debt_also_checks_the_only_membership(self):
         self.purchase_debt = 100000
-        with self.assertRaises(AltegioError):
-            await self.prepared("cash", debt=0)
+        plan=await self.prepared("cash", debt=0)
+        self.assertEqual(plan.execution_quote['financial_context']['debt'],100000)
         self.assertFalse(self.posts)
 
     async def test_certificate_prepayment_is_verified_and_not_charged_again(self):

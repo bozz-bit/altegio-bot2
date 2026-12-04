@@ -53,9 +53,9 @@ class MultipleMembershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["prepayment"], 200000)
         self.assertEqual(result["certificates"], [{"id": 500, "balance": "200000"}])
 
-    async def test_total_client_debt_cannot_be_used_as_selected_membership_debt(self):
-        with self.assertRaises(AltegioError):
-            await self.check(expected_debt=100000)
+    async def test_total_client_debt_cannot_replace_exact_selected_membership_debt(self):
+        result=await self.check(expected_debt=100000)
+        self.assertEqual(result['debt'],0)
 
     async def test_unlinked_certificate_with_multiple_memberships_needs_clarification(self):
         with self.assertRaises(AltegioError):

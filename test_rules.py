@@ -87,7 +87,7 @@ class RuleTests(unittest.TestCase):
         plan = build_plan(report, TODAY, skip_next=True)
         self.assertFalse(plan.questions)
         self.assertEqual([s.kind for s in plan.steps], ['pay_account', 'mark_attended'])
-        self.assertTrue(build_plan(report, TODAY).questions)
+        self.assertFalse(build_plan(report, TODAY).questions)
 
     def test_inconsistent_total_including_zero(self):
         for value in (0, 1, 1274001):
@@ -104,7 +104,10 @@ class RuleTests(unittest.TestCase):
         self.blocked(DURDONA, questions=["Какой клиент?"])
 
     def test_no_next_visit(self):
-        self.blocked(DURDONA, next_visit=None)
+        plan=self.plan(DURDONA,next_visit=None)
+        self.assertFalse(plan.questions,plan.questions)
+        self.assertEqual(plan.skip_next_reason,'no_next_date')
+        self.assertNotIn('create_next',[s.kind for s in plan.steps])
 
     def test_next_date_without_time_enables_automatic_slot_search(self):
         for next_visit in ({"day": 27, "month": 12, "time": None}, {"day": 27, "month": 12}):

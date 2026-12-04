@@ -321,7 +321,8 @@ async def finish(alt,appt):
         prepayment=ctx['offer']['prepayment_after']
         ids={c['id'] for c in ctx['cards']}|{c['id'] for c in ctx['offer']['financial_before'].get('certificates',[])}
         extra['certificate_ids']=ids
-    finance=await financial_context(alt,await alt._raw_record(appt.id),ctx['member'],ctx['offer']['debt'],prepayment,**extra)
+    finance=await financial_context(alt,await alt._raw_record(appt.id),ctx['member'],ctx['offer']['debt'],prepayment,
+                                    prepayment_is_snapshot=ctx['mode']=='topup' and bool(ctx['offer'].get('excess')),**extra)
     ctx['prepared'].quote=dict(ctx['prepared'].quote,financial_context=finance)
     ctx['base']['prepared']=ctx['prepared']
     ctx['base']['payments']=[]

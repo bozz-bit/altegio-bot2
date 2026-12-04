@@ -215,17 +215,25 @@ class VisitCheckoutTests(unittest.IsolatedAsyncioTestCase):
     async def test_overpayment_with_split_cash_and_transfer_preserves_existing_prepayment(self):
         plan=await self.prepared(topup=True,debt_before=299700,debt=0,
                                  payments=[{'method':'cash','amount':100000},{'method':'transfer','amount':200000}],
-                                 prepayment_left=100300,total=300000)
+                                 prepayment_left=100000,total=300000)
         result=await execute(plan,self.alt,self.store)
         self.assertNotIn('❌',result,result)
-        self.assertEqual(self.current.created['comment'],'ост 2/9 пред 100300')
+        self.assertEqual(self.current.created['comment'],'ост 2/9 пред 100000')
         self.assertEqual(sum(c['balance'] for c in self.f.cards),100300)
 
-    async def test_overpayment_still_rejects_wrong_reported_debt_and_prepayment_before_writes(self):
-        for updates in ({'debt':1},{'debt':0,'prepayment_left':999}):
+    async def test_overpayment_still_rejects_wrong_meaningful_prepayment_before_writes(self):
+        for updates in ({'debt':0,'prepayment_left':10000},):
             with self.subTest(updates=updates),self.assertRaises((AltegioError,AssertionError)):
                 await self.prepared(topup=True,debt_before=506700,payments=[{'method':'transfer','amount':507000}],**updates)
             self.assertFalse(self.current.posts)
+
+    async def test_overpayment_ignores_rounded_debt_and_small_reported_prepayment(self):
+        plan=await self.prepared(topup=True,debt_before=506700,debt=1,prepayment_left=999,
+                                 payments=[{'method':'transfer','amount':507000}])
+        result=await execute(plan,self.alt,self.store)
+        self.assertNotIn('❌',result,result)
+        self.assertEqual(self.current.created['comment'],'ост 2/9')
+        self.assertEqual(sum(c['balance'] for c in self.f.cards),100300)
 
     async def test_multiple_memberships_keep_unspent_cards_and_exclude_unrelated_balance(self):
         self.mode='multi_member'

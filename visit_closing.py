@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
@@ -185,7 +186,7 @@ class VisitClosing:
         integer(current.visit_id)
         guest = current.client_id == 0
         from booking_policy import skip_reason
-        reason=skip_reason(self.location_id,guest=guest,self_booking=plan.client_self_booking)
+        reason=skip_reason(self.location_id,guest=guest,self_booking=plan.client_self_booking,missing_date=plan.next_date_missing)
         if plan.skip_next_reason!=reason or (reason and 'create_next' in kinds):
             fail("Порядок закрытия не совпадает с наличием карточки клиента. Подготовьте отчёт заново.")
         if guest and (any(k in ('pay_membership', 'pay_deposit') for k in kinds) or plan.membership_purchase
@@ -294,13 +295,28 @@ class VisitClosing:
         memberships = [p["method"]["loyalty_abonement_id"] for p in payments if p["kind"] == "pay_membership"]
         finance = None if (_purchase_checks_only or guest) else await financial_context(self, raw, memberships[0] if memberships else None,
                                                                             plan.reported_debt, plan.reported_prepayment)
+        if finance and finance.get('membership') is not None:
+            from closing_policy import debt_suffix
+            next_step=next((s for s in plan.steps if s.kind=='create_next'),None)
+            if next_step:
+                comment=re.sub(r'\s*долг\s+\d+', '', next_step.args['comment_template'])
+                suffix=debt_suffix(finance['debt'])
+                if 'ост {balance}' in comment:
+                    comment=comment.replace('ост {balance}', 'ост {balance}'+suffix)
+                elif suffix:
+                    comment=(suffix.strip()+' '+comment).strip()
+                if preview:
+                    next_step.args['comment_template']=comment
+                    next_step.text=next_step.text.split('; комментарий:')[0]+'; комментарий: '+comment
+                elif next_step.args['comment_template']!=comment:
+                    fail('Комментарий отличается от точного долга выбранного абонемента.')
         if finance and (memberships or plan.reported_debt is not None):
             summary.append(f"Долг по выбранному абонементу проверен: {finance['debt']}.")
         if finance and finance["prepayment"] is not None:
             summary.append(f"Остаток сертификатов проверен: {finance['prepayment']}.")
         if reason:
             missing_phone = guest and not guest_client(raw).get('phone')
-            if not guest:summary.append('Клиент запишется сам; следующая запись не создаётся.' if reason=='client_self_booking' else 'По правилу филиала следующая запись не создаётся.')
+            if not guest:summary.append('Дата следующего визита не указана; следующая запись не создаётся.' if reason=='no_next_date' else 'Клиент запишется сам; следующая запись не создаётся.' if reason=='client_self_booking' else 'По правилу филиала следующая запись не создаётся.')
             if missing_phone:
                 summary.append('Номер телефона не указан. После закрытия бот отдельно сообщит об этом.')
             quote = {"version": 2, "location": self.location_id, "appointment": current.id, "document": document_id,
@@ -556,7 +572,7 @@ class VisitClosing:
             from financial_context import financial_context
             latest = await financial_context(self, await self._raw_record(appt.id), finance.get("membership"),
                                               finance.get("reported_debt"), finance.get("prepayment"),
-                                              certificate_ids=finance.get('certificate_ids'))
+                                              certificate_ids=finance.get('certificate_ids'),prepayment_is_snapshot=True)
             fields = ("membership", "debt", "prepayment", "purchase_document", "purchase_item", "certificates")
             if any(latest.get(field) != finance.get(field) for field in fields):
                 fail("Перед следующей записью изменились долг или сертификат. Проверьте выполненные шаги; повторное списание запрещено.")

@@ -4,8 +4,8 @@ import re
 NO_NEXT_LOCATIONS=frozenset({759379,960963,931882})  # Сагадат, Шакарима, Кызылорда.
 
 
-def skip_reason(location,*,guest=False,self_booking=False):
-    return 'unlinked_client' if guest else 'location_policy' if location in NO_NEXT_LOCATIONS else 'client_self_booking' if self_booking else None
+def skip_reason(location,*,guest=False,self_booking=False,missing_date=False):
+    return 'unlinked_client' if guest else 'location_policy' if location in NO_NEXT_LOCATIONS else 'client_self_booking' if self_booking else 'no_next_date' if missing_date else None
 
 
 def client_books_self(messages):
@@ -19,3 +19,10 @@ def booking_only_question(text):
     future=re.search(r'следующ|след\.?\s*(?:запис|визит|сеанс)',text,re.I)
     other=re.search(r'текущ|сегодня|оплат|сумм|цен|стоим|долг|залог|сертифик|депозит|предоплат|абонемент',text,re.I)
     return bool(future and not other)
+
+
+def debt_only_question(text):
+    # Debt can be read from the uniquely selected existing purchase. Never hide
+    # questions about money received, missing payment methods or certificates.
+    return bool(re.search(r'долг',text,re.I) and not re.search(
+        r'и\s+оплат|сумм.{0,20}оплат|предоплат|сертифик|залог|депозит|способ|налич|перевод|касс|получ|цен|стоим|итого|имя|номер|тип',text,re.I))
