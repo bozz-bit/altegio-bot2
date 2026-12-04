@@ -16,6 +16,16 @@ class ProcessingDays:
           owner INTEGER,day TEXT,signature TEXT,verified REAL,message INTEGER,PRIMARY KEY(owner,day))''')
         if 'message' not in {r[1] for r in self.db.execute('PRAGMA table_info(auto_day_completion)')}:
             self.db.execute('ALTER TABLE auto_day_completion ADD COLUMN message INTEGER')
+        self.db.execute('''CREATE TABLE IF NOT EXISTS manual_processing_days(
+          owner INTEGER,day TEXT,declared REAL,PRIMARY KEY(owner,day))''')
+
+    def hand_over(self,owner,day,now):
+        """Only on the owner's explicit instruction; never declare visits completed."""
+        datetime.strptime(day,'%Y-%m-%d')
+        with self.db:self.db.execute('INSERT OR REPLACE INTO manual_processing_days VALUES(?,?,?)',(owner,day,now))
+
+    def is_manual(self,owner,day):
+        return self.db.execute('SELECT 1 FROM manual_processing_days WHERE owner=? AND day=?',(owner,day)).fetchone() is not None
 
     def cases(self,owner,day=None):
         ids=self.db.execute('SELECT id FROM auto_cases WHERE owner=?'+(' AND day=?' if day else '')+' ORDER BY id',
@@ -69,18 +79,19 @@ class ProcessingDays:
     def blocking_day(self,owner,target):
         prior={c['day'] for c in self.cases(owner) if c['day']<target}|{d for d in self.unimported_days(owner) if d<target}
         for day in sorted(prior):
-            if not self.finished(owner,day):return day
+            if not self.is_manual(owner,day) and not self.finished(owner,day):return day
         return None
 
     def allowed(self,case):
-        return self.blocking_day(case['owner'],case['day']) is None
+        return not self.is_manual(case['owner'],case['day']) and self.blocking_day(case['owner'],case['day']) is None
 
     def current(self,owner):
         for day in sorted({c['day'] for c in self.cases(owner)}|self.unimported_days(owner)):
-            if not self.finished(owner,day):return day
+            if not self.is_manual(owner,day) and not self.finished(owner,day):return day
         return None
 
     def all_done(self,owner,day):
+        if self.is_manual(owner,day):return False
         cases=self.cases(owner,day)
         return bool(cases) and day not in self.unimported_days(owner) and all(c['state']=='done' for c in cases)
 

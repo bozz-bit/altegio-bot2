@@ -470,6 +470,7 @@ class AutoCloser:
     async def notify_finished_days(self,owner):
         rows=self.store.db.execute('SELECT day FROM auto_day_completion WHERE owner=? AND message IS NULL ORDER BY day',(owner,)).fetchall()
         for day, in rows:
+            if self.queue.days.is_manual(owner,day):continue
             if not self.queue.days.finished(owner,day):continue
             sent=await self.send(owner,f'✅ Все выбранные филиалы · {date.fromisoformat(day):%d.%m.%Y}\nВсе отчёты обработаны, подтверждённых незакрытых записей не осталось. Можно проверить в Altegio. Следующая дата допускается к обработке.')
             locations={r[1] for r in self.queue.days.groups(owner)}|{c['location'] for c in self.queue.days.cases(owner,day)}
@@ -541,6 +542,7 @@ class AutoCloser:
                 await self.verify_processing_day(owner)
         scopes = self.store.db.execute('SELECT DISTINCT owner,location,day FROM auto_cases').fetchall()
         for owner, location, stamp in scopes:
+            if self.queue.days.is_manual(owner,stamp):continue
             if self.queue.days.blocking_day(owner,stamp):continue
             if not self.enabled(owner) or self.store.db.execute('SELECT 1 FROM auto_daily WHERE owner=? AND location=? AND day=? AND message IS NOT NULL', (owner, location, stamp)).fetchone():
                 continue
@@ -602,6 +604,7 @@ class AutoCloser:
 
     async def progress(self):
         for owner,location,stamp in self.store.db.execute('SELECT DISTINCT owner,location,day FROM auto_cases').fetchall():
+            if self.queue.days.is_manual(owner,stamp):continue
             if not self.enabled(owner):
                 continue
             if self.queue.days.blocking_day(owner,stamp):continue

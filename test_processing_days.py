@@ -41,6 +41,21 @@ class ProcessingDayTests(unittest.IsolatedAsyncioTestCase):
                 self.f.execute.assert_not_awaited()
                 self.assertEqual(self.q.days.blocking_day(OWNER,self.q.case(later)['day']),TODAY.isoformat())
 
+    async def test_owner_manual_day_handoff_skips_old_day_without_verifying_or_claiming_completion(self):
+        old=self.f.add();later=self.add_later()
+        self.q.days.hand_over(OWNER,TODAY.isoformat(),time.time())
+        self.assertTrue(self.q.days.allowed(self.q.case(later)))
+        self.assertFalse(self.q.days.allowed(self.q.case(old)))
+        self.assertEqual(self.q.days.current(OWNER),self.q.case(later)['day'])
+        await self.engine.process(self.q.case(old))
+        await self.engine.daily()
+        self.f.parser.assert_not_awaited();self.f.execute.assert_not_awaited()
+        self.f.alt.list_appointments.assert_not_awaited()
+        self.assertFalse(self.q.db.execute('SELECT 1 FROM auto_day_completion').fetchone())
+        late=self.f.add(key='late-human-day')
+        self.assertFalse(self.q.days.allowed(self.q.case(late)))
+        self.assertTrue(AutoQueue(self.f.store.db).days.allowed(self.q.case(later)))
+
     async def test_last_report_done_still_requires_live_day_verification(self):
         old=self.f.add();later=self.add_later();self.q.update(old,state='done')
         self.assertFalse(self.q.days.allowed(self.q.case(later)))
