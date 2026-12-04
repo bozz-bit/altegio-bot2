@@ -522,6 +522,8 @@ async def handle_report(m: Message):
                 parsed = dict(parsed, questions=[*parsed.get("questions", []), str(exc)])
         if appointment:
             parsed = bind_report(parsed, appointment)
+        from membership_intent import resolve_membership_intent
+        parsed=await resolve_membership_intent(parsed,appointment,Altegio(location_id=location_id))
         plan = build_plan(parsed, today, location_id=location_id,
                           skip_next=bool(appointment and appointment.client_id == 0),self_booking=client_books_self(messages))
         if appointment:

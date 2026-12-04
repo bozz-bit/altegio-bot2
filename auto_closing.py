@@ -398,6 +398,8 @@ class AutoCloser:
                 parsed = bind_report(parsed, appt)
             save_learning(self.store, owner, location, parsed, case['next_text'], history,
                           names=[appt.client_name, appt.team_member_name] if appt else [])
+            from membership_intent import resolve_membership_intent
+            parsed=await resolve_membership_intent(parsed,appt,alt)
             plan = build_plan(parsed, self.now().date(), location_id=location,
                               skip_next=bool(appt and appt.client_id == 0),self_booking=client_books_self(messages))
             if appt:
