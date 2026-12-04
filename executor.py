@@ -67,6 +67,10 @@ async def execute(plan: Plan, alt: Altegio, store: Store, *, before_write=None) 
                 raise ValueError("Выбранная запись изменилась.")
         else:
             appt = await alt.find_appointment(plan.client, plan.visit_date, plan.time)
+        if store.db.execute("SELECT 1 FROM sqlite_master WHERE name='visit_price_changes'").fetchone():
+            pending=store.db.execute("SELECT 1 FROM visit_price_changes WHERE location=? AND appointment=? AND state<>'verified'",(alt.location_id,appt.id)).fetchone()
+            if pending:
+                return 'Исправление цены ещё не сверено. Оплата и списание запрещены до проверки.'
         appt = await alt.validate_actionable(appt)
         prepared = await alt.prepare_execution(appt, plan)
         next_step = plan.steps[-1]
@@ -126,6 +130,8 @@ async def execute_prepared_steps(plan, alt, store, appt, prepared, *, start_numb
                 await alt.set_promo_prices(appt, args["price"])
             elif step.kind == "pay_deposit":
                 await alt.pay_with_deposit(appt, args["amount"])
+                if any(p['kind']=='pay_deposit' and p['method'].get('slug')=='loyalty_certificate' for p in (prepared.quote or {}).get('payments',[])):
+                    text=f'Списать с сертификата {args["amount"]:,}'.replace(',', ' ')
             elif step.kind == "pay_account":
                 await alt.pay_with_account(appt, args["method"], args["amount"])
             elif step.kind == "pay_membership":
