@@ -183,11 +183,11 @@ async def prepare_purchase(alt, appt, plan, *, preview):
     comment = "ост {balance}" + (f" долг {offer['debt']}" if offer["debt"] else "")
     if plan.reported_prepayment:
         comment += f" пред {plan.reported_prepayment}"
-    next_step = plan.steps[-1]
-    if preview:
+    next_step = next((s for s in plan.steps if s.kind=='create_next'),None)
+    if next_step and preview:
         next_step.args["comment_template"] = comment
         next_step.text = next_step.text.split("; комментарий:")[0] + "; комментарий: " + comment
-    elif next_step.args["comment_template"] != comment:
+    elif next_step and next_step.args["comment_template"] != comment:
         fail("Комментарий следующей записи отличается от проверенных остатков и долга.")
     prepared.summary = [f"Дата продажи абонемента: {appt.dt:%d.%m.%Y} — дата визита.",
                         f"Новый абонемент из прайса Altegio: {offer['title']}. Цена: {offer['price']:,}.".replace(",", " "),

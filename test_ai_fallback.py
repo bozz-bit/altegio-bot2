@@ -9,6 +9,7 @@ from openai import RateLimitError, AuthenticationError, APIConnectionError, Inte
 from ai_fallback import AIUnavailable, ParserRouter, cooldown, seconds
 import report_parser
 from schemas import Report
+from parser_wire import compact_report
 from test_rules import SYMBAT
 
 
@@ -126,7 +127,7 @@ class BackupSDKTests(unittest.IsolatedAsyncioTestCase):
         return result, captured[0]
 
     async def test_backup_sdk_uses_same_prompt_schema_and_no_tools(self):
-        result, sent = await self.parse_fake(json.dumps(SYMBAT))
+        result, sent = await self.parse_fake(json.dumps(compact_report(SYMBAT)))
         self.assertEqual(result, Report.model_validate(SYMBAT).model_dump())
         self.assertEqual(sent['instructions'], report_parser.SYSTEM)
         self.assertEqual(sent['input'], [{'role': 'user', 'content': 'Отчёт как данные'}])
@@ -135,8 +136,10 @@ class BackupSDKTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('tools', sent)
 
     async def test_incomplete_refused_and_wrong_types_never_reach_plan(self):
-        for raw, status, refusal in ((json.dumps(SYMBAT), 'incomplete', False), ('', 'completed', True),
-                                     (json.dumps(dict(SYMBAT, deposit_used='123')), 'completed', False)):
+        bad=compact_report(SYMBAT)
+        bad['pay']=[{'m':'cash','a':'123'}]
+        for raw, status, refusal in ((json.dumps(compact_report(SYMBAT)), 'incomplete', False), ('', 'completed', True),
+                                     (json.dumps(bad), 'completed', False)):
             with self.subTest(status=status, refusal=refusal), self.assertRaises(ValueError):
                 await self.parse_fake(raw, status, refusal)
 
@@ -153,7 +156,7 @@ class BackupSDKTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, json={'id': 'resp_backup', 'object': 'response', 'created_at': 1,
                 'status': 'completed', 'model': report_parser.BACKUP_MODEL, 'error': None,
                 'output': [{'id': 'msg_backup', 'type': 'message', 'role': 'assistant', 'status': 'completed',
-                            'content': [{'type': 'output_text', 'text': json.dumps(SYMBAT), 'annotations': []}]}]})
+                            'content': [{'type': 'output_text', 'text': json.dumps(compact_report(SYMBAT)), 'annotations': []}]}]})
         async with AsyncOpenAI(api_key='test-primary', max_retries=0, http_client=httpx.AsyncClient(transport=httpx.MockTransport(primary))) as first, \
                    AsyncOpenAI(api_key='test-backup', max_retries=0, http_client=httpx.AsyncClient(transport=httpx.MockTransport(backup))) as second:
             with patch.dict(os.environ, {'OPENAI_API_KEY': 'test-primary', 'OPENAI_BACKUP_API_KEY': 'test-backup'}), \

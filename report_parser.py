@@ -4,6 +4,7 @@ import json
 import re
 from datetime import date
 from schemas import Report
+from parser_wire import CompactReport,expand_report
 from ai_fallback import AIUnavailable, ParserRouter
 
 MODEL = os.getenv("OPENAI_MODEL", "gpt-6-luna")
@@ -78,6 +79,14 @@ def explicit_report_date(messages):
     for message in messages:
         if message["role"] != "user":
             continue
+        first=next((line.strip() for line in message['content'].splitlines() if line.strip()),'')
+        header=re.fullmatch(r'(\d{1,2})[./-](\d{1,2})[./-](\d{4}|\d{2})',first)
+        if header:
+            day,month,year=map(int,header.groups())
+            if year<100:year+=2000
+            try:date(year,month,day)
+            except ValueError:raise ReportInputError('Уточните дату визита: такой даты нет в календаре.') from None
+            value={'day':day,'month':month,'year':year}
         for match in pattern.finditer(message["content"]):
             day, month = int(match[1]), int(match[2])
             year = int(match[3]) if match[3] else None
@@ -122,13 +131,13 @@ async def parse_with_client(sdk, model, messages):
         model=model,
         instructions=SYSTEM,
         input=messages,
-        text_format=Report,
+        text_format=CompactReport,
         max_output_tokens=4000,
         reasoning={"effort": "low"},
         store=False,
     )
     if resp.status != "completed":
         raise ValueError("Ответ ИИ не завершён. Пришлите отчёт заново.")
-    if not isinstance(resp.output_parsed, Report):
+    if not isinstance(resp.output_parsed, CompactReport):
         raise ValueError("ИИ не вернул отчёт нужного формата. Уточните исходный текст.")
-    return resp.output_parsed.model_dump()
+    return expand_report(resp.output_parsed)

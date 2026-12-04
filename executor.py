@@ -55,7 +55,8 @@ async def execute(plan: Plan, alt: Altegio, store: Store, *, before_write=None) 
     if plan.questions or not plan.steps:
         return "Нужны уточнения. Ничего не выполнено."
     kinds = [s.kind for s in plan.steps]
-    closing_only = plan.skip_next_reason == 'unlinked_client'
+    from booking_policy import skip_reason
+    closing_only=bool(plan.skip_next_reason)
     valid_ending = (kinds[-1:] == ['mark_attended'] and 'create_next' not in kinds) if closing_only else (kinds[-2:] == ['mark_attended', 'create_next'] and kinds.count('create_next') == 1)
     if any(k not in KINDS for k in kinds) or not valid_ending or kinds.count("mark_attended") != 1:
         return "Некорректный план. Ничего не выполнено."
@@ -70,7 +71,8 @@ async def execute(plan: Plan, alt: Altegio, store: Store, *, before_write=None) 
         prepared = await alt.prepare_execution(appt, plan)
         next_step = plan.steps[-1]
         if closing_only:
-            if appt.client_id != 0 or not (prepared.quote or {}).get('skip_next_reason'):
+            expected=skip_reason(alt.location_id,guest=appt.client_id==0)
+            if not expected or plan.skip_next_reason!=expected or (prepared.quote or {}).get('skip_next_reason')!=expected:
                 raise ValueError('Режим без следующей записи не подтверждён Altegio.')
         elif prepared.dt != next_step.args["dt"] or prepared.service != next_step.args["service"] or prepared.team_member_id <= 0:
             raise ValueError("Некорректный результат подготовки.")
@@ -159,6 +161,8 @@ async def execute_prepared_steps(plan, alt, store, appt, prepared, *, start_numb
                 done.append('ℹ️ Номер телефона не указан. Следующая запись не создавалась.')
             else:
                 done.append('ℹ️ У записи нет привязанной карточки клиента. Следующая запись не создавалась.')
+        elif plan.skip_next_reason=='location_policy':
+            done.append('ℹ️ По правилу филиала следующая запись не создавалась.')
     except Exception as exc:
         if alt.last_result:
             try:
@@ -174,7 +178,7 @@ async def execute_prepared_steps(plan, alt, store, appt, prepared, *, start_numb
     return "\n".join(done)
 
 
-async def execute_no_show(expected: Appointment, alt: Altegio, store: Store) -> str:
+async def execute_no_show(expected: Appointment, alt: Altegio, store: Store, *, before_write=None) -> str:
     if expected.location_id != alt.location_id:
         return "Филиал записи не совпадает. Ничего не выполнено."
     try:
@@ -183,6 +187,8 @@ async def execute_no_show(expected: Appointment, alt: Altegio, store: Store) -> 
         return str(exc)
     except Exception:
         return "Не удалось проверить запись Altegio. Статус не изменён."
+    if before_write is not None and not before_write():
+        return 'Обработка даты приостановлена до начала изменений. Статус не изменён.'
     if not store.begin_execution(alt.location_id, current.id):
         return "Эту запись уже обрабатывали. Проверьте результат в Altegio; автоматический повтор запрещён."
     try:

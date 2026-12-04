@@ -28,7 +28,7 @@ from visit_flow import bind_report, is_no_show_command, match_report  # noqa: E4
 from learning import memory_context, save_learning  # noqa: E402
 from loyalty_view import is_loyalty_request, read_loyalty  # noqa: E402
 from watch_menu import WATCH, INBOX, register_watch  # noqa: E402
-from auto_closing import AUTO, AutoCloser  # noqa: E402
+from auto_closing import AUTO, AutoCloser, AutoQueue  # noqa: E402
 
 ALLOWED = {int(x.strip()) for x in os.getenv("ALLOWED_USER_IDS", "").split(",") if x.strip()}
 WATCH_OWNER = int(os.getenv('TELEGRAM_REPORT_OWNER_ID','0') or '0') or (next(iter(ALLOWED)) if len(ALLOWED)==1 else 0)
@@ -86,6 +86,21 @@ async def show_locations(message: Message):
 
 def local_day():
     return datetime.now(LOCAL_TZ).date()
+
+
+def day_blocker(owner, day):
+    if auto_closer is None:
+        return None
+    auto_closer.queue.import_reports(LOCAL_TZ, auto_closer.owners)
+    return auto_closer.queue.days.blocking_day(owner, day.isoformat())
+
+
+async def wait_for_previous_day(message, owner, day):
+    previous = day_blocker(owner, day)
+    if previous:
+        await message.answer(f'Сначала нужно завершить {date.fromisoformat(previous):%d.%m.%Y} во всех выбранных филиалах. '
+                             'Следующая дата пока ожидает. Уточнения доступны во «Входящих отчётах».')
+    return bool(previous)
 
 
 def allowed(user) -> bool:
@@ -293,9 +308,12 @@ async def appointments_command(m: Message):
 
 
 async def offer_no_show(message: Message, owner: int, location: int, expected: Appointment):
+    if await wait_for_previous_day(message, owner, expected.dt.date()):
+        return
     current = await Altegio(location_id=location).prepare_no_show(expected)
     if auto_closer and auto_closer.enabled(owner) and message.chat.type=='private' and message.chat.id==owner:
-        result=await execute_no_show(current,Altegio(location_id=location),store)
+        result=await execute_no_show(current,Altegio(location_id=location),store,
+                                     before_write=lambda:not day_blocker(owner,current.dt.date()))
         await message.answer(f'Филиал: {short_title(location)}\n{current.client_name}, {current.dt:%d.%m.%Y %H:%M}\n{result}')
         if result.startswith('✅'):
             store.clear_selected_appointment(owner,message.chat.id)
@@ -356,8 +374,11 @@ async def on_appointment(c: CallbackQuery):
                 elif action == "miss":
                     await offer_no_show(c.message, owner, location, expected)
                 elif action == "absok":
+                    if await wait_for_previous_day(c.message, owner, expected.dt.date()):
+                        return
                     await c.message.edit_reply_markup(reply_markup=None)
-                    result = await execute_no_show(expected, Altegio(location_id=location), store)
+                    result = await execute_no_show(expected, Altegio(location_id=location), store,
+                                                   before_write=lambda:not day_blocker(owner,expected.dt.date()))
                     await c.message.answer(f"Филиал: {short_title(location)}\n{expected.client_name}, {expected.dt:%d.%m.%Y %H:%M}\n\n{result}")
                     if result.startswith("✅"):
                         store.clear_selected_appointment(owner, chat)
@@ -385,6 +406,14 @@ async def automatic_mode(m: Message):
         return
     state='включено' if auto_closer.enabled(m.from_user.id) else 'выключено'
     await m.answer(f'Автозакрытие {state}.\n/auto on — включить\n/auto off — приостановить\nИстория отчётов и ответы сохраняются. Дневной итог придёт после сверки всех отчётов и записей.',reply_markup=MAIN_MENU)
+
+
+@dp.message(Command('restore_inbox'))
+async def restore_inbox(m:Message):
+    if not allowed(m.from_user) or not auto_closer or m.chat.type!='private' or m.chat.id!=m.from_user.id:
+        return
+    auto_closer.queue.restore_inbox(m.from_user.id)
+    await m.answer('Архив входящих восстановлен. Оплаты и выполненные визиты повторно не проводятся.',reply_markup=MAIN_MENU)
 
 
 register_watch(dp,lambda:store,lambda user:allowed(user) and user.id==WATCH_OWNER,LOCATIONS,short_title,locks,local_day,LOCAL_TZ,
@@ -457,6 +486,11 @@ async def handle_report(m: Message):
         return
     try:
         messages = report_messages(m.text, history)
+        # Human date hints are resolved locally before spending tokens.
+        target_day=AutoQueue.report_day(m.text, appointment.dt.date() if appointment else today, history)
+        if await wait_for_previous_day(m,m.from_user.id,target_day):
+            store.save_draft(m.from_user.id,m.chat.id,location_id,messages,today)
+            return
         # Имя из предыдущей карточки не должно попадать в новый отчёт через ИИ.
         # Недостающие данные текущей записи подставляются кодом после поиска.
         memories = memory_context(store, m.from_user.id, location_id, m.text, history)
@@ -482,6 +516,9 @@ async def handle_report(m: Message):
                           skip_next=bool(appointment and appointment.client_id == 0))
         if appointment:
             plan.appointment_id, plan.client_id = appointment.id, appointment.client_id
+        if await wait_for_previous_day(m,m.from_user.id,plan.visit_date):
+            store.save_draft(m.from_user.id,m.chat.id,location_id,messages,today)
+            return
     except ReportInputError as exc:
         await m.answer(str(exc), reply_markup=MAIN_MENU)
         return
@@ -573,8 +610,11 @@ async def on_button(c: CallbackQuery):
         if plan.location_id not in LOCATIONS or plan.location_id != selected:
             await c.message.answer("Филиал изменился или старый план не привязан к филиалу. Пришлите отчёт заново. Ничего не выполнено.")
             return
+        if await wait_for_previous_day(c.message,c.from_user.id,plan.visit_date):
+            return
         await c.message.answer("Выполняю подтверждённый план…")
-        result = await execute(plan, Altegio(location_id=plan.location_id), store)
+        result = await execute(plan, Altegio(location_id=plan.location_id), store,
+                               before_write=lambda:not day_blocker(c.from_user.id,plan.visit_date))
         await reply_chunks(c.message, f"Филиал: {short_title(plan.location_id)}\n{plan.client}, {plan.time}\n{result}")
 
 

@@ -62,3 +62,16 @@ class ParserReviewTests(unittest.IsolatedAsyncioTestCase):
         self.parser.assert_not_awaited()
         await self.cache(text,owner=1,location=2,memories=[dict(memory,rule='Другая трактовка пользователя')])
         self.parser.assert_awaited_once()
+
+    async def test_transport_compression_reuses_old_canonical_reviews_with_same_scope_and_expiry(self):
+        import json,time
+        legacy=self.cache.key('Проверенный отчёт',1,2,version=self.cache.legacy_version)
+        created=time.time()-100
+        with self.db:self.db.execute('INSERT INTO parser_reviews VALUES(?,?,?,?,0)',(legacy,json.dumps(self.result),'Original reviewer',created))
+        result=await self.cache('Проверенный отчёт',owner=1,location=2)
+        self.assertEqual(result,self.result)
+        self.parser.assert_not_awaited()
+        key=self.cache.key('Проверенный отчёт',1,2)
+        self.assertEqual(self.db.execute('SELECT reviewer,created FROM parser_reviews WHERE key=?',(key,)).fetchone(),('Original reviewer',created))
+        await self.cache('Проверенный отчёт',owner=1,location=3)
+        self.parser.assert_awaited_once()

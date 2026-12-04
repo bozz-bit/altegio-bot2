@@ -6,6 +6,7 @@ import re
 from pydantic import ValidationError
 
 from schemas import Report
+from booking_policy import skip_reason,booking_only_question
 
 PROMO_MIN_PLEDGE = 200_000
 QUESTION_LANGUAGE_FALLBACK = "Не удалось однозначно разобрать часть отчёта. Уточните смысл сумм и условия оплаты текущего визита."
@@ -80,8 +81,8 @@ def next_datetime(nv: dict, today: date) -> datetime:
 
 def build_plan(p: dict, today: date, location_id: int = 785553, *, skip_next=False) -> Plan:
     plan = Plan("", "", today, location_id=location_id)
-    if skip_next:
-        plan.skip_next_reason = "unlinked_client"
+    plan.skip_next_reason=skip_reason(location_id,guest=skip_next)
+    skip_next=bool(plan.skip_next_reason)
     if type(location_id) is not int or location_id <= 0:
         plan.questions.append("Выберите филиал перед обработкой отчёта.")
         return plan
@@ -98,7 +99,7 @@ def build_plan(p: dict, today: date, location_id: int = 785553, *, skip_next=Fal
     plan.reported_debt, plan.reported_prepayment = r.debt, r.prepayment_left
     plan.time = norm_time(r.time) if r.time else ""
     q = plan.questions
-    q.extend(russian_questions(r.questions))
+    q.extend(russian_questions([question for question in r.questions if not (skip_next and booking_only_question(question))]))
     if not plan.client:
         q.append("Укажите имя клиента.")
     if not plan.time:
@@ -124,7 +125,7 @@ def build_plan(p: dict, today: date, location_id: int = 785553, *, skip_next=Fal
     if r.membership_topup:
         return topup_plan(plan, r, today, skip_next=skip_next)
     if r.membership_purchase:
-        return purchase_plan(plan, r, today)
+        return purchase_plan(plan, r, today,skip_next=skip_next)
     paid_new = sum(x.amount for x in r.payments)
     cost = sum(s.price for s in r.main_services)
     if r.membership_visit:
@@ -153,7 +154,7 @@ def build_plan(p: dict, today: date, location_id: int = 785553, *, skip_next=Fal
             q.append(f"Для акции залог должен быть от {money(PROMO_MIN_PLEDGE)}. Как оформить этот визит?")
         if len(r.main_services) != 1 or cost == 0:
             q.append("Уточните одну акционную услугу и её ненулевую цену.")
-    if r.pledge and not r.next_service:
+    if r.pledge and not r.next_service and not skip_next:
         q.append("Какой комплекс ЛЭ поставить в следующую запись? Например, «1/3» — «ЛЭ Комплекс 1».")
     nv = None
     if skip_next:
@@ -228,7 +229,7 @@ def topup_plan(plan, r, today, *, skip_next=False):
     # Reuse the standard booking/comment/date checks without treating a top-up as service revenue.
     base = r.model_dump()
     base.update(membership_topup=False,membership_purchase=False,payments=[],total=None)
-    normal = build_plan(base,today,plan.location_id,skip_next=skip_next)
+    normal = build_plan(base,today,plan.location_id,skip_next=plan.skip_next_reason=='unlinked_client')
     if normal.questions:
         return normal
     normal.membership_topup = {'title':r.membership_type_name,'total':r.membership_total_visits,
@@ -239,7 +240,7 @@ def topup_plan(plan, r, today, *, skip_next=False):
     return normal
 
 
-def purchase_plan(plan, report, today):
+def purchase_plan(plan, report, today,*,skip_next=False):
     """Покупка и первый сеанс. Цены и сертификаты проверяет адаптер до подтверждения."""
     r, q = report, plan.questions
     if r.membership_session not in (None, 1):
@@ -251,7 +252,9 @@ def purchase_plan(plan, report, today):
     if r.total is not None and r.total != sum(p.amount for p in r.payments):
         q.append("«Итого» не совпадает с полученными сегодня наличными и переводом за абонемент.")
     nv = None
-    if not r.next_visit:
+    if skip_next:
+        pass
+    elif not r.next_visit:
         q.append("Не указана дата следующей записи.")
     else:
         try:
@@ -268,6 +271,9 @@ def purchase_plan(plan, report, today):
     if r.prepayment_left is not None:
         plan.membership_purchase["prepayment_left"] = r.prepayment_left
     plan.steps = [Step("mark_attended", "Текущий визит: «пришла», комментарий сохранить")]
+    if skip_next:
+        visit_checkout_steps(plan,'purchase')
+        return plan
     comment = "ост {balance}" + (f" долг {r.debt}" if r.debt else "")
     if r.prepayment_left:
         comment += f" пред {r.prepayment_left}"
@@ -281,7 +287,7 @@ def purchase_plan(plan, report, today):
 
 def visit_checkout_steps(plan,mode):
     """All new money is received on the current visit card."""
-    ending=plan.steps[-2:]
+    ending=[step for step in plan.steps if step.kind in ('mark_attended','create_next')]
     spec=plan.membership_purchase if mode=='purchase' else plan.membership_topup
     steps=[Step('add_visit_membership' if mode=='purchase' else 'add_visit_topup_certificates',
                 'Добавить абонемент в карточку текущего визита' if mode=='purchase' else 'Оформить сертификаты доплаты в карточке текущего визита'),

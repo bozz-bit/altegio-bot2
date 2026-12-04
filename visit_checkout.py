@@ -69,7 +69,8 @@ async def prepare(alt,appt,plan,*,preview):
         base=previous['base']
     else:
         from membership_topup import prepare_topup
-        legacy.steps=[Step('pay_membership_topup_account','',p) for p in plan.membership_topup['payments']]+[Step('pay_membership',''),*plan.steps[-2:]]
+        ending=[s for s in plan.steps if s.kind in ('mark_attended','create_next')]
+        legacy.steps=[Step('pay_membership_topup_account','',p) for p in plan.membership_topup['payments']]+[Step('pay_membership',''),*ending]
         prepared=await prepare_topup(alt,appt,legacy,preview=True)
         previous=alt._topup
         offer=previous['offer']
@@ -89,8 +90,11 @@ async def prepare(alt,appt,plan,*,preview):
         fail('Перед оплатой изменилась карточка визита, покупка, сертификат или касса. Ничего не проведено.')
     if preview:
         # Legacy preflight has computed the exact final comment using the verified debt.
-        plan.steps[-1].args['comment_template']=legacy.steps[-1].args['comment_template']
-        plan.steps[-1].text=legacy.steps[-1].text
+        next_step=next((s for s in plan.steps if s.kind=='create_next'),None)
+        if next_step:
+            legacy_next=next(s for s in legacy.steps if s.kind=='create_next')
+            next_step.args['comment_template']=legacy_next.args['comment_template']
+            next_step.text=legacy_next.text
         visit_checkout_steps(plan,mode)
     prepared.quote=quote
     prepared.summary=[f'Покупка и все денежные оплаты — в карточке визита {appt.dt:%d.%m.%Y %H:%M}.',*prepared.summary]

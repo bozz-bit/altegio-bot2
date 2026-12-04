@@ -72,6 +72,10 @@ def register_watch(dp,get_store,allowed,locations,short_title,locks,local_day,tz
             text,keyboard=pending_page(auto.queue,owner,page,blocked=blocked)
             state='включено' if auto.enabled(owner) else 'приостановлено'
             text=f'Автозакрытие {state}.\nЗакрыто: {counts.get("done",0)}. В работе: {sum(counts.get(s,0) for s in ("queued","reading","executing"))}.\n\n'+text
+            current=auto.queue.days.current(owner)
+            if current:text=f'Обрабатываем {datetime.fromisoformat(current):%d.%m.%Y} во всех филиалах. Следующие даты ждут.\n'+text
+            if counts.get('archived'):
+                text+=f'\nВ архиве незавершённых: {counts["archived"]}. Восстановить: /restore_inbox. Архив не закрывает визиты и не завершает дату.'
             new_count=get_store().db.execute("SELECT COUNT(*) FROM watch_reports WHERE owner=? AND state='queued'",(owner,)).fetchone()[0]
             if new_count:
                 keyboard.inline_keyboard.append([Button(text=f'Новые отчёты: {new_count}',callback_data='watch:new')])

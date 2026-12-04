@@ -184,7 +184,9 @@ class VisitClosing:
         integer(current.client_id)
         integer(current.visit_id)
         guest = current.client_id == 0
-        if guest != (plan.skip_next_reason == 'unlinked_client'):
+        from booking_policy import skip_reason
+        reason=skip_reason(self.location_id,guest=guest)
+        if plan.skip_next_reason!=reason or (reason and 'create_next' in kinds):
             fail("Порядок закрытия не совпадает с наличием карточки клиента. Подготовьте отчёт заново.")
         if guest and (any(k in ('pay_membership', 'pay_deposit') for k in kinds) or plan.membership_purchase
                       or plan.reported_debt or plan.reported_prepayment):
@@ -281,19 +283,20 @@ class VisitClosing:
             summary.append(f"Долг по выбранному абонементу проверен: {finance['debt']}.")
         if finance and finance["prepayment"] is not None:
             summary.append(f"Остаток сертификатов проверен: {finance['prepayment']}.")
-        if guest:
-            missing_phone = not guest_client(raw).get('phone')
+        if reason:
+            missing_phone = guest and not guest_client(raw).get('phone')
+            if not guest:summary.append('По правилу филиала следующая запись не создаётся.')
             if missing_phone:
                 summary.append('Номер телефона не указан. После закрытия бот отдельно сообщит об этом.')
             quote = {"version": 2, "location": self.location_id, "appointment": current.id, "document": document_id,
                      "source": source_fingerprint(raw), "state": state_fingerprint(sale), "due": amount_due,
                      "payments": [{k: v for k, v in p.items() if k != "number"} for p in payments],
-                     "financial_context": None, "next": None,
-                     "skip_next_reason": "unlinked_client", "missing_phone": missing_phone}
+                     "financial_context": finance, "next": None,
+                     "skip_next_reason": reason, "missing_phone": missing_phone}
             if not preview and quote != plan.execution_quote:
                 fail("После подготовки изменились визит, данные клиента или касса. Подготовьте отчёт заново; оплата не выполнена.")
             prepared = Prepared(current.team_member_id, None, None, quote=quote, summary=summary)
-            self._closing = {"appointment": current, "source": quote["source"], "sale": sale, "guest": True,
+            self._closing = {"appointment": current, "source": quote["source"], "sale": sale, "guest": guest,
                              "document": document_id, "payments": payments, "next_index": 0, "prepared": prepared}
             return prepared
         next_args = plan.steps[-1].args
@@ -512,6 +515,9 @@ class VisitClosing:
         await self._unchanged()
 
     async def create_appointment(self, appt, team_member_id, service, dt, comment, status="waiting"):
+        from booking_policy import NO_NEXT_LOCATIONS
+        if self.location_id in NO_NEXT_LOCATIONS:
+            fail('По правилу этого филиала следующая запись не создаётся.')
         context = self._context_for(appt)
         if context.get('guest'):
             fail('Для записи без карточки следующая запись не создаётся.')
