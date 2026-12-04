@@ -50,9 +50,9 @@ def item_debt(sale, item_id):
     return integer(balances[item_id]), linked_certificates
 
 
-async def financial_context(alt, raw, membership_id, reported_debt, reported_prepayment):
+async def financial_context(alt, raw, membership_id, reported_debt, reported_prepayment, *, read_prepayment=False, certificate_ids=None):
     result = {"debt": 0, "prepayment": None, "membership": membership_id, "reported_debt": reported_debt}
-    if membership_id is None and reported_debt is None and reported_prepayment is None:
+    if membership_id is None and reported_debt is None and reported_prepayment is None and not read_prepayment:
         return result
     loyalty = await client_loyalty(alt, (raw.get("client") or {}).get("id"))
     memberships = loyalty["abonements"]
@@ -83,18 +83,22 @@ async def financial_context(alt, raw, membership_id, reported_debt, reported_pre
         fail(f"Долг в отчёте {reported_debt}, а по выбранному абонементу в Altegio {result['debt']}. Уточните сумму; ничего не списано.")
     if result["debt"] and reported_debt is None:
         fail(f"По выбранному абонементу в Altegio долг {result['debt']}. Укажите долг в отчёте для сверки.")
-    if reported_prepayment is not None:
+    if reported_prepayment is not None or read_prepayment:
         certificates = loyalty["certificates"]
         positive = [card for card in certificates if amount(card.get("balance")) > 0]
-        if len(memberships) > 1:
+        if certificate_ids is not None:
+            positive=[card for card in positive if card.get('id') in certificate_ids]
+            result['certificate_ids']=sorted(certificate_ids)
+        elif len(memberships) > 1:
             if membership_id is None or not linked_certificates:
-                fail("У клиента несколько абонементов, а сертификат нельзя связать с выбранным. Уточните сертификат; общий остаток не использую.")
+                if not read_prepayment or reported_prepayment:
+                    fail("У клиента несколько абонементов, а сертификат нельзя связать с выбранным. Уточните сертификат; общий остаток не использую.")
             positive = [card for card in positive if card.get("id") in linked_certificates]
         now = datetime.now(ZoneInfo(os.getenv("BUSINESS_TIMEZONE", "Asia/Qyzylorda"))).replace(tzinfo=None)
         if any(card.get("expiration_date") and datetime.fromisoformat(card["expiration_date"]).replace(tzinfo=None) <= now for card in positive):
             fail("Среди остатков есть просроченный сертификат. Проверьте предоплату вручную.")
         balance = integer(sum((amount(card["balance"]) for card in positive), Decimal(0)))
-        if balance != reported_prepayment:
+        if reported_prepayment is not None and balance != reported_prepayment:
             fail(f"Предоплата в отчёте {reported_prepayment}, а проверенный остаток сертификатов в Altegio {balance}. Уточните сумму; ничего не списано.")
         result.update(prepayment=balance, certificates=sorted([{"id": integer(card["id"], positive=True), "balance": format(amount(card["balance"]).normalize(), "f")} for card in positive], key=lambda card: card["id"]))
     return result

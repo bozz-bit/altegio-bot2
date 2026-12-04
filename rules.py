@@ -219,10 +219,8 @@ def topup_plan(plan, r, today, *, skip_next=False):
     if r.total is not None and r.total != paid:
         q.append(f'«Итого» {money(r.total)}, а сегодняшняя доплата наличными и переводом = {money(paid)}.')
     if r.debt_before is not None:
-        after = r.debt_before-paid
-        if after<0:
-            q.append(f'Доплата {money(paid)} превышает долг до оплаты {money(r.debt_before)} на {money(-after)}. Уточните суммы.')
-        elif r.debt is not None and after != r.debt:
+        after = max(0,r.debt_before-paid)
+        if r.debt is not None and after != r.debt:
             q.append(f'Долг до оплаты {money(r.debt_before)} − доплата {money(paid)} = {money(after)}, а в отчёте остаток {money(r.debt)}.')
     if q:
         return plan

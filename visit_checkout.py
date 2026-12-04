@@ -71,7 +71,7 @@ async def prepare(alt,appt,plan,*,preview):
         from membership_topup import prepare_topup
         ending=[s for s in plan.steps if s.kind in ('mark_attended','create_next')]
         legacy.steps=[Step('pay_membership_topup_account','',p) for p in plan.membership_topup['payments']]+[Step('pay_membership',''),*ending]
-        prepared=await prepare_topup(alt,appt,legacy,preview=True)
+        prepared=await prepare_topup(alt,appt,legacy,preview=True,via_visit=True)
         previous=alt._topup
         offer=previous['offer']
         products=await bridge_products(alt,sum(p['amount'] for p in offer['payments']),appt.team_member_id)
@@ -85,7 +85,7 @@ async def prepare(alt,appt,plan,*,preview):
         options=[p for p in base['sale']['payment_methods'] if p.get('slug')=='account' and p.get('is_applicable') is True and (p.get('account') or {}).get('is_cash') is cash]
         if len(options)!=1:fail('В карточке текущего визита не найдена единственная касса для оплаты.')
         account_payments.append({'method':{'slug':'account','account_id':integer(options[0].get('account_id'),positive=True)},'cash':cash,'amount':payment['amount']})
-    quote=dict(prepared.quote,version=6,visit_checkout={'mode':mode,'record':digest(record),'products':products,'payments':account_payments})
+    quote=dict(prepared.quote,version=7,visit_checkout={'mode':mode,'record':digest(record),'products':products,'payments':account_payments})
     if not preview and quote!=plan.execution_quote:
         fail('Перед оплатой изменилась карточка визита, покупка, сертификат или касса. Ничего не проведено.')
     if preview:
@@ -285,15 +285,22 @@ async def apply_topup(alt,appt):
     if ctx['mode']!='topup' or not ctx['redeemed'] or ctx['paid']!=len(ctx['accounts']) or ctx['bridge_applied'] or due(ctx['sale'])!=0:
         fail('Доплата в текущем визите ещё не оплачена или уже зачтена.')
     offer=ctx['offer']
+    applied=0;balances=[]
     for card in ctx['cards']:
         current=await check_card(alt,appt,card['id'],card['amount'])
         if not certificate_valid(current):fail('Сертификат доплаты не активен.')
         # Only the old selected membership item may remain unpaid in that document.
         old=await alt._sale(offer['document'])
         if item_debt(old,offer['item'])[0]!=due(old):fail('Изменилось распределение долга старого абонемента.')
-        await payment(alt,ctx,offer['document'],{'method':{'slug':'loyalty_certificate','loyalty_certificate_id':card['id']},'amount':card['amount'],'number':card['number']},{offer['item']},old_sale=True)
-        await check_card(alt,appt,card['id'],0)
+        amount=min(card['amount'],due(old))
+        if amount:
+            await payment(alt,ctx,offer['document'],{'method':{'slug':'loyalty_certificate','loyalty_certificate_id':card['id']},'amount':amount,'number':card['number']},{offer['item']},old_sale=True)
+        await check_card(alt,appt,card['id'],card['amount']-amount)
+        balances.append({'id':card['id'],'balance':card['amount']-amount})
+        applied+=amount
     if item_debt(ctx['old_sale'],offer['item'])[0]!=offer['debt']:fail('После доплаты долг не совпал с проверенным отчётом.')
+    if sum(c['amount'] for c in ctx['cards'])-applied!=offer.get('excess',0):fail('Остаток переплаты на сертификатах не совпал с планом.')
+    alt.last_result={**(alt.last_result or {}),'certificate_balances':balances,'debt_after':offer['debt'],'excess':offer.get('excess',0)}
     ctx['bridge_applied']=True
 
 
@@ -308,7 +315,13 @@ async def finish(alt,appt):
     selected=[m for m in current_members if m['id']==ctx['member']]
     if len(selected)!=1 or integer(selected[0].get('united_balance',selected[0].get('united_balance_services_count')))!=ctx['balance_before']-1:
         fail('После оплаты не подтверждён итоговый остаток выбранного абонемента.')
-    finance=await financial_context(alt,await alt._raw_record(appt.id),ctx['member'],ctx['offer']['debt'],ctx['plan'].reported_prepayment)
+    extra={}
+    prepayment=ctx['plan'].reported_prepayment
+    if ctx['mode']=='topup' and ctx['offer'].get('excess'):
+        prepayment=ctx['offer']['prepayment_after']
+        ids={c['id'] for c in ctx['cards']}|{c['id'] for c in ctx['offer']['financial_before'].get('certificates',[])}
+        extra['certificate_ids']=ids
+    finance=await financial_context(alt,await alt._raw_record(appt.id),ctx['member'],ctx['offer']['debt'],prepayment,**extra)
     ctx['prepared'].quote=dict(ctx['prepared'].quote,financial_context=finance)
     ctx['base']['prepared']=ctx['prepared']
     ctx['base']['payments']=[]

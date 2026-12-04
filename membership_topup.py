@@ -50,7 +50,7 @@ async def snapshot(alt, appt, membership_id, item_id, document_id):
     return selected[0],tx,sale,debt
 
 
-async def prepare_topup(alt, appt, plan, *, preview):
+async def prepare_topup(alt, appt, plan, *, preview, via_visit=False):
     alt._topup=None
     spec=plan.membership_topup
     if not appt.client_id or plan.skip_next_reason not in (None,'location_policy') or plan.membership_purchase:
@@ -95,12 +95,13 @@ async def prepare_topup(alt, appt, plan, *, preview):
     if integer(member.get('united_balance',member.get('united_balance_services_count')))!=before:
         fail('Остаток сеансов в лояльности не совпал с доступным способом оплаты визита.')
     paid=sum(integer(p['amount'],positive=True) for p in spec['payments'])
-    after=debt-paid
+    excess=max(0,paid-debt)
+    after=max(0,debt-paid)
     errors=[]
     if spec['debt_before'] is not None and spec['debt_before']!=debt:
         errors.append(f'Долг до доплаты в отчёте {spec["debt_before"]}, а по выбранному абонементу Altegio {debt}.')
-    if after<0:
-        errors.append(f'Доплата {paid} превышает долг Altegio {debt} на {-after}.')
+    if excess and not via_visit:
+        errors.append('Переплата проводится только сертификатами в карточке текущего визита.')
     elif spec['debt'] is not None and spec['debt']!=after:
         errors.append(f'После доплаты {paid} долг Altegio составит {after}, а в отчёте указан {spec["debt"]}.')
     if spec['session'] is not None and spec['session']!=total-before+1:
@@ -112,6 +113,9 @@ async def prepare_topup(alt, appt, plan, *, preview):
     payments=[]
     for requested in spec['payments']:
         cash=requested['method']=='cash'
+        if via_visit:
+            payments.append({'cash':cash,'amount':requested['amount']})
+            continue
         choices=[p for p in sale['payment_methods'] if p.get('slug')=='account' and p.get('is_applicable') is True
                  and (p.get('account') or {}).get('is_cash') is cash]
         if len(choices)!=1:
@@ -122,19 +126,25 @@ async def prepare_topup(alt, appt, plan, *, preview):
             fail('Касса не разрешает указанную частичную доплату.')
         payments.append({'method':{'slug':'account','account_id':integer(option.get('account_id'),positive=True)},
                          'cash':cash,'amount':requested['amount']})
-    finance=await financial_context(alt,await alt._raw_record(appt.id),mid,debt,plan.reported_prepayment)
+    finance=await financial_context(alt,await alt._raw_record(appt.id),mid,debt,
+                                    None if excess else plan.reported_prepayment,read_prepayment=bool(excess))
+    prepayment_after=(finance['prepayment'] or 0)+excess
+    if excess and plan.reported_prepayment is not None and plan.reported_prepayment!=prepayment_after:
+        fail(f'После погашения долга останется предоплата {prepayment_after}, а в отчёте {plan.reported_prepayment}. Деньги не проведены.')
     if finance['purchase_document']!=document or finance['purchase_item']!=item or finance['debt']!=debt:
         fail('Покупка изменилась во время проверки доплаты.')
     offer={'membership':mid,'title':(member.get('type') or {}).get('title'),
            'before':before,'total':total,'document':document,'item':item,
            'debt_before':debt,'debt':after,'payments':payments,'state':state_fingerprint(sale),
            'member':member_stamp(member),'transaction':transaction_stamp(tx),'financial_before':finance}
+    if excess:offer.update(excess=excess,prepayment_after=prepayment_after)
     quote=dict(prepared.quote,version=4,topup=offer)
     if not preview and quote!=plan.execution_quote:
         fail('Перед доплатой изменились долг, абонемент, касса, текущий визит или следующее окно. Деньги не проведены.')
     comment='ост {balance}'+(f' долг {after}' if after else '')
-    if plan.reported_prepayment:
-        comment+=f' пред {plan.reported_prepayment}'
+    prepayment=prepayment_after if excess else plan.reported_prepayment
+    if prepayment:
+        comment+=f' пред {prepayment}'
     next_step=next((s for s in plan.steps if s.kind=='create_next'),None)
     if next_step and preview:
         next_step.args['comment_template']=comment
@@ -145,6 +155,7 @@ async def prepare_topup(alt, appt, plan, *, preview):
     prepared.summary=[f'Доплата к существующему абонементу: {offer["title"]}.',
                       f'Долг до оплаты {debt}; доплата {paid}; долг после оплаты {after}.',
                       f'После сеанса: ост {before-1}/{total}.',*prepared.summary]
+    if excess:prepared.summary.append(f'Переплата {excess} останется на сертификатах; предоплата после визита {prepayment_after}.')
     alt._topup={'plan':plan,'appt':appt,'base':base,'prepared':prepared,'offer':offer,'sale':sale,'paid':0}
     return prepared
 

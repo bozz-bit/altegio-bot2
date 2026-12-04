@@ -156,6 +156,9 @@ async def execute_prepared_steps(plan, alt, store, appt, prepared, *, start_numb
                 store.result(alt.location_id, appt.id, number, alt.last_result)
             done.append("✅ " + text)
         store.finish(alt.location_id, appt.id, "done")
+        topup=(prepared.quote or {}).get('topup') or {}
+        if topup.get('excess'):
+            done.append(f'ℹ️ Переплата {topup["excess"]} сохранена на сертификатах. Предоплата клиента: {topup["prepayment_after"]}.')
         if plan.skip_next_reason == 'unlinked_client':
             if (prepared.quote or {}).get('missing_phone'):
                 done.append('ℹ️ Номер телефона не указан. Следующая запись не создавалась.')

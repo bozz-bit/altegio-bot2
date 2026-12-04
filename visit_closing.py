@@ -528,7 +528,8 @@ class VisitClosing:
         if finance and (finance.get("membership") is not None or finance.get("prepayment") is not None):
             from financial_context import financial_context
             latest = await financial_context(self, await self._raw_record(appt.id), finance.get("membership"),
-                                              finance.get("reported_debt"), finance.get("prepayment"))
+                                              finance.get("reported_debt"), finance.get("prepayment"),
+                                              certificate_ids=finance.get('certificate_ids'))
             fields = ("membership", "debt", "prepayment", "purchase_document", "purchase_item", "certificates")
             if any(latest.get(field) != finance.get(field) for field in fields):
                 fail("Перед следующей записью изменились долг или сертификат. Проверьте выполненные шаги; повторное списание запрещено.")

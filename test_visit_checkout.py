@@ -63,6 +63,11 @@ class VisitCheckoutTests(unittest.IsolatedAsyncioTestCase):
 
     async def request(self,method,path,**kw):
         if method=='GET':
+            if path.endswith('/client/20/loyalty') and self.mode=='multi_member':
+                result=await self.f.request(method,path,**kw)
+                other=copy.deepcopy(result['data']['abonements'][0]);other['id']=81
+                result['data']['abonements'].append(other)
+                return result
             if path.endswith('/attendances/record_10/appointments'):
                 return self.payload()
             if path.endswith('/sale/60'):
@@ -83,9 +88,11 @@ class VisitCheckoutTests(unittest.IsolatedAsyncioTestCase):
                 return {'data':{'code':'private-'+path.rsplit('/',1)[1]}}
             if path.endswith('/gift_card_types/search'):
                 return {'data':[{'id':501,'title':'100','balance':100000,'is_multi':True,'item_type_id':0,'expiration_type_id':0},
+                                {'id':503,'title':'507','balance':507000,'is_multi':True,'item_type_id':0,'expiration_type_id':0},
                                 {'id':502,'title':'200','balance':200000,'is_multi':True,'item_type_id':0,'expiration_type_id':0}]}
             if path.endswith('/products'):
                 return {'data':[self.f.product,{'good_id':410,'unit_id':1,'cost':100000,'loyalty_certificate_type_id':501},
+                                {'good_id':430,'unit_id':1,'cost':507000,'loyalty_certificate_type_id':503},
                                 {'good_id':420,'unit_id':1,'cost':200000,'loyalty_certificate_type_id':502}]}
             if '/goods_transactions/' in path:
                 identity=int(path.rsplit('/',1)[1])
@@ -117,7 +124,7 @@ class VisitCheckoutTests(unittest.IsolatedAsyncioTestCase):
                     self.current.member.update(goods_transaction_id=item,united_balance=9,number=line['number'])
                 else:
                     self.f.cards.append({'id':item+100,'goods_transaction_id':item,'number':line['number'],'balance':amount,
-                                         'status':{'id':2,'slug':'active'},'type':{'id':501 if product==410 else 502,'item_type_id':0,'is_multi':True}})
+                                         'status':{'id':2,'slug':'active'},'type':{'id':{410:501,420:502,430:503}[product],'item_type_id':0,'is_multi':True}})
             if self.mode=='add_timeout':raise TimeoutError()
             return self.payload()
         if method=='POST' and path.endswith('/payment'):
@@ -163,7 +170,7 @@ class VisitCheckoutTests(unittest.IsolatedAsyncioTestCase):
             raise AssertionError('Standalone inventory sale must not be used')
         return await self.f.request(method,path,**kw)
 
-    async def prepared(self,topup=False):
+    async def prepared(self,topup=False,**updates):
         report=legacy.report()
         if topup:
             self.f.sold=True
@@ -175,12 +182,59 @@ class VisitCheckoutTests(unittest.IsolatedAsyncioTestCase):
                     'type_id':9,'loyalty_abonement':{'id':80,'is_united_balance':True,'united_balance':3}}]
             report.update(membership_purchase=False,membership_topup=True,membership_session=7,membership_price=700000,
                           debt_before=600000,debt=300000,payments=[{'method':'cash','amount':100000},{'method':'transfer','amount':200000}])
+            if 'debt_before' in updates:
+                self.f.remaining=updates['debt_before']
+                self.f.sale['state']['payment_transactions'][0]['amount']=700000-updates['debt_before']
+        report.update(updates)
         plan=build_plan(report,date(2026,12,4),LOCATION)
         self.assertFalse(plan.questions,plan.questions)
         plan.appointment_id,plan.client_id=10,20
         await prepare_plan(plan,self.alt)
         self.assertFalse(self.current.posts)
         return plan
+
+    async def test_overpayment_507000_pays_506700_and_keeps_300_on_certificate(self):
+        self.f.cards[0]['balance']=0
+        plan=await self.prepared(topup=True,debt_before=506700,debt=0,
+                                 payments=[{'method':'transfer','amount':507000}],total=507000)
+        self.assertEqual(plan.execution_quote['topup']['excess'],300)
+        result=await execute(plan,self.alt,self.store)
+        self.assertNotIn('❌',result,result)
+        self.assertIn('Переплата 300',result)
+        self.assertEqual(self.f.remaining,0)
+        self.assertEqual(self.current.remaining,0)
+        self.assertEqual(sum(c['balance'] for c in self.f.cards),300)
+        self.assertEqual(self.current.created['comment'],'ост 2/9 пред 300')
+        self.assertEqual(sum(p['amount'] for p in self.current.sale['state']['payment_transactions']),507000)
+        self.assertEqual(sum(p['amount'] for p in self.f.sale['state']['loyalty_transactions']),506700)
+        count=len(self.current.posts)
+        await execute(plan,self.alt,self.store)
+        self.assertEqual(len(self.current.posts),count)
+
+    async def test_overpayment_with_split_cash_and_transfer_preserves_existing_prepayment(self):
+        plan=await self.prepared(topup=True,debt_before=299700,debt=0,
+                                 payments=[{'method':'cash','amount':100000},{'method':'transfer','amount':200000}],
+                                 prepayment_left=100300,total=300000)
+        result=await execute(plan,self.alt,self.store)
+        self.assertNotIn('❌',result,result)
+        self.assertEqual(self.current.created['comment'],'ост 2/9 пред 100300')
+        self.assertEqual(sum(c['balance'] for c in self.f.cards),100300)
+
+    async def test_overpayment_still_rejects_wrong_reported_debt_and_prepayment_before_writes(self):
+        for updates in ({'debt':1},{'debt':0,'prepayment_left':999}):
+            with self.subTest(updates=updates),self.assertRaises((AltegioError,AssertionError)):
+                await self.prepared(topup=True,debt_before=506700,payments=[{'method':'transfer','amount':507000}],**updates)
+            self.assertFalse(self.current.posts)
+
+    async def test_multiple_memberships_keep_unspent_cards_and_exclude_unrelated_balance(self):
+        self.mode='multi_member'
+        plan=await self.prepared(topup=True,debt_before=50000,debt=0,prepayment_left=250000,
+                                 payments=[{'method':'transfer','amount':300000}],total=300000)
+        result=await execute(plan,self.alt,self.store)
+        self.assertNotIn('❌',result,result)
+        self.assertEqual(self.current.created['comment'],'ост 2/9 пред 250000')
+        self.assertEqual(self.f.cards[0]['balance'],100000)
+        self.assertEqual(sorted(c['balance'] for c in self.f.cards[1:]),[100000,150000])
 
     async def test_new_membership_and_all_payments_are_on_the_current_visit(self):
         plan=await self.prepared()
