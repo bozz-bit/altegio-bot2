@@ -26,9 +26,10 @@ def client_label(case):
     lines = [line.strip() for line in case_source(case).splitlines() if line.strip()]
     def name_of(value):
         value=re.sub(r'^(?:[01]?\d|2[0-3])[:.][0-5]\d\s*','',value.strip())
+        value=re.sub(r'\s*\([^)]*\)\s*$','',value)
         value=re.split(r'\bпо\s+(?:аб|акци)',value,maxsplit=1,flags=re.I)[0]
         value=re.split(r'[,;:\d]',value,maxsplit=1)[0].strip(' .-—')
-        if re.match(r'^(?:по|визит|оплат|время|дата|след|абонемент|аб\b|долг|остаток|предоплат|мастер|зон|комплекс|вся|полност|бритва|комментар|налич|перевод|способ)',value,re.I):return None
+        if re.match(r'^(?:по|визит|оплат|время|дата|след|абонемент|аб\b|долг|остаток|предоплат|мастер|зон|комплекс|вся|полност|бритва|комментар|налич|перевод|способ|итог)',value,re.I):return None
         return value if re.fullmatch(r'[^\W\d_]+(?:[- ][^\W\d_]+){0,2}',value,re.U) else None
     for line in lines:
         explicit=re.match(r'^(?:Имя(?:\s+клиента)?|Клиент)\b\s*[:.\-—]*\s*(.+)',line,re.I)
