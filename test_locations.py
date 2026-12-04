@@ -20,7 +20,7 @@ from test_executor import FakeAltegio
 from test_rules import SYMBAT, TODAY
 
 OWNER, CHAT = 12345, 12345
-FIRST, SECOND = 785553, 1265436
+FIRST, SECOND = 1309808, 783399
 
 
 def message():
@@ -130,7 +130,7 @@ class LocationTests(unittest.IsolatedAsyncioTestCase):
             await bot.handle_report(message())
         row = self.store.db.execute("SELECT body FROM plans").fetchone()
         self.assertEqual(json.loads(row[0])["location_id"], SECOND)
-        self.assertIn("Массаж", Message.answer.call_args.args[0])
+        self.assertIn(bot.short_title(SECOND), Message.answer.call_args.args[0])
 
     async def test_confirm_uses_plan_location_for_adapter(self):
         self.store.set_location(OWNER, CHAT, SECOND)
@@ -165,7 +165,7 @@ class LocationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.store.begin_execution(SECOND, 10))
 
     async def test_adapter_and_rules_reject_invalid_location(self):
-        for value in (0, -1, True, "785553"):
+        for value in (0, -1, True, "1309808"):
             with self.subTest(value=value):
                 with self.assertRaises(ValueError):
                     Altegio(location_id=value)

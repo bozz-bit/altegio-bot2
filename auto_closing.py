@@ -171,6 +171,8 @@ class AutoQueue:
                 self.db.execute("UPDATE watch_reports SET state='auto' WHERE id=? AND state='queued'", (key,))
 
     def active_scope(self, case):
+        if case['location'] not in LOCATIONS:
+            return False
         if case['watch_id'] is None:
             return True
         row=self.db.execute('''SELECT r.group_id FROM watch_reports r JOIN watch_groups g ON g.group_id=r.group_id

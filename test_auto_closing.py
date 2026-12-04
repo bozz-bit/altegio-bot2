@@ -76,6 +76,13 @@ class AutomaticClosingTests(unittest.IsolatedAsyncioTestCase):
         self.parser.assert_not_awaited()
         self.execute.assert_not_awaited()
 
+    async def test_location_missing_from_catalog_cannot_resume_a_stale_private_case(self):
+        key=self.engine.queue.add('retired',OWNER,OWNER,999999,'Клиентка\nПо абонементу',TODAY)
+        await self.engine.process(self.engine.queue.case(key))
+        self.parser.assert_not_awaited()
+        self.execute.assert_not_awaited()
+        self.assertNotIn(key,[c['id'] for c in self.engine.queue.days.cases(OWNER)])
+
     async def test_ai_limit_persists_retry_without_questions_or_repeated_calls(self):
         key=self.add()
         self.parser.side_effect=AIUnavailable('Лимит',retry_after=300)

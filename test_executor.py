@@ -14,7 +14,7 @@ from test_rules import DURDONA, OYGUL, SYMBAT, TODAY
 
 class FakeAltegio(Altegio):
     def __init__(self, fail=None, waiting=False):
-        self.location_id = 785553
+        self.location_id = 1309808
         self.calls = []
         self.fail = fail
         self.waiting = waiting

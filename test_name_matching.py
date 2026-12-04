@@ -12,7 +12,7 @@ class NameMatchingTests(unittest.IsolatedAsyncioTestCase):
     async def match(self,rows,**changes):
         parsed=dict(SYMBAT,client='Гулхайо',**changes)
         with patch.object(Altegio,'list_confirmed_appointments',new=AsyncMock(return_value=rows)):
-            result=await match_report(parsed,Altegio(785553),TODAY)
+            result=await match_report(parsed,Altegio(1309808),TODAY)
         return result,parsed
 
     def row(self,**changes):
@@ -46,11 +46,11 @@ class NameMatchingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_single_letter_typo_with_exact_time_and_short_distinct_names(self):
         with patch.object(Altegio,'list_confirmed_appointments',new=AsyncMock(return_value=[replace(self.row(),client_name='Макпал')])):
-            found=await match_report(dict(SYMBAT,client='Макпад'),Altegio(785553),TODAY)
+            found=await match_report(dict(SYMBAT,client='Макпад'),Altegio(1309808),TODAY)
             self.assertEqual(found.client_name,'Макпал')
         with patch.object(Altegio,'list_confirmed_appointments',new=AsyncMock(return_value=[replace(self.row(),client_name='Алина')])):
             with self.assertRaises(AltegioError):
-                await match_report(dict(SYMBAT,client='Алия'),Altegio(785553),TODAY)
+                await match_report(dict(SYMBAT,client='Алия'),Altegio(1309808),TODAY)
 
     async def test_price_disagreement_is_preserved_for_financial_validation(self):
         row,parsed=await self.match([self.row()],main_services=[{'name':'Другая услуга','price':1}])
@@ -60,13 +60,13 @@ class NameMatchingTests(unittest.IsolatedAsyncioTestCase):
     async def test_kazakh_spelling_needs_the_same_corroboration(self):
         row=replace(self.row(),client_name='Нұргүл')
         with patch.object(Altegio,'list_confirmed_appointments',new=AsyncMock(return_value=[row])):
-            found=await match_report(dict(SYMBAT,client='Нургуль'),Altegio(785553),TODAY)
+            found=await match_report(dict(SYMBAT,client='Нургуль'),Altegio(1309808),TODAY)
             self.assertEqual(bind_report(dict(SYMBAT,client='Нургуль'),found)['client'],'Нұргүл')
             with self.assertRaises(AltegioError):
-                await match_report(dict(SYMBAT,client='Нургуль',time=None),Altegio(785553),TODAY)
+                await match_report(dict(SYMBAT,client='Нургуль',time=None),Altegio(1309808),TODAY)
 
     async def test_common_cyrillic_spelling_variants_need_matching_time(self):
         for written,actual in (('Ойша','Оиша'),('Гулхаë','Гулхайо')):
             with self.subTest(written=written),patch.object(Altegio,'list_confirmed_appointments',new=AsyncMock(return_value=[replace(self.row(),client_name=actual)])):
-                found=await match_report(dict(SYMBAT,client=written),Altegio(785553),TODAY)
+                found=await match_report(dict(SYMBAT,client=written),Altegio(1309808),TODAY)
                 self.assertEqual(bind_report(dict(SYMBAT,client=written),found)['client'],actual)

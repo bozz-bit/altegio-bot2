@@ -15,7 +15,7 @@ from visit_closing import VisitClosing
 
 
 BASE = "https://api.alteg.io/api/v1"
-LOCATION_ID = int(os.getenv("ALTEGIO_LOCATION_ID", "785553"))
+LOCATION_ID = int(os.getenv("ALTEGIO_LOCATION_ID", "1309808"))
 WAITING_LIST_ID = os.getenv("WAITING_LIST_TEAM_MEMBER_ID")
 
 

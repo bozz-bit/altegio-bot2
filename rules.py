@@ -79,7 +79,7 @@ def next_datetime(nv: dict, today: date) -> datetime:
     raise ValueError("Уточните дату следующего визита: она неверна или уже прошла.")
 
 
-def build_plan(p: dict, today: date, location_id: int = 785553, *, skip_next=False) -> Plan:
+def build_plan(p: dict, today: date, location_id: int = 1309808, *, skip_next=False) -> Plan:
     plan = Plan("", "", today, location_id=location_id)
     plan.skip_next_reason=skip_reason(location_id,guest=skip_next)
     skip_next=bool(plan.skip_next_reason)

@@ -6,6 +6,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from report_watch import report_candidate
+from locations import LOCATIONS
 
 
 class ProcessingDays:
@@ -22,6 +23,7 @@ class ProcessingDays:
         return [case for key, in ids if self.in_scope(case:=self.queue.case(key))]
 
     def in_scope(self,case):
+        if case['location'] not in LOCATIONS:return False
         if case['watch_id'] is None:return True
         row=self.db.execute('''SELECT r.group_id FROM watch_reports r JOIN watch_groups g ON g.group_id=r.group_id
            WHERE r.id=? AND r.owner=? AND r.location=? AND g.owner=r.owner AND g.location=r.location''',
@@ -34,7 +36,7 @@ class ProcessingDays:
           WHERE r.owner=? AND g.owner=r.owner AND g.location=r.location AND c.id IS NULL AND r.state<>'dismissed' ''',(owner,)).fetchall()
         result=set();tz=ZoneInfo(os.getenv('BUSINESS_TIMEZONE','Asia/Qyzylorda'))
         for group,location,body,stamp in rows:
-            if not self.queue.inbox.in_scope(owner,group,location) or not report_candidate(body):continue
+            if location not in LOCATIONS or not self.queue.inbox.in_scope(owner,group,location) or not report_candidate(body):continue
             source=datetime.fromisoformat(stamp).astimezone(tz).date()
             try:source=self.queue.report_day(body,source)
             except ValueError:pass  # An invalid report still blocks its receive day until clarified.

@@ -22,7 +22,7 @@ class BookingPolicyTests(unittest.TestCase):
                     self.assertFalse(p.questions,p.questions)
                     self.assertEqual(p.skip_next_reason,'location_policy')
                     self.assertEqual([s.kind for s in p.steps],['pay_membership','mark_attended'])
-        self.assertTrue(build_plan(dict(SYMBAT,next_visit=None),TODAY,785553).questions)
+        self.assertTrue(build_plan(dict(SYMBAT,next_visit=None),TODAY,1309808).questions)
 
     def test_booking_questions_are_irrelevant_but_financial_questions_remain(self):
         p=build_plan(dict(SYMBAT,next_visit=None,questions=['Укажите дату следующей записи.']),TODAY,931882)

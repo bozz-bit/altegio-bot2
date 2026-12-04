@@ -11,7 +11,7 @@ from altegio import Altegio, AltegioError
 from executor import execute_no_show
 from storage import Store
 
-LOCATION = 785553
+LOCATION = 1309808
 DAY = date(2020, 1, 2)
 
 
