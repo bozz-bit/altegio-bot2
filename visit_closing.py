@@ -238,6 +238,10 @@ class VisitClosing:
             elif step.kind == "pay_deposit":
                 options = [m for m in options if m.get("slug") == "deposit"]
                 label, key = "депозит", "deposit_id"
+                if not options:
+                    options=[m for m in sale['payment_methods'] if m.get('is_applicable') is True
+                             and m.get('slug')=='loyalty_certificate' and integer(m.get('applicable_amount'))>=step.args['amount']]
+                    label,key='сертификат предоплаты','loyalty_certificate_id'
             else:
                 options = [m for m in options if m.get("slug") == "loyalty_abonement" and m.get("applicable_count") == 1]
                 if plan.selected_membership_id is not None:
@@ -247,6 +251,17 @@ class VisitClosing:
                 fail(f"Не найден единственный подходящий способ оплаты: {label}. Нужен выбор кассы/абонемента вручную.")
             option = options[0]
             payment = {"kind": step.kind, "method": {"slug": option["slug"], key: integer(option.get(key), positive=True)}}
+            if step.kind=='pay_deposit' and option['slug']=='loyalty_certificate':
+                from loyalty_data import client_loyalty
+                from membership_purchase import certificate_valid
+                cards=(await client_loyalty(self,current.client_id))['certificates']
+                cards=[c for c in cards if c['id']==payment['method']['loyalty_certificate_id']]
+                if len(cards)!=1 or not certificate_valid(cards[0]) or integer(cards[0]['balance'])<step.args['amount']:
+                    fail('Не подтверждён активный сертификат предоплаты этого клиента.')
+                payment['certificate_before']=integer(cards[0]['balance'])
+                payment['number']=str(cards[0].get('number') or '')
+                if not payment['number']:fail('Не получен код сертификата предоплаты.')
+                summary.append(f'Предоплата {step.args["amount"]} будет списана с проверенного сертификата клиента.')
             if step.kind == "pay_account":
                 payment["cash"] = is_cash
             if step.kind == "pay_membership":
@@ -444,6 +459,18 @@ class VisitClosing:
         expected_kind = "cash" if payment.get("cash") else "transfer"
         if payment["kind"] != kind or (amount is not None and amount != payment["amount"]) or (method is not None and method != expected_kind):
             fail("Операция не совпадает с подготовленным планом.")
+        if kind=='pay_deposit' and payment['method']['slug']=='loyalty_certificate':
+            from visit_checkout import payment as post_payment,check_card
+            from membership_purchase import certificate_valid
+            card=await check_card(self,appt,payment['method']['loyalty_certificate_id'],payment['certificate_before'])
+            if not certificate_valid(card) or str(card.get('number') or '')!=payment['number']:
+                fail('Сертификат предоплаты изменился перед списанием.')
+            sale=await self._unchanged();ctx={'base':context,'sale':sale}
+            targets={i['id'] for i in sale['state']['items'] if i.get('service_id')}
+            await post_payment(self,ctx,context['document'],{'method':payment['method'],'amount':payment['amount'],'number':payment['number']},targets)
+            await check_card(self,appt,payment['method']['loyalty_certificate_id'],payment['certificate_before']-payment['amount'])
+            context['sale']=ctx['sale'];context['next_index']+=1
+            return None
         before = await self._unchanged()
         options = [m for m in before["payment_methods"] if m.get("is_applicable") is True
                    and all(m.get(key) == value for key, value in payment["method"].items())]
