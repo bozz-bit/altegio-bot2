@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 from aiogram import Dispatcher
 from aiogram.types import Message
 
-from clarification_menu import PAGE_SIZE, pending_page
+from clarification_menu import PAGE_SIZE, pending_page,client_label
 from locations import LOCATIONS, short_title
 from storage import Store
 import test_auto_closing as fixtures
@@ -46,6 +46,23 @@ class ClarificationInboxTests(unittest.IsolatedAsyncioTestCase):
         if mid is not None:
             updates['reply_to_message']=message().model_copy(update={'message_id':mid})
         return await self.engine.route(message().model_copy(update=updates))
+
+    def test_client_labels_do_not_turn_fields_or_master_into_client_names(self):
+        for text,expected in [('Имя -. Наталья Анатольевна\nПредоплата -','Наталья Анатольевна'),
+                              ('Имя - Айназ\nПредоплата','Айназ'),
+                              ('14:00 Мадина\nМАСТЕР НАРГИЗА','Мадина'),
+                              ('10:00 Мухаййо по АБ №L(1) Отбеливание\nВся сумма оплачена','Мухаййо'),
+                              ('Клиент: 12:30 Нафиса','Нафиса'),('Клиентка','Клиентка')]:
+            with self.subTest(text=text):
+                self.assertEqual(client_label({'id':1,'history':'[]','next_text':text}),expected)
+
+    async def test_skip_reply_archives_the_selected_report_without_ai_or_money(self):
+        key=self.add();await self.engine.show_question(OWNER,OWNER,key,select=True)
+        self.assertTrue(await self.reply('Пропусти'))
+        self.assertEqual(self.engine.queue.case(key)['state'],'archived')
+        self.f.parser.assert_not_awaited();self.f.execute.assert_not_awaited()
+        self.engine.queue.restore_inbox(OWNER)
+        self.assertEqual(self.engine.queue.case(key)['state'],'needs_answer')
 
     async def test_inbox_lists_every_pending_report_across_pages_and_no_ai_or_altegio_calls(self):
         keys=[self.add(f'Клиентка',f'Вопрос {i}') for i in range(PAGE_SIZE+3)]

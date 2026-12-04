@@ -23,6 +23,14 @@ TZ = ZoneInfo('Asia/Qyzylorda')
 
 
 class AutomaticClosingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ignored_location_never_parses_executes_or_blocks_other_locations(self):
+        old=self.add()
+        self.engine.queue.inbox.ignore_locations(OWNER,{FIRST})
+        await self.engine.process(self.engine.queue.case(old))
+        self.parser.assert_not_awaited();self.execute.assert_not_awaited()
+        self.assertFalse(self.engine.queue.days.allowed(self.engine.queue.case(old)))
+        self.assertIsNone(self.engine.queue.days.current(OWNER))
+
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.path = str(Path(self.tmp.name) / 'db')

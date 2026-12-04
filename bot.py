@@ -29,6 +29,7 @@ from learning import memory_context, save_learning  # noqa: E402
 from loyalty_view import is_loyalty_request, read_loyalty  # noqa: E402
 from watch_menu import WATCH, INBOX, register_watch  # noqa: E402
 from auto_closing import AUTO, AutoCloser, AutoQueue  # noqa: E402
+from booking_policy import client_books_self  # noqa: E402
 
 ALLOWED = {int(x.strip()) for x in os.getenv("ALLOWED_USER_IDS", "").split(",") if x.strip()}
 WATCH_OWNER = int(os.getenv('TELEGRAM_REPORT_OWNER_ID','0') or '0') or (next(iter(ALLOWED)) if len(ALLOWED)==1 else 0)
@@ -308,12 +309,15 @@ async def appointments_command(m: Message):
 
 
 async def offer_no_show(message: Message, owner: int, location: int, expected: Appointment):
+    if auto_closer and not auto_closer.queue.inbox.location_enabled(owner,location):
+        await message.answer('Этот филиал временно исключён из обработки.')
+        return
     if await wait_for_previous_day(message, owner, expected.dt.date()):
         return
     current = await Altegio(location_id=location).prepare_no_show(expected)
     if auto_closer and auto_closer.enabled(owner) and message.chat.type=='private' and message.chat.id==owner:
         result=await execute_no_show(current,Altegio(location_id=location),store,
-                                     before_write=lambda:not day_blocker(owner,current.dt.date()))
+                                     before_write=lambda:not day_blocker(owner,current.dt.date()) and (auto_closer is None or auto_closer.queue.inbox.location_enabled(owner,location)))
         await message.answer(f'Филиал: {short_title(location)}\n{current.client_name}, {current.dt:%d.%m.%Y %H:%M}\n{result}')
         if result.startswith('✅'):
             store.clear_selected_appointment(owner,message.chat.id)
@@ -342,6 +346,9 @@ async def on_appointment(c: CallbackQuery):
         body = store.context(key, owner, chat, location, kind, claim=action in ("absok", "absno"))
         if body is None or location not in LOCATIONS:
             await c.message.answer("Список или подтверждение устарели. Откройте «Записи за день» заново.")
+            return
+        if auto_closer and not auto_closer.queue.inbox.location_enabled(owner,location):
+            await c.message.answer('Этот филиал временно исключён из обработки.')
             return
         try:
             if action == "apage":
@@ -378,7 +385,7 @@ async def on_appointment(c: CallbackQuery):
                         return
                     await c.message.edit_reply_markup(reply_markup=None)
                     result = await execute_no_show(expected, Altegio(location_id=location), store,
-                                                   before_write=lambda:not day_blocker(owner,expected.dt.date()))
+                                                   before_write=lambda:not day_blocker(owner,expected.dt.date()) and (auto_closer is None or auto_closer.queue.inbox.location_enabled(owner,location)))
                     await c.message.answer(f"Филиал: {short_title(location)}\n{expected.client_name}, {expected.dt:%d.%m.%Y %H:%M}\n\n{result}")
                     if result.startswith("✅"):
                         store.clear_selected_appointment(owner, chat)
@@ -436,6 +443,9 @@ async def handle_report(m: Message):
     if location_id not in LOCATIONS:
         await m.answer("Сначала выберите филиал. После выбора пришлите отчёт ещё раз.", reply_markup=MAIN_MENU)
         await show_locations(m)
+        return
+    if auto_closer and not auto_closer.queue.inbox.location_enabled(m.from_user.id,location_id):
+        await m.answer('Этот филиал временно исключён из обработки.')
         return
     today = local_day()
     selected = store.get_selected_appointment(m.from_user.id, m.chat.id, location_id)
@@ -513,7 +523,7 @@ async def handle_report(m: Message):
         if appointment:
             parsed = bind_report(parsed, appointment)
         plan = build_plan(parsed, today, location_id=location_id,
-                          skip_next=bool(appointment and appointment.client_id == 0))
+                          skip_next=bool(appointment and appointment.client_id == 0),self_booking=client_books_self(messages))
         if appointment:
             plan.appointment_id, plan.client_id = appointment.id, appointment.client_id
         if await wait_for_previous_day(m,m.from_user.id,plan.visit_date):
@@ -610,11 +620,14 @@ async def on_button(c: CallbackQuery):
         if plan.location_id not in LOCATIONS or plan.location_id != selected:
             await c.message.answer("Филиал изменился или старый план не привязан к филиалу. Пришлите отчёт заново. Ничего не выполнено.")
             return
+        if auto_closer and not auto_closer.queue.inbox.location_enabled(c.from_user.id,plan.location_id):
+            await c.message.answer('Этот филиал временно исключён из обработки.')
+            return
         if await wait_for_previous_day(c.message,c.from_user.id,plan.visit_date):
             return
         await c.message.answer("Выполняю подтверждённый план…")
         result = await execute(plan, Altegio(location_id=plan.location_id), store,
-                               before_write=lambda:not day_blocker(c.from_user.id,plan.visit_date))
+                               before_write=lambda:not day_blocker(c.from_user.id,plan.visit_date) and (auto_closer is None or auto_closer.queue.inbox.location_enabled(c.from_user.id,plan.location_id)))
         await reply_chunks(c.message, f"Филиал: {short_title(plan.location_id)}\n{plan.client}, {plan.time}\n{result}")
 
 

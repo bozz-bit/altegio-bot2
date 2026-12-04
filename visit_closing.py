@@ -185,7 +185,7 @@ class VisitClosing:
         integer(current.visit_id)
         guest = current.client_id == 0
         from booking_policy import skip_reason
-        reason=skip_reason(self.location_id,guest=guest)
+        reason=skip_reason(self.location_id,guest=guest,self_booking=plan.client_self_booking)
         if plan.skip_next_reason!=reason or (reason and 'create_next' in kinds):
             fail("Порядок закрытия не совпадает с наличием карточки клиента. Подготовьте отчёт заново.")
         if guest and (any(k in ('pay_membership', 'pay_deposit') for k in kinds) or plan.membership_purchase
@@ -285,7 +285,7 @@ class VisitClosing:
             summary.append(f"Остаток сертификатов проверен: {finance['prepayment']}.")
         if reason:
             missing_phone = guest and not guest_client(raw).get('phone')
-            if not guest:summary.append('По правилу филиала следующая запись не создаётся.')
+            if not guest:summary.append('Клиент запишется сам; следующая запись не создаётся.' if reason=='client_self_booking' else 'По правилу филиала следующая запись не создаётся.')
             if missing_phone:
                 summary.append('Номер телефона не указан. После закрытия бот отдельно сообщит об этом.')
             quote = {"version": 2, "location": self.location_id, "appointment": current.id, "document": document_id,

@@ -34,6 +34,7 @@ class ProcessingDays:
 
     def in_scope(self,case):
         if case['location'] not in LOCATIONS:return False
+        if not self.queue.inbox.location_enabled(case['owner'],case['location']):return False
         if case['watch_id'] is None:return True
         row=self.db.execute('''SELECT r.group_id FROM watch_reports r JOIN watch_groups g ON g.group_id=r.group_id
            WHERE r.id=? AND r.owner=? AND r.location=? AND g.owner=r.owner AND g.location=r.location''',
@@ -60,10 +61,10 @@ class ProcessingDays:
                g.owner,g.location FROM watch_scope p
                LEFT JOIN watch_groups g ON g.group_id=p.group_id
                LEFT JOIN watch_settings s ON s.owner=p.owner LEFT JOIN watch_scans w ON w.group_id=p.group_id
-               WHERE p.owner=? ORDER BY p.group_id''',(owner,)).fetchall()
+               WHERE p.owner=? AND NOT EXISTS(SELECT 1 FROM ignored_locations i WHERE i.owner=p.owner AND i.location=p.location) ORDER BY p.group_id''',(owner,)).fetchall()
         return self.db.execute('''SELECT g.group_id,g.location,g.enabled,s.enabled,w.checked,w.caught_up,g.owner,g.location
             FROM watch_groups g LEFT JOIN watch_settings s ON s.owner=g.owner
-            LEFT JOIN watch_scans w ON w.group_id=g.group_id WHERE g.owner=? ORDER BY g.group_id''',(owner,)).fetchall()
+            LEFT JOIN watch_scans w ON w.group_id=g.group_id WHERE g.owner=? AND NOT EXISTS(SELECT 1 FROM ignored_locations i WHERE i.owner=g.owner AND i.location=g.location) ORDER BY g.group_id''',(owner,)).fetchall()
 
     def signature(self,owner,day):
         groups=[(r[0],r[1],r[2],r[3],r[6],r[7]) for r in self.groups(owner)]
@@ -83,7 +84,7 @@ class ProcessingDays:
         return None
 
     def allowed(self,case):
-        return not self.is_manual(case['owner'],case['day']) and self.blocking_day(case['owner'],case['day']) is None
+        return self.in_scope(case) and not self.is_manual(case['owner'],case['day']) and self.blocking_day(case['owner'],case['day']) is None
 
     def current(self,owner):
         for day in sorted({c['day'] for c in self.cases(owner)}|self.unimported_days(owner)):

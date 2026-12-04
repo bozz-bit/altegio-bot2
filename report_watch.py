@@ -45,6 +45,7 @@ class ReportInbox:
             group_id INTEGER PRIMARY KEY, owner INTEGER, title TEXT, location INTEGER,
             cursor INTEGER, enabled INTEGER NOT NULL DEFAULT 1);
           CREATE TABLE IF NOT EXISTS watch_settings (owner INTEGER PRIMARY KEY, enabled INTEGER);
+          CREATE TABLE IF NOT EXISTS ignored_locations(owner INTEGER,location INTEGER,PRIMARY KEY(owner,location));
           CREATE TABLE IF NOT EXISTS watch_scope_settings (owner INTEGER PRIMARY KEY, locked INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS watch_scope (
             owner INTEGER,group_id INTEGER,location INTEGER,PRIMARY KEY(owner,group_id));
@@ -68,7 +69,21 @@ class ReportInbox:
                 cursor=NULL,enabled=1''', (group_id,owner,title,location))
             self.db.execute('DELETE FROM watch_scans WHERE group_id=?', (group_id,))
 
+    def location_enabled(self,owner,location):
+        return not self.db.execute('SELECT 1 FROM ignored_locations WHERE owner=? AND location=?',(owner,location)).fetchone()
+
+    def ignore_locations(self,owner,locations):
+        with self.db:
+            self.db.executemany('INSERT OR IGNORE INTO ignored_locations VALUES(?,?)',[(owner,loc) for loc in locations])
+            for loc in locations:
+                self.db.execute('UPDATE watch_groups SET cursor=NULL WHERE owner=? AND location=?',(owner,loc))
+                self.db.execute('DELETE FROM watch_scans WHERE group_id IN (SELECT group_id FROM watch_groups WHERE owner=? AND location=?)',(owner,loc))
+
     def in_scope(self,owner,group_id,location=None):
+        if location is None:
+            row=self.db.execute('SELECT location FROM watch_groups WHERE owner=? AND group_id=?',(owner,group_id)).fetchone()
+            if row:location=row[0]
+        if location is not None and not self.location_enabled(owner,location):return False
         locked=self.db.execute('SELECT locked FROM watch_scope_settings WHERE owner=?',(owner,)).fetchone()
         if not locked or not locked[0]:return True
         row=self.db.execute('SELECT location FROM watch_scope WHERE owner=? AND group_id=?',(owner,group_id)).fetchone()
@@ -97,6 +112,7 @@ class ReportInbox:
     def groups(self):
         return self.db.execute('''SELECT g.group_id,g.owner,g.title,g.location,g.cursor FROM watch_groups g
             JOIN watch_settings s ON s.owner=g.owner WHERE g.enabled=1 AND s.enabled=1
+            AND NOT EXISTS(SELECT 1 FROM ignored_locations i WHERE i.owner=g.owner AND i.location=g.location)
             AND (NOT EXISTS(SELECT 1 FROM watch_scope_settings p WHERE p.owner=g.owner AND p.locked=1)
               OR EXISTS(SELECT 1 FROM watch_scope p WHERE p.owner=g.owner AND p.group_id=g.group_id AND p.location=g.location))''').fetchall()
 

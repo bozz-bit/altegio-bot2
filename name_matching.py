@@ -43,6 +43,15 @@ def service_agrees(parsed,appt):
     return False
 
 
+def corroborated_time(parsed,appt):
+    from altegio import same_name
+    from datetime import datetime
+    if not parsed.get('time') or not same_name(parsed.get('client') or '',appt.client_name) or not service_agrees(parsed,appt):return False
+    supplied=datetime.strptime(parsed['time'],'%H:%M')
+    minutes=abs(supplied.hour*60+supplied.minute-appt.dt.hour*60-appt.dt.minute)
+    return 0<minutes<=15
+
+
 def corroborated_name(parsed,appt):
     from datetime import datetime
     left=normalized_name(parsed.get('client') or '')

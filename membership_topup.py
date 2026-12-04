@@ -53,7 +53,7 @@ async def snapshot(alt, appt, membership_id, item_id, document_id):
 async def prepare_topup(alt, appt, plan, *, preview, via_visit=False):
     alt._topup=None
     spec=plan.membership_topup
-    if not appt.client_id or plan.skip_next_reason not in (None,'location_policy') or plan.membership_purchase:
+    if not appt.client_id or plan.skip_next_reason not in (None,'location_policy','client_self_booking') or plan.membership_purchase:
         fail('Для доплаты нужна привязанная карточка и существующий абонемент.')
     expected=['pay_membership_topup_account']*len(spec['payments'])+['pay_membership','mark_attended']+([] if plan.skip_next_reason else ['create_next'])
     if [s.kind for s in plan.steps]!=expected or [s.args for s in plan.steps[:len(spec['payments'])]]!=spec['payments']:

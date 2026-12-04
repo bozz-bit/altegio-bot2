@@ -7,7 +7,7 @@ from altegio import Altegio, AltegioError, Appointment, same_name
 from schemas import Report
 from price_book import identity as service_identity
 from service_descriptions import is_zone_description
-from name_matching import corroborated_name, service_agrees
+from name_matching import corroborated_name, service_agrees,corroborated_time
 
 
 async def match_report(parsed: dict, alt: Altegio, today: date) -> Appointment | None:
@@ -42,6 +42,9 @@ async def match_report(parsed: dict, alt: Altegio, today: date) -> Appointment |
     rows = await alt.list_confirmed_appointments(day)
     found = [row for row in rows if same_name(row.client_name, report.client)
              and (not report.time or row.dt.strftime("%H:%M") == datetime.strptime(report.time, "%H:%M").strftime("%H:%M"))]
+    if not found:
+        named=[row for row in rows if same_name(row.client_name,report.client)]
+        if len(named)==1 and corroborated_time(parsed,named[0]):found=named
     if not found and not any(same_name(row.client_name,report.client) for row in rows):
         found=[row for row in rows if corroborated_name(parsed,row)]
     if len(found)>1:
@@ -74,7 +77,7 @@ def bind_report(parsed: dict, appointment: Appointment) -> dict:
         questions.append("Имя в отчёте отличается от выбранного клиента. Выберите правильную запись.")
     else:
         result["client"] = appointment.client_name
-    if result.get("time") and datetime.strptime(result["time"], "%H:%M").strftime("%H:%M") != appointment.dt.strftime("%H:%M"):
+    if result.get("time") and datetime.strptime(result["time"], "%H:%M").strftime("%H:%M") != appointment.dt.strftime("%H:%M") and not corroborated_time(result,appointment):
         questions.append("Время в отчёте отличается от выбранной записи. Выберите правильную запись.")
     else:
         result["time"] = appointment.dt.strftime("%H:%M")
@@ -97,6 +100,11 @@ def bind_report(parsed: dict, appointment: Appointment) -> dict:
     if not result.get('membership_purchase') and not result.get('membership_visit') and len(services) == len(appointment.services) == 1:
         reported, actual = services[0], appointment.services[0]
         actual_kind = service_identity(actual['name'])
+        zone_title=r'(?:зона\s*)?(?:xl|хл|хl|xл|l|л|m|м|s|с)'
+        if (actual_kind and actual_kind[0]=='zone' and service_identity(reported['name'])==actual_kind
+                and reported['price']==actual['price'] and re.fullmatch(zone_title,reported['name'],re.I)
+                and re.fullmatch(zone_title,actual['name'],re.I)):
+            result['main_services']=appointment_context(appointment)['main_services']
         if (actual_kind and actual_kind[0] == 'complex' and is_zone_description(reported['name'])
                 and reported['price'] == actual['price']):
             result['service_description'] = reported['name']

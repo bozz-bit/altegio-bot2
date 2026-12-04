@@ -24,14 +24,18 @@ def question_revision(case):
 def client_label(case):
     """A display label only; execution always rebinds the report against Altegio."""
     lines = [line.strip() for line in case_source(case).splitlines() if line.strip()]
-    explicit = next((re.fullmatch(r'Имя\s*:?\s*([А-ЯЁа-яёA-Za-z]+(?:[- ][А-ЯЁа-яёA-Za-z]+){0,2})', line, re.I)
-                     for line in lines if re.match(r'Имя\b', line, re.I)), None)
-    name = explicit[1] if explicit else None
+    def name_of(value):
+        value=re.sub(r'^(?:[01]?\d|2[0-3])[:.][0-5]\d\s*','',value.strip())
+        value=re.split(r'\bпо\s+(?:аб|акци)',value,maxsplit=1,flags=re.I)[0]
+        value=re.split(r'[,;:\d]',value,maxsplit=1)[0].strip(' .-—')
+        if re.match(r'^(?:по|визит|оплат|время|дата|след|абонемент|аб\b|долг|остаток|предоплат|мастер|зон|комплекс|вся|полност|бритва|комментар|налич|перевод|способ)',value,re.I):return None
+        return value if re.fullmatch(r'[^\W\d_]+(?:[- ][^\W\d_]+){0,2}',value,re.U) else None
     for line in lines:
-        match = re.fullmatch(r'([А-ЯЁа-яёA-Za-z]+(?:[- ][А-ЯЁа-яёA-Za-z]+){0,2})(?:\s+(?:[01]?\d|2[0-3])[:.][0-5]\d)?', line)
-        if name is None and match and not re.match(r'(?:по|визит|оплата|время|дата|след|абонемент|долг|остаток)\b', line, re.I):
-            name = match[1]
-    return name or f'Отчёт №{case["id"]}'
+        explicit=re.match(r'^(?:Имя(?:\s+клиента)?|Клиент)\b\s*[:.\-—]*\s*(.+)',line,re.I)
+        if explicit and (name:=name_of(explicit[1])):return name
+    for line in lines:
+        if name:=name_of(line):return name
+    return f'Отчёт №{case["id"]}'
 
 
 def location_label(location):
@@ -45,7 +49,7 @@ def back_keyboard():
 def pending_page(queue, owner, page=0, *, blocked=False):
     states = ('blocked',) if blocked else QUESTION_STATES
     placeholders = ','.join('?' for _ in states)
-    where = f'owner=? AND chat=? AND state IN ({placeholders})'
+    where = f'owner=? AND chat=? AND state IN ({placeholders}) AND NOT EXISTS(SELECT 1 FROM ignored_locations i WHERE i.owner=auto_cases.owner AND i.location=auto_cases.location)'
     params = (owner, owner, *states)
     total = queue.db.execute(f'SELECT COUNT(*) FROM auto_cases WHERE {where}', params).fetchone()[0]
     pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
@@ -65,7 +69,7 @@ def pending_page(queue, owner, page=0, *, blocked=False):
     if blocked:
         buttons.append([Button(text='Ожидают уточнения', callback_data='watch:pending:0')])
     else:
-        count = queue.db.execute("SELECT COUNT(*) FROM auto_cases WHERE owner=? AND chat=? AND state='blocked'", (owner, owner)).fetchone()[0]
+        count = queue.db.execute("SELECT COUNT(*) FROM auto_cases WHERE owner=? AND chat=? AND state='blocked' AND NOT EXISTS(SELECT 1 FROM ignored_locations i WHERE i.owner=auto_cases.owner AND i.location=auto_cases.location)", (owner, owner)).fetchone()[0]
         if count:
             buttons.append([Button(text=f'Требуют проверки: {count}', callback_data='watch:blocked:0')])
     buttons.append([Button(text='↻ Обновить список', callback_data=f'watch:{kind}:{page}')])

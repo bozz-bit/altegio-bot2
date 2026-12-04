@@ -68,7 +68,7 @@ def register_watch(dp,get_store,allowed,locations,short_title,locks,local_day,tz
         if auto and owner in auto.owners and (auto.enabled(owner) or get_store().db.execute('SELECT 1 FROM auto_cases WHERE owner=? AND chat=?',(owner,owner)).fetchone()):
             if auto.enabled(owner):
                 auto.queue.import_reports(tz,auto.owners)
-            counts=dict(get_store().db.execute('SELECT state,COUNT(*) FROM auto_cases WHERE owner=? AND chat=? GROUP BY state',(owner,owner)).fetchall())
+            counts=dict(get_store().db.execute('SELECT state,COUNT(*) FROM auto_cases WHERE owner=? AND chat=? AND NOT EXISTS(SELECT 1 FROM ignored_locations i WHERE i.owner=auto_cases.owner AND i.location=auto_cases.location) GROUP BY state',(owner,owner)).fetchall())
             text,keyboard=pending_page(auto.queue,owner,page,blocked=blocked)
             state='включено' if auto.enabled(owner) else 'приостановлено'
             text=f'Автозакрытие {state}.\nЗакрыто: {counts.get("done",0)}. В работе: {sum(counts.get(s,0) for s in ("queued","reading","executing"))}.\n\n'+text

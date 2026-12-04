@@ -26,6 +26,7 @@ from price_book import identity as service_identity
 from clarification_menu import QUESTION_STATES, back_keyboard, question_revision, report_card
 from ai_fallback import AIUnavailable
 from processing_days import ProcessingDays
+from booking_policy import client_books_self
 
 AUTO = '⚙️ Автозакрытие'
 
@@ -70,6 +71,17 @@ class AutoQueue:
     def enabled(self, owner):
         row = self.db.execute('SELECT enabled FROM auto_settings WHERE owner=?', (owner,)).fetchone()
         return bool(row and row[0])
+
+    def skip_case(self,owner,key,reply):
+        case=self.case(key)
+        if not case or case['owner']!=owner or case['state'] not in ('waiting','needs_answer','queued') or (case['appointment'] and self.journal(case['location'],case['appointment'])):
+            raise ValueError('Начатую финансовую операцию нельзя пропустить без сверки журнала.')
+        history=json.loads(case['history'])
+        history += [{'role':'user','content':reply},{'role':'assistant','content':'Отчёт пропущен по решению владельца. Визит и деньги не изменены.'}]
+        with self.db:
+            self.db.execute('INSERT OR IGNORE INTO inbox_archive VALUES(?,?,?,?,?)',('case',key,owner,'needs_answer',time.time()))
+            self.db.execute("UPDATE auto_cases SET state='archived',history=?,next_text=?,updated=? WHERE id=?",(json.dumps(history,ensure_ascii=False),reply,time.time(),key))
+            self.db.execute('DELETE FROM auto_reply_selection WHERE owner=? AND case_id=?',(owner,key))
 
     def archive_inbox(self,owner):
         if self.db.execute("SELECT 1 FROM executions WHERE state IN ('started','recovering')").fetchone():
@@ -173,6 +185,7 @@ class AutoQueue:
     def active_scope(self, case):
         if case['location'] not in LOCATIONS:
             return False
+        if not self.inbox.location_enabled(case['owner'],case['location']):return False
         if case['watch_id'] is None:
             return True
         row=self.db.execute('''SELECT r.group_id FROM watch_reports r JOIN watch_groups g ON g.group_id=r.group_id
@@ -254,6 +267,10 @@ class AutoCloser:
             selected = rows[0][0]
         if selected:
             selected_case=self.queue.case(selected)
+            if ' '.join(message.text.casefold().strip(' .!').split()) in ('пропусти','пропустить','пропускаем'):
+                self.queue.skip_case(owner,selected,message.text)
+                await message.answer('Отчёт пропущен. Визит, оплаты и абонемент не изменены.',reply_markup=back_keyboard())
+                return True
             day=self.queue.report_day(message.text,date.fromisoformat(selected_case['day']),json.loads(selected_case['history']))
             with self.store.db:
                 self.store.db.execute("UPDATE auto_cases SET next_text=?,day=?,retry_after=0,state='queued',question_message=NULL,updated=? WHERE id=? AND owner=? AND chat=? AND state IN ('waiting','needs_answer')",(message.text,day.isoformat(),time.time(),selected,owner,chat))
@@ -367,7 +384,7 @@ class AutoCloser:
             save_learning(self.store, owner, location, parsed, case['next_text'], history,
                           names=[appt.client_name, appt.team_member_name] if appt else [])
             plan = build_plan(parsed, self.now().date(), location_id=location,
-                              skip_next=bool(appt and appt.client_id == 0))
+                              skip_next=bool(appt and appt.client_id == 0),self_booking=client_books_self(messages))
             if appt:
                 plan.appointment_id, plan.client_id = appt.id, appt.client_id
             self.queue.update(case['id'], day=plan.visit_date.isoformat())
@@ -542,6 +559,7 @@ class AutoCloser:
                 await self.verify_processing_day(owner)
         scopes = self.store.db.execute('SELECT DISTINCT owner,location,day FROM auto_cases').fetchall()
         for owner, location, stamp in scopes:
+            if not self.queue.inbox.location_enabled(owner,location):continue
             if self.queue.days.is_manual(owner,stamp):continue
             if self.queue.days.blocking_day(owner,stamp):continue
             if not self.enabled(owner) or self.store.db.execute('SELECT 1 FROM auto_daily WHERE owner=? AND location=? AND day=? AND message IS NOT NULL', (owner, location, stamp)).fetchone():
@@ -604,6 +622,7 @@ class AutoCloser:
 
     async def progress(self):
         for owner,location,stamp in self.store.db.execute('SELECT DISTINCT owner,location,day FROM auto_cases').fetchall():
+            if not self.queue.inbox.location_enabled(owner,location):continue
             if self.queue.days.is_manual(owner,stamp):continue
             if not self.enabled(owner):
                 continue

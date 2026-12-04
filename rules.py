@@ -55,6 +55,7 @@ class Plan:
     selected_membership_id: int | None = None
     skip_next_reason: str | None = None
     service_description: str | None = None
+    client_self_booking: bool = False
 
 
 def money(n: int) -> str:
@@ -69,6 +70,10 @@ def next_datetime(nv: dict, today: date) -> datetime:
     """Без года — ближайшая календарная дата, включая сегодня; учитываем 29 февраля."""
     hour, minute = map(int, norm_time(nv.get("time") or "09:00").split(":"))
     years = [nv["year"]] if nv.get("year") else range(today.year, today.year + 9)
+    if nv.get('year')==today.year and today.month>=10 and nv['month']<=3:
+        try:
+            if date(today.year,nv['month'],nv['day'])<today:years=[today.year+1]
+        except ValueError:pass
     for year in years:
         try:
             dt = datetime(year, nv["month"], nv["day"], hour, minute)
@@ -79,9 +84,10 @@ def next_datetime(nv: dict, today: date) -> datetime:
     raise ValueError("Уточните дату следующего визита: она неверна или уже прошла.")
 
 
-def build_plan(p: dict, today: date, location_id: int = 1309808, *, skip_next=False) -> Plan:
+def build_plan(p: dict, today: date, location_id: int = 1309808, *, skip_next=False,self_booking=False) -> Plan:
     plan = Plan("", "", today, location_id=location_id)
-    plan.skip_next_reason=skip_reason(location_id,guest=skip_next)
+    plan.client_self_booking=bool(self_booking)
+    plan.skip_next_reason=skip_reason(location_id,guest=skip_next,self_booking=plan.client_self_booking)
     skip_next=bool(plan.skip_next_reason)
     if type(location_id) is not int or location_id <= 0:
         plan.questions.append("Выберите филиал перед обработкой отчёта.")
@@ -227,7 +233,7 @@ def topup_plan(plan, r, today, *, skip_next=False):
     # Reuse the standard booking/comment/date checks without treating a top-up as service revenue.
     base = r.model_dump()
     base.update(membership_topup=False,membership_purchase=False,payments=[],total=None)
-    normal = build_plan(base,today,plan.location_id,skip_next=plan.skip_next_reason=='unlinked_client')
+    normal = build_plan(base,today,plan.location_id,skip_next=plan.skip_next_reason=='unlinked_client',self_booking=plan.client_self_booking)
     if normal.questions:
         return normal
     normal.membership_topup = {'title':r.membership_type_name,'total':r.membership_total_visits,
