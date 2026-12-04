@@ -59,7 +59,7 @@ def save_record(payload, appt):
         fail('Визит с дополнительным посетителем требует отдельной проверки.')
     result={k:a[k] for k in ('external_id','staff_id','date','duration','comment','custom_color','clients_count')}
     result.update(id=appt.id,client_id=appt.client_id,
-                  attendance_status_slug=a['attendance_status_slug'],
+                  attendance_status=a['attendance'],
                   technical_break_duration=duration['technical_break_duration'],
                   resource_instance_ids=[integer(r['id'],positive=True) for r in related(row,'resource_instances',True)],
                   label_ids=[integer(r['id'],positive=True) for r in related(row,'labels',True)],

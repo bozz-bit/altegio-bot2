@@ -38,6 +38,8 @@ def register_watch(dp,get_store,allowed,locations,short_title,locks,local_day,tz
 
     async def menu(m,owner,page=0):
         catalog=folder_catalog()
+        scope=ReportInbox(get_store().db)
+        catalog={key:title for key,title in catalog.items() if scope.in_scope(owner,key)}
         if not catalog:
             await m.answer('Сначала подключите личный Telegram через локальную форму на компьютере. Затем здесь появятся группы из папки «МЫ».')
             return

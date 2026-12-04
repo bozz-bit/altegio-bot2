@@ -148,6 +148,7 @@ async def execute_prepared_steps(plan, alt, store, appt, prepared, *, start_numb
                 await alt.create_appointment(appt, prepared.team_member_id, prepared.service, prepared.dt, comment, "waiting")
                 if prepared.uses_waiting_list:
                     text += " (нет подходящего свободного мастера: Лист ожидания)"
+                text=text.replace('{balance}',balance)
             store.event(alt.location_id, appt.id, number, step.kind, "done")
             if alt.last_result:
                 store.result(alt.location_id, appt.id, number, alt.last_result)

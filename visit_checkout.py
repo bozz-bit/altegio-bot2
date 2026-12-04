@@ -192,7 +192,24 @@ async def redeem(alt,appt):
     verify_membership_redemption({'method':payment['method'],'before':balance,'total':total,'amount':amount},after,added,ctx['base']['document'],service_item=service_items[0],expected_remaining=expected_due)
     ctx['sale'],ctx['redeemed']=after,True
     ctx['base']['sale']=after
+    if ctx['mode']=='topup':
+        await refresh_old_after_redemption(alt,ctx)
     return f'{balance-1}/{total}'
+
+
+async def refresh_old_after_redemption(alt,ctx):
+    """Old ledger embeds live counters: permit only our verified one-session delta."""
+    expected=copy.deepcopy(ctx['old_sale'])
+    for transaction in expected['state']['loyalty_transactions']:
+        member=transaction.get('loyalty_abonement') or {}
+        if member.get('id')==ctx['member']:
+            if member.get('is_united_balance') is not True or member.get('united_balance')!=ctx['balance_before']:
+                fail('Исходный остаток абонемента в старом документе не подтверждён.')
+            member['united_balance']=ctx['balance_before']-1
+    fresh=await alt._sale(ctx['offer']['document'])
+    if state_fingerprint(fresh)!=state_fingerprint(expected):
+        fail('После списания сеанса изменились другие данные старой покупки. Доплата остановлена.')
+    ctx['old_sale']=fresh
 
 
 async def payment(alt,ctx,document,payload,targets,*,old_sale=False):

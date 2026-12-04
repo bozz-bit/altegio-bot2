@@ -69,6 +69,12 @@ class VisitCheckoutTests(unittest.IsolatedAsyncioTestCase):
                 return {'data':self.source_sale()}
             if path.endswith('/sale/210'):
                 sale=self.f.purchase_sale()
+                if self.mode in ('live_counter','changed_old_ledger'):
+                    for row in sale['state']['loyalty_transactions']:
+                        if row.get('loyalty_abonement'):
+                            row['loyalty_abonement']['united_balance']=self.current.member['united_balance']
+                    if self.mode=='changed_old_ledger' and self.source_member_paid:
+                        sale['state']['payment_transactions'][0]['amount']+=1
                 sale['payment_methods']=[m for m in sale['payment_methods'] if m['slug']=='account']
                 sale['payment_methods'] += [{'slug':'loyalty_certificate','loyalty_certificate_id':c['id'],'is_applicable':c['balance']>0,
                                             'applicable_amount':c['balance'],'is_partial_allowed':True} for c in self.f.cards]
@@ -95,6 +101,8 @@ class VisitCheckoutTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(record['comment'],self.current.raw['comment'])
             self.assertEqual(record['label_ids'],[17])
             self.assertEqual(record['date'],'2020-01-02T09:00:00')
+            self.assertEqual(record['attendance_status'],self.current.raw['attendance'])
+            self.assertNotIn('attendance_status_slug',record)
             self.assertEqual(record['client_notification_settings'],{'sms_hours_before_visit':1,'email_hours_before_visit':12})
             self.assertFalse(record['is_instant_sms_notification_required'])
             for line in record['attendance_good_items']:
@@ -162,6 +170,9 @@ class VisitCheckoutTests(unittest.IsolatedAsyncioTestCase):
             self.current.member['united_balance']=3
             self.f.remaining=600000
             self.f.sale['state']['payment_transactions']=[{'id':400,'document_id':210,'sale_item_id':200,'amount':100000,'account_id':90}]
+            if self.mode in ('live_counter','changed_old_ledger'):
+                self.f.sale['state']['loyalty_transactions']=[{'id':401,'document_id':210,'sale_item_id':200,'amount':0,
+                    'type_id':9,'loyalty_abonement':{'id':80,'is_united_balance':True,'united_balance':3}}]
             report.update(membership_purchase=False,membership_topup=True,membership_session=7,membership_price=700000,
                           debt_before=600000,debt=300000,payments=[{'method':'cash','amount':100000},{'method':'transfer','amount':200000}])
         plan=build_plan(report,date(2026,12,4),LOCATION)
@@ -175,6 +186,7 @@ class VisitCheckoutTests(unittest.IsolatedAsyncioTestCase):
         plan=await self.prepared()
         result=await execute(plan,self.alt,self.store)
         self.assertNotIn('❌',result,result)
+        self.assertNotIn('{balance}',result)
         self.assertEqual(self.current.remaining,400000)
         self.assertEqual(self.current.member['goods_transaction_id'],9000)
         self.assertEqual(self.current.member['united_balance'],8)
@@ -220,6 +232,21 @@ class VisitCheckoutTests(unittest.IsolatedAsyncioTestCase):
         result=await execute(plan,self.alt,self.store)
         self.assertIn('Ничего',result)
         self.assertFalse(self.current.posts)
+
+    async def test_old_ledger_live_counter_changes_only_by_the_verified_redemption(self):
+        self.mode='live_counter'
+        plan=await self.prepared(topup=True)
+        result=await execute(plan,self.alt,self.store)
+        self.assertNotIn('❌',result,result)
+        self.assertEqual(self.f.remaining,300000)
+        self.assertEqual(self.current.member['united_balance'],2)
+
+    async def test_other_old_ledger_changes_stop_before_receiving_money(self):
+        self.mode='changed_old_ledger'
+        plan=await self.prepared(topup=True)
+        result=await execute(plan,self.alt,self.store)
+        self.assertIn('❌',result)
+        self.assertFalse(any(body.get('payment',{}).get('method',{}).get('slug')=='account' for _,body in self.current.posts))
 
     async def test_repriced_goods_and_wrong_sale_date_stop_before_any_payment(self):
         for mode in ('reprice','wrong_sale_date'):

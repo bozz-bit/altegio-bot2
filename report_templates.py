@@ -7,7 +7,7 @@ import re
 
 from schemas import Report
 
-VERSION = 2
+VERSION = 3
 DATE = r'(\d{1,2})[./](\d{1,2})(?:[./](\d{4}|\d{2}))?'
 TIME = r'([01]?\d|2[0-3])[:.]([0-5]\d)'
 
@@ -29,6 +29,25 @@ def parse_template(text, *, history=None):
         line = original.strip()
         if not line:
             continue
+        if line.casefold()=='визит по абонементу':
+            if member:return None
+            member=True
+            continue
+        named=re.fullmatch(r'Имя(?:\s+клиента)?\s*:\s*([А-ЯЁA-Zа-яёa-zӘәҒғҚқҢңӨөҰұҮүҺһІі]+(?:[- ][А-ЯЁA-Zа-яёa-zӘәҒғҚқҢңӨөҰұҮүҺһІі]+){0,2})',line,re.I)
+        if named:
+            if parsed['client']:return None
+            parsed['client']=named[1]
+            continue
+        labelled_time=re.fullmatch(r'Время(?:\s+визита)?\s*:\s*'+TIME,line,re.I)
+        if labelled_time:
+            if parsed['time']:return None
+            parsed['time']=f'{int(labelled_time[1]):02}:{labelled_time[2]}'
+            continue
+        kind=re.fullmatch(r'Комплекс\s*:\s*(\d+)\s+на\s+(\d+)\s+сеанс(?:а|ов)?',line,re.I)
+        if kind:
+            if parsed.get('membership_type_name') or not 1<=int(kind[2])<=1000:return None
+            parsed.update(membership_type_name=f'Комплекс {int(kind[1])}',membership_total_visits=int(kind[2]))
+            continue
         rd = re.fullmatch(r'(?:Дата(?:\s+визита)?\s*:?\s*|За\s+)' + DATE, line, re.I)
         bare_date = re.fullmatch(DATE,line) if not parsed['client'] else None
         if rd or bare_date:
@@ -37,7 +56,7 @@ def parse_template(text, *, history=None):
                 return None
             parsed['report_date']=value
             continue
-        nv = re.fullmatch(r'След(?:ующая|ующий)?\s*(?:сеанс|визит|приход|процедура)\s*:?\s*' + DATE + r'(?:\s+' + TIME + r')?',line,re.I)
+        nv = re.fullmatch(r'(?:След(?:ующая|ующий)?\s*(?:сеанс|визит|приход|процедура)|Дата\s+след\.?\s*визита)\s*:?\s*' + DATE + r'(?:\s+(?:в\s+)?' + TIME + r')?',line,re.I)
         if nv:
             if parsed['next_visit']:
                 return None
@@ -59,7 +78,7 @@ def parse_template(text, *, history=None):
                 return None
             parsed['total']=int(re.sub(r'[ .]','',total[1]))
             continue
-        if line.casefold() in ('полностью оплачен','полностью оплачено','полностью оплачена','оплата закрыта'):
+        if line.casefold() in ('полностью оплачен','полностью оплачено','полностью оплачена','оплата закрыта','проплата'):
             if parsed.get('debt') is not None:
                 return None
             parsed['debt']=0

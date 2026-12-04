@@ -31,7 +31,7 @@ AUTO = '⚙️ Автозакрытие'
 class AutoQueue:
     def __init__(self, db):
         self.db = db
-        ReportInbox(db)
+        self.inbox=ReportInbox(db)
         db.executescript('''
           CREATE TABLE IF NOT EXISTS auto_settings (
             owner INTEGER PRIMARY KEY, enabled INTEGER NOT NULL, expect_new INTEGER DEFAULT 0);
@@ -126,6 +126,8 @@ class AutoQueue:
         for key, group, message, owner, location, body, stamp in rows:
             if owner not in owners or not self.enabled(owner) or location not in LOCATIONS:
                 continue
+            if not self.inbox.in_scope(owner,group,location):
+                continue
             with self.db:
                 self.add(f'group:{group}:{message}', owner, owner, location,
                          source_report(body, stamp, tz), datetime.fromisoformat(stamp).astimezone(tz).date(), key)
@@ -134,10 +136,11 @@ class AutoQueue:
     def active_scope(self, case):
         if case['watch_id'] is None:
             return True
-        return bool(self.db.execute('''SELECT 1 FROM watch_reports r JOIN watch_groups g ON g.group_id=r.group_id
+        row=self.db.execute('''SELECT r.group_id FROM watch_reports r JOIN watch_groups g ON g.group_id=r.group_id
           JOIN watch_settings s ON s.owner=g.owner WHERE r.id=? AND r.owner=? AND r.location=?
           AND g.owner=r.owner AND g.location=r.location AND g.enabled=1 AND s.enabled=1''',
-          (case['watch_id'], case['owner'], case['location'])).fetchone())
+          (case['watch_id'], case['owner'], case['location'])).fetchone()
+        return bool(row and self.inbox.in_scope(case['owner'],row[0],case['location']))
 
 
 class AutoCloser:

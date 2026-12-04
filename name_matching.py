@@ -9,6 +9,7 @@ from price_book import identity
 def normalized_name(value):
     folded=unicodedata.normalize('NFKC',value).casefold().translate(str.maketrans({
         'ё':'е','ë':'е','ә':'а','ғ':'г','қ':'к','ң':'н','ө':'о','ұ':'у','ү':'у','һ':'х','і':'и','ь':'','ъ':''}))
+    folded=folded.replace('йо','е').replace('й','и')
     return ' '.join(re.findall(r'[^\W\d_]+',folded))
 
 

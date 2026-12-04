@@ -65,6 +65,21 @@ class InboxTests(unittest.TestCase):
         explicit=TEXT+'\nДата 21.11'
         self.assertEqual(source_report(explicit,'2026-11-29T21:00:00+00:00',ZoneInfo('Asia/Qyzylorda')),explicit)
 
+    def test_locked_scope_blocks_other_groups_rebinding_and_previously_queued_messages(self):
+        self.inbox.bind(1,-20,'Другая',785553)
+        self.inbox.cursor(-20,10,1,785553)
+        other=next(g for g in self.inbox.groups() if g[0]==-20)
+        self.assertTrue(self.inbox.accept(other,message()))
+        key=self.inbox.queued(1)[0][0]
+        self.inbox.lock_scope(1,{-10:1357306})
+        self.assertEqual([g[0] for g in self.inbox.groups()],[-10])
+        self.assertFalse(self.inbox.accept(other,message(12)))
+        self.assertEqual(self.inbox.queued(1),[])
+        self.assertIsNone(self.inbox.open(1,key))
+        with self.assertRaises(ValueError):self.inbox.bind(1,-30,'Посторонняя',785553)
+        with self.assertRaises(ValueError):self.inbox.bind(1,-10,'Группа',785553)
+        self.inbox.bind(1,-10,'Новое название той же группы',1357306)
+
 
 class ScanTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

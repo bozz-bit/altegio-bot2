@@ -64,3 +64,9 @@ class NameMatchingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bind_report(dict(SYMBAT,client='Нургуль'),found)['client'],'Нұргүл')
             with self.assertRaises(AltegioError):
                 await match_report(dict(SYMBAT,client='Нургуль',time=None),Altegio(785553),TODAY)
+
+    async def test_common_cyrillic_spelling_variants_need_matching_time(self):
+        for written,actual in (('Ойша','Оиша'),('Гулхаë','Гулхайо')):
+            with self.subTest(written=written),patch.object(Altegio,'list_confirmed_appointments',new=AsyncMock(return_value=[replace(self.row(),client_name=actual)])):
+                found=await match_report(dict(SYMBAT,client=written),Altegio(785553),TODAY)
+                self.assertEqual(bind_report(dict(SYMBAT,client=written),found)['client'],actual)

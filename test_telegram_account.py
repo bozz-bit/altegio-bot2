@@ -49,6 +49,16 @@ class FolderTests(unittest.IsolatedAsyncioTestCase):
             await folder_groups(client)
         client.get_entity.assert_not_awaited()
 
+    async def test_selected_ids_do_not_even_resolve_other_folder_groups(self):
+        first,other=types.InputPeerChat(10),types.InputPeerChat(11)
+        client=AsyncMock(return_value=SimpleNamespace(filters=[folder(include_peers=[first,other])]))
+        client.get_entity.return_value=group()
+        _,groups=await folder_groups(client,group_ids={utils.get_peer_id(first)})
+        self.assertEqual(len(groups),1)
+        client.get_entity.assert_awaited_once_with(first)
+        client.get_messages.assert_not_awaited()
+        client.get_dialogs.assert_not_awaited()
+
     async def test_dynamic_groups_stop_before_broadening_scope(self):
         client = AsyncMock(return_value=SimpleNamespace(filters=[folder(groups=True)]))
         with self.assertRaises(TelegramFolderError):

@@ -56,6 +56,25 @@ class AutomaticClosingTests(unittest.IsolatedAsyncioTestCase):
     def add(self, key='a', text='Сымбат\nПо абонементу\nДата 2.11\nСлед сеанс 31 января 9:00'):
         return self.engine.queue.add(key, OWNER, OWNER, FIRST, text, TODAY)
 
+    async def test_locked_group_scope_blocks_queue_import_and_ai_even_for_stale_case(self):
+        inbox=self.engine.queue.inbox
+        inbox.bind(OWNER,-10,'Разрешённая',FIRST)
+        inbox.bind(OWNER,-20,'Посторонняя',FIRST)
+        inbox.enable(OWNER,True)
+        with self.store.db:
+            self.store.db.execute("INSERT INTO watch_reports(group_id,message_id,owner,location,body,source_date) VALUES(?,?,?,?,?,?)",
+                                  (-20,100,OWNER,FIRST,'Сымбат\nПо абонементу\nСлед сеанс 31.01','2026-11-02T05:00:00+00:00'))
+        watch=self.store.db.execute('SELECT id FROM watch_reports WHERE group_id=-20').fetchone()[0]
+        key=self.engine.queue.add('group:-20:100',OWNER,OWNER,FIRST,'Сымбат\nПо абонементу',TODAY,watch)
+        inbox.lock_scope(OWNER,{-10:FIRST})
+        # Even a stale enabled flag cannot widen the saved scope.
+        with self.store.db:self.store.db.execute('UPDATE watch_groups SET enabled=1 WHERE group_id=-20')
+        self.engine.queue.import_reports(TZ,{OWNER})
+        self.assertEqual(self.store.db.execute('SELECT state FROM watch_reports WHERE id=?',(watch,)).fetchone()[0],'queued')
+        await self.engine.process(self.engine.queue.case(key))
+        self.parser.assert_not_awaited()
+        self.execute.assert_not_awaited()
+
     async def asyncTearDown(self):
         self.store.close()
         self.tmp.cleanup()

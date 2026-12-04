@@ -45,6 +45,9 @@ class ReportInbox:
             group_id INTEGER PRIMARY KEY, owner INTEGER, title TEXT, location INTEGER,
             cursor INTEGER, enabled INTEGER NOT NULL DEFAULT 1);
           CREATE TABLE IF NOT EXISTS watch_settings (owner INTEGER PRIMARY KEY, enabled INTEGER);
+          CREATE TABLE IF NOT EXISTS watch_scope_settings (owner INTEGER PRIMARY KEY, locked INTEGER NOT NULL);
+          CREATE TABLE IF NOT EXISTS watch_scope (
+            owner INTEGER,group_id INTEGER,location INTEGER,PRIMARY KEY(owner,group_id));
           CREATE TABLE IF NOT EXISTS watch_reports (
             id INTEGER PRIMARY KEY, group_id INTEGER, message_id INTEGER, owner INTEGER,
             location INTEGER, body TEXT, source_date TEXT, state TEXT DEFAULT 'queued',
@@ -54,6 +57,8 @@ class ReportInbox:
         ''')
 
     def bind(self, owner, group_id, title, location):
+        if not self.in_scope(owner,group_id,location):
+            raise ValueError('Эта группа или её филиал не входят в выбранный список наблюдения.')
         with self.db:
             previous = self.db.execute('SELECT owner FROM watch_groups WHERE group_id=?', (group_id,)).fetchone()
             if previous and previous[0] != owner:
@@ -62,6 +67,25 @@ class ReportInbox:
                 ON CONFLICT(group_id) DO UPDATE SET title=excluded.title, location=excluded.location,
                 cursor=NULL,enabled=1''', (group_id,owner,title,location))
             self.db.execute('DELETE FROM watch_scans WHERE group_id=?', (group_id,))
+
+    def in_scope(self,owner,group_id,location=None):
+        locked=self.db.execute('SELECT locked FROM watch_scope_settings WHERE owner=?',(owner,)).fetchone()
+        if not locked or not locked[0]:return True
+        row=self.db.execute('SELECT location FROM watch_scope WHERE owner=? AND group_id=?',(owner,group_id)).fetchone()
+        return bool(row and (location is None or row[0]==location))
+
+    def lock_scope(self,owner,mapping):
+        if not mapping or any(type(g) is not int or type(loc) is not int or g>=0 or loc<=0 for g,loc in mapping.items()):
+            raise ValueError('Нужен точный непустой список групп и филиалов.')
+        for group,location in mapping.items():
+            if self.db.execute('SELECT owner,location FROM watch_groups WHERE group_id=?',(group,)).fetchone()!=(owner,location):
+                raise ValueError('Сначала сохраните проверенную привязку каждой группы.')
+        with self.db:
+            self.db.execute('DELETE FROM watch_scope WHERE owner=?',(owner,))
+            self.db.executemany('INSERT INTO watch_scope VALUES(?,?,?)',[(owner,g,loc) for g,loc in mapping.items()])
+            self.db.execute('INSERT INTO watch_scope_settings VALUES(?,1) ON CONFLICT(owner) DO UPDATE SET locked=1',(owner,))
+            self.db.execute('''UPDATE watch_groups SET enabled=0,cursor=NULL WHERE owner=? AND NOT EXISTS(
+                SELECT 1 FROM watch_scope s WHERE s.owner=watch_groups.owner AND s.group_id=watch_groups.group_id AND s.location=watch_groups.location)''',(owner,))
 
     def enable(self, owner, enabled):
         with self.db:
@@ -72,7 +96,9 @@ class ReportInbox:
 
     def groups(self):
         return self.db.execute('''SELECT g.group_id,g.owner,g.title,g.location,g.cursor FROM watch_groups g
-            JOIN watch_settings s ON s.owner=g.owner WHERE g.enabled=1 AND s.enabled=1''').fetchall()
+            JOIN watch_settings s ON s.owner=g.owner WHERE g.enabled=1 AND s.enabled=1
+            AND (NOT EXISTS(SELECT 1 FROM watch_scope_settings p WHERE p.owner=g.owner AND p.locked=1)
+              OR EXISTS(SELECT 1 FROM watch_scope p WHERE p.owner=g.owner AND p.group_id=g.group_id AND p.location=g.location))''').fetchall()
 
     def cursor(self, group_id, value, owner, location):
         with self.db:
@@ -81,6 +107,7 @@ class ReportInbox:
 
     def accept(self, group, message):
         key,owner,_,location,_ = group
+        if not self.in_scope(owner,key,location):return False
         text = message.raw_text or ''
         with self.db:
             active=self.db.execute('''SELECT g.owner,g.location,g.cursor FROM watch_groups g JOIN watch_settings s ON s.owner=g.owner
@@ -95,10 +122,13 @@ class ReportInbox:
         return True
 
     def queued(self, owner, limit=20):
-        return self.db.execute('''SELECT id,location,body,source_date FROM watch_reports
-            WHERE owner=? AND state='queued' ORDER BY id LIMIT ?''', (owner,limit)).fetchall()
+        rows=self.db.execute('''SELECT id,location,body,source_date,group_id FROM watch_reports
+            WHERE owner=? AND state='queued' ORDER BY id''', (owner,)).fetchall()
+        return [r[:4] for r in rows if self.in_scope(owner,r[4],r[1])][:limit]
 
     def open(self, owner, key):
+        scope=self.db.execute('SELECT group_id,location FROM watch_reports WHERE id=? AND owner=?',(key,owner)).fetchone()
+        if not scope or not self.in_scope(owner,*scope):return None
         with self.db:
             row = self.db.execute("SELECT location,body,source_date FROM watch_reports WHERE id=? AND owner=? AND state='queued'", (key,owner)).fetchone()
             if row:
@@ -116,7 +146,8 @@ async def scan_once(client, inbox, folder_name='МЫ', allowed=None, entity_cach
             if allowed is None or owner in allowed:
                 inbox.db.execute('INSERT INTO watch_scans VALUES (?,0,0) ON CONFLICT(group_id) DO UPDATE SET caught_up=0', (key,))
     try:
-        folder_id, groups = await folder_groups(client, folder_name,entity_cache=entity_cache)
+        selected={g[0] for g in inbox.groups() if allowed is None or g[1] in allowed}
+        folder_id, groups = await folder_groups(client, folder_name,entity_cache=entity_cache,group_ids=selected)
     except TelegramFolderError:
         # Папка удалена/опустела/заменена широкой категорией: старую область
         # не возобновляем молча после её восстановления. Нужна новая привязка.
