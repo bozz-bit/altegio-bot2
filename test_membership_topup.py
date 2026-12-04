@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from altegio import AltegioError
 from executor import execute, prepare_plan
-from rules import build_plan
+from rules import Step,build_plan
 from test_altegio import LOCATION
 import test_closing as fixtures
 from test_rules import SYMBAT
@@ -39,8 +39,14 @@ class TopupTests(unittest.IsolatedAsyncioTestCase):
         self.mode=None
         self.mock=patch.object(self.alt,'_request',new=self.request)
         self.mock.start()
+        async def legacy_prepare(appt,plan,*,preview=False):
+            from membership_topup import prepare_topup
+            return await prepare_topup(self.alt,appt,plan,preview=preview)
+        self.legacy_dispatch=patch.object(self.alt,'prepare_execution',new=legacy_prepare)
+        self.legacy_dispatch.start()
 
     def tearDown(self):
+        self.legacy_dispatch.stop()
         self.mock.stop()
         self.f.tearDown()
 
@@ -82,6 +88,7 @@ class TopupTests(unittest.IsolatedAsyncioTestCase):
         plan=build_plan(report(**changes),date(2026,12,4),LOCATION)
         self.assertFalse(plan.questions,plan.questions)
         plan.appointment_id,plan.client_id=10,20
+        plan.steps=[Step('pay_membership_topup_account','',p) for p in plan.membership_topup['payments']]+[Step('pay_membership',''),*plan.steps[-2:]]
         await prepare_plan(plan,self.alt)
         self.assertFalse(self.f.posts)
         return plan

@@ -97,13 +97,13 @@ def membership_balance(member):
     return remaining, total
 
 
-def verify_membership_redemption(payment, sale, transactions, document_id):
+def verify_membership_redemption(payment, sale, transactions, document_id, *, service_item=None, expected_remaining=0):
     """Один визит может породить use (9) и price recalculation (10).
 
     Число визитов проверяется по изменению баланса, а не по числу денежных строк.
     Коррекция обязана относиться к тому же документу, услуге и абонементу.
     """
-    items = sale["state"]["items"]
+    items = [service_item] if service_item is not None else sale["state"]["items"]
     if len(items) != 1 or sum(row.get("type_id") == 9 for row in transactions) != 1:
         fail("Не подтверждена единственная операция использования абонемента.")
     membership_id = payment["method"]["loyalty_abonement_id"]
@@ -121,7 +121,7 @@ def verify_membership_redemption(payment, sale, transactions, document_id):
     except (InvalidOperation, KeyError, ValueError):
         fail("Сумма использования абонемента и пересчёта не совпала с суммой визита.")
     balances = {membership_balance(row.get("loyalty_abonement", {})) for row in transactions}
-    if balances != {(payment["before"] - 1, payment["total"])} or due(sale) != 0:
+    if balances != {(payment["before"] - 1, payment["total"])} or due(sale) != expected_remaining:
         fail("Не подтверждено списание ровно одного визита с абонемента.")
     return f"{payment['before'] - 1}/{payment['total']}"
 
@@ -166,11 +166,13 @@ class VisitClosing:
     async def prepare_execution(self, appt, plan, *, preview=False, _purchase_checks_only=False):
         from altegio import Prepared
         if plan.membership_topup and not _purchase_checks_only:
-            from membership_topup import prepare_topup
-            return await prepare_topup(self, appt, plan, preview=preview)
+            from visit_checkout import prepare
+            return await prepare(self, appt, plan, preview=preview)
         if plan.membership_purchase and not _purchase_checks_only:
-            from membership_purchase import prepare_purchase
-            return await prepare_purchase(self, appt, plan, preview=preview)
+            from visit_checkout import prepare
+            return await prepare(self, appt, plan, preview=preview)
+        if not _purchase_checks_only:
+            self._visit_checkout=None
         self._closing = None
         kinds = [step.kind for step in plan.steps]
         if any(kind in ("set_promo", "create_certificate") for kind in kinds):
@@ -491,7 +493,13 @@ class VisitClosing:
     async def mark_attended(self, appt):
         self._context_for(appt)
         sale = await self._unchanged()
-        if due(sale) != 0 or self._closing["next_index"] != len(self._closing["payments"]):
+        approved=self._closing.get('approved_goods_debt')
+        expected=approved['amount'] if approved else 0
+        if approved:
+            from financial_context import item_debt
+            if item_debt(sale,approved['item'])[0]!=expected:
+                fail('Долг покупки в карточке визита изменился перед закрытием.')
+        if due(sale) != expected or self._closing["next_index"] != len(self._closing["payments"]):
             fail("Оплаты ещё не завершены. Статус не изменён.")
         raw = await self._raw_record(appt.id)
         if raw.get("attendance") not in (1, 2) or source_fingerprint(raw, guest=self._closing.get("guest", False)) != self._closing["source"]:

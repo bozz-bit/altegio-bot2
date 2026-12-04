@@ -7,6 +7,7 @@ from altegio import Altegio, AltegioError, Appointment, same_name
 from schemas import Report
 from price_book import identity as service_identity
 from service_descriptions import is_zone_description
+from name_matching import corroborated_name, service_agrees
 
 
 async def match_report(parsed: dict, alt: Altegio, today: date) -> Appointment | None:
@@ -41,6 +42,12 @@ async def match_report(parsed: dict, alt: Altegio, today: date) -> Appointment |
     rows = await alt.list_confirmed_appointments(day)
     found = [row for row in rows if same_name(row.client_name, report.client)
              and (not report.time or row.dt.strftime("%H:%M") == datetime.strptime(report.time, "%H:%M").strftime("%H:%M"))]
+    if not found and not any(same_name(row.client_name,report.client) for row in rows):
+        found=[row for row in rows if corroborated_name(parsed,row)]
+    if len(found)>1:
+        narrowed=[row for row in found if service_agrees(parsed,row)]
+        if len(narrowed)==1:
+            found=narrowed
     if not found:
         raise AltegioError(f"За {day:%d.%m.%Y} не найдена подходящая подтверждённая запись. Уточните имя, дату текущего визита или филиал.")
     if len(found) != 1:
@@ -63,7 +70,7 @@ def appointment_context(appointment: Appointment) -> dict:
 def bind_report(parsed: dict, appointment: Appointment) -> dict:
     result = copy.deepcopy(parsed)
     questions = result.setdefault("questions", [])
-    if result.get("client") and not same_name(result["client"], appointment.client_name):
+    if result.get("client") and not same_name(result["client"], appointment.client_name) and not corroborated_name(result,appointment):
         questions.append("Имя в отчёте отличается от выбранного клиента. Выберите правильную запись.")
     else:
         result["client"] = appointment.client_name

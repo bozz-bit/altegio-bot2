@@ -26,9 +26,11 @@ def report_candidate(text):
     if not isinstance(text, str) or not 10 <= len(text) <= 12000:
         return False
     value = text.casefold().replace('ё', 'е')
-    if re.search(r'количество\s+клиентов|расходники|новые\s+клиенты',value):
+    if re.search(r'^\s*(?:план\s+продаж\s+на\s+день|работаем\s+с\s+этим\s+прайсом)\b',value):
+        return False  # Объявления в группе не задают правила обработки визитов.
+    if re.search(r'количество\s*клиентов|кол(?:-во|\.)\s*клиентов|расходники|новые\s+клиенты|итог\s+(?:дня|смены|кассы)|итого\s+в\s+кассе|взаиморасч[её]т|^\s*всего\s*:',value,re.M):
         return False  # Итог смены, а не отчёт по одному клиенту.
-    if len([line for line in value.splitlines() if line.strip()])<2 and not re.search(r'\b\d{1,2}[:.]\d{2}\b',value):
+    if len([line for line in value.splitlines() if line.strip()])<2 and not re.search(r'\b(?:[01]?\d|2[0-3]):[0-5]\d\b',value):
         return False
     markers = [r'след(?:ующ(?:ая|ий|ее))?\s*(?:сеанс|визит|приход|оплат|процедур)', r'\b(?:оплат|налич|перевод|итого|общ\s*:|залог|предоплат)',
                r'\b(?:по\s*аб|абонемент|без\s*аб|по\s*акци|\d+\s*[сc]\s+\d+\s*/\s*\d+)', r'\d[\d .]{3,}']

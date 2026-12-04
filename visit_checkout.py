@@ -1,0 +1,297 @@
+"""Loyalty sales and all received money belong to the current visit card.
+
+New memberships are visit products. For an old membership a paid gift card is
+issued on this visit and immediately redeemed against that membership's debt;
+the cash receipt is recorded once, on the current visit, never on the old sale.
+"""
+import asyncio
+import copy
+from datetime import datetime
+
+from financial_context import financial_context, item_debt
+from loyalty_data import client_loyalty
+from membership_purchase import certificate_valid, products_catalog
+from rules import Step,visit_checkout_steps
+from visit_closing import digest, due, fail, integer, membership_balance, source_fingerprint, state_fingerprint, verify_membership_redemption
+from visit_goods import append, product_line, read
+
+
+async def bridge_products(alt, amount, staff):
+    kinds=[]
+    for page in range(1,101):
+        rows=(await alt._request('GET',f'/locations/{alt.location_id}/loyalty/gift_card_types/search',params={'page':page,'page_size':100}))['data']
+        if not isinstance(rows,list):
+            fail('Не получен полный каталог сертификатов для доплаты в текущем визите.')
+        kinds.extend(rows)
+        if len(rows)<100:break
+    else:fail('Каталог сертификатов загружен не полностью.')
+    products,storages=await asyncio.gather(products_catalog(alt),alt._request('GET',f'/storages/{alt.location_id}'))
+    warehouses=[r for r in storages['data'] if r.get('for_sale')==1]
+    if len(warehouses)!=1:
+        fail('Не найден единственный склад продажи сертификатов в карточке визита.')
+    offers={}
+    for kind in kinds:
+        face=integer(kind.get('balance'))
+        if face<=0 or face>amount or kind.get('item_type_id') not in (0,2,4) or kind.get('is_multi') is not True or kind.get('expiration_type_id')!=0:
+            continue
+        matches=[p for p in products if p.get('loyalty_certificate_type_id')==kind['id'] and not p.get('deleted') and not p.get('is_archived') and integer(p.get('cost'))==face]
+        if len(matches)!=1:continue
+        p=matches[0]
+        offers.setdefault(face,[]).append({'type':kind['id'],'product':integer(p.get('good_id'),positive=True),
+            'unit':integer(p.get('unit_id'),positive=True),'storage':warehouses[0]['id'],'staff':staff,'amount':face})
+    # At most one of each existing denomination: no repeated codes or invented nominal.
+    coins=[rows[0] for _,rows in sorted(offers.items(),reverse=True) if len(rows)==1]
+    combinations={0:[]}
+    for coin in coins:
+        for subtotal,chosen in list(combinations.items()):
+            total=subtotal+coin['amount']
+            if total<=amount and len(chosen)<12 and (total not in combinations or len(combinations[total])>len(chosen)+1):
+                combinations[total]=chosen+[coin]
+        if len(combinations)>100000:
+            fail('Не удалось подобрать точные сертификаты без изменения номиналов.')
+    if amount not in combinations:
+        fail('Для доплаты в текущем визите не найдены сертификаты с точной общей суммой. Деньги не проведены.')
+    return combinations[amount]
+
+
+async def prepare(alt,appt,plan,*,preview):
+    alt._visit_checkout=None
+    mode='purchase' if plan.membership_purchase else 'topup'
+    legacy=copy.deepcopy(plan)
+    if mode=='purchase':
+        from membership_purchase import prepare_purchase
+        # Read-only reuse: the legacy writer is never used by this flow.
+        prepared=await prepare_purchase(alt,appt,legacy,preview=True)
+        previous=alt._purchase
+        offer=previous['offer']
+        products=[{'type':offer['type'],'product':offer['product'],'unit':offer['unit'],'storage':offer['storage'],
+                   'staff':appt.team_member_id,'amount':offer['price']}]
+        base=previous['base']
+    else:
+        from membership_topup import prepare_topup
+        legacy.steps=[Step('pay_membership_topup_account','',p) for p in plan.membership_topup['payments']]+[Step('pay_membership',''),*plan.steps[-2:]]
+        prepared=await prepare_topup(alt,appt,legacy,preview=True)
+        previous=alt._topup
+        offer=previous['offer']
+        products=await bridge_products(alt,sum(p['amount'] for p in offer['payments']),appt.team_member_id)
+        base=previous['base']
+    record=await read(alt,appt)
+    # Receipts are selected from this visit, not from the older membership document.
+    account_payments=[]
+    spec=plan.membership_purchase if mode=='purchase' else plan.membership_topup
+    for payment in spec['payments']:
+        cash=payment['method']=='cash'
+        options=[p for p in base['sale']['payment_methods'] if p.get('slug')=='account' and p.get('is_applicable') is True and (p.get('account') or {}).get('is_cash') is cash]
+        if len(options)!=1:fail('В карточке текущего визита не найдена единственная касса для оплаты.')
+        account_payments.append({'method':{'slug':'account','account_id':integer(options[0].get('account_id'),positive=True)},'cash':cash,'amount':payment['amount']})
+    quote=dict(prepared.quote,version=6,visit_checkout={'mode':mode,'record':digest(record),'products':products,'payments':account_payments})
+    if not preview and quote!=plan.execution_quote:
+        fail('Перед оплатой изменилась карточка визита, покупка, сертификат или касса. Ничего не проведено.')
+    if preview:
+        # Legacy preflight has computed the exact final comment using the verified debt.
+        plan.steps[-1].args['comment_template']=legacy.steps[-1].args['comment_template']
+        plan.steps[-1].text=legacy.steps[-1].text
+        visit_checkout_steps(plan,mode)
+    prepared.quote=quote
+    prepared.summary=[f'Покупка и все денежные оплаты — в карточке визита {appt.dt:%d.%m.%Y %H:%M}.',*prepared.summary]
+    alt._visit_checkout={'mode':mode,'plan':plan,'appt':appt,'offer':offer,'products':products,'record':record,
+        'prepared':prepared,'base':base,'sale':base['sale'],'accounts':account_payments,'paid':0,'added':False,
+        'redeemed':False,'certificate_paid':False,'bridge_applied':False,'items':[],'cards':[],
+        'member':offer.get('membership'),'balance_before':offer.get('before',offer.get('total')),
+        'old_sale':previous.get('sale'),'card_number':previous.get('card_number','')}
+    alt._closing=base
+    return prepared
+
+
+def context(alt,appt):
+    ctx=getattr(alt,'_visit_checkout',None)
+    if not ctx or (ctx['appt'].id,ctx['appt'].client_id,ctx['appt'].location_id)!=(appt.id,appt.client_id,alt.location_id):
+        fail('Не подготовлены операции в карточке этого визита.')
+    return ctx
+
+
+async def unchanged(alt,ctx):
+    alt._closing=ctx['base']
+    alt._closing['sale']=ctx['sale']
+    return await alt._unchanged()
+
+
+async def add_products(alt,appt):
+    ctx=context(alt,appt)
+    if ctx['added']:fail('Товары уже добавлены в визит. Повтор запрещён.')
+    await unchanged(alt,ctx)
+    codes=[]
+    for product in ctx['products']:
+        data=(await alt._request('GET',f'/loyalty/generate_code/{alt.location_id}/{product["product"]}'))['data']
+        code=str(data.get('code') or '').strip()
+        if not code or code in codes:fail('Не получены уникальные коды товаров лояльности.')
+        codes.append(code)
+    await append(alt,appt,ctx['record'],[product_line(p,p['amount'],n) for p,n in zip(ctx['products'],codes)])
+    sale=await alt._sale(ctx['base']['document'])
+    old={i['id']:i for i in ctx['sale']['state']['items']}
+    additions=[i for i in sale['state']['items'] if i['id'] not in old]
+    alt.last_result={'visit_document':ctx['base']['document'],'product_items':[i['id'] for i in additions]}
+    if any(next((i for i in sale['state']['items'] if i['id']==key),None)!=value for key,value in old.items()) or sale['state']['payment_transactions']!=ctx['sale']['state']['payment_transactions'] or sale['state']['loyalty_transactions']!=ctx['sale']['state']['loyalty_transactions'] or len(additions)!=len(ctx['products']):
+        fail('Состав текущего визита после добавления товаров не подтверждён. Повтор запрещён.')
+    loyalty=await client_loyalty(alt,appt.client_id)
+    for product,number in zip(ctx['products'],codes):
+        items=[i for i in additions if i.get('good_id')==product['product'] and i.get('cost_to_pay_total')==product['amount'] and i.get('amount')==1]
+        if len(items)!=1:fail('Товар или его цена в карточке визита отличаются от плана.')
+        item=items[0]
+        transaction=(await alt._request('GET',f'/storage_operations/goods_transactions/{alt.location_id}/{item["id"]}'))['data']
+        if any(transaction.get(key)!=value for key,value in {'id':item['id'],'document_id':ctx['base']['document'],
+                'company_id':alt.location_id,'client_id':appt.client_id,'good_id':product['product'],
+                'master_id':appt.team_member_id,'storage_id':product['storage'],'type_id':1}.items()) or transaction.get('deleted') or integer(transaction.get('cost'))!=product['amount'] or transaction.get('amount') not in (1,-1):
+            fail('Покупка не подтверждена в документе текущего визита и карточке этого клиента.')
+        try:
+            sold_day=datetime.fromisoformat(transaction['create_date']).date()
+        except (ValueError,TypeError,KeyError):
+            fail('Не получена дата продажи товара внутри визита.')
+        if sold_day!=appt.dt.date():fail('Дата продажи товара отличается от даты текущего визита.')
+        rows=loyalty['abonements'] if ctx['mode']=='purchase' else loyalty['certificates']
+        issued=[r for r in rows if r.get('goods_transaction_id')==item['id'] and str(r.get('number') or '')==number and (r.get('type') or {}).get('id')==product['type']]
+        if len(issued)!=1:fail('Не подтверждена выдача товара лояльности внутри текущего визита.')
+        ctx['items'].append(item['id'])
+        if ctx['mode']=='purchase':
+            member=issued[0]
+            if integer(member.get('united_balance',member.get('united_balance_services_count')))!=ctx['offer']['total']:
+                fail('Начальный остаток нового абонемента не подтверждён.')
+            ctx['member']=member['id']
+            alt.last_result.update(membership=member['id'],purchase_item=item['id'])
+        else:
+            ctx['cards'].append({'id':issued[0]['id'],'number':number,'amount':product['amount'],'item':item['id']})
+    if due(sale)!=due(ctx['sale'])+sum(p['amount'] for p in ctx['products']):
+        fail('Сумма товаров в текущем визите не совпала с планом.')
+    ctx['sale'],ctx['added']=sale,True
+    ctx['base']['sale']=sale
+
+
+async def redeem(alt,appt):
+    ctx=context(alt,appt)
+    if not ctx['added'] or ctx['redeemed']:fail('Нарушен порядок списания сеанса в карточке визита.')
+    before=await unchanged(alt,ctx)
+    options=[p for p in before['payment_methods'] if p.get('slug')=='loyalty_abonement' and p.get('loyalty_abonement_id')==ctx['member'] and p.get('is_applicable') is True and p.get('applicable_count')==1]
+    amount=ctx['base']['prepared'].quote['due']
+    if len(options)!=1 or integer(options[0].get('applicable_amount'))!=amount:
+        fail('Абонемент не покрывает ровно услугу текущего визита.')
+    option=options[0]
+    balance,total=membership_balance(option['loyalty_abonement'])
+    if balance!=ctx['balance_before'] or total!=ctx['offer']['total']:fail('Остаток выбранного абонемента изменился.')
+    payment={'method':{'slug':'loyalty_abonement','loyalty_abonement_id':ctx['member']}}
+    if option['loyalty_abonement'].get('number'):payment['number']=str(option['loyalty_abonement']['number'])
+    await alt._request('POST',f'/locations/{alt.location_id}/sale/{ctx["base"]["document"]}/payment',json={'payment':payment})
+    after=await alt._sale(ctx['base']['document'])
+    old={r['id']:r for r in before['state']['loyalty_transactions']}
+    added=[r for r in after['state']['loyalty_transactions'] if r['id'] not in old]
+    alt.last_result={'document':ctx['base']['document'],'membership':ctx['member'],'transaction_ids':[r['id'] for r in added]}
+    if before['state']['items']!=after['state']['items'] or before['state']['payment_transactions']!=after['state']['payment_transactions'] or any(next((r for r in after['state']['loyalty_transactions'] if r['id']==key),None)!=row for key,row in old.items()):
+        fail('После списания сеанса изменились другие оплаты.')
+    service_items=ctx['base']['sale']['state']['items']
+    service_items=[i for i in service_items if i.get('service_id')]
+    expected_due=due(before)-amount
+    verify_membership_redemption({'method':payment['method'],'before':balance,'total':total,'amount':amount},after,added,ctx['base']['document'],service_item=service_items[0],expected_remaining=expected_due)
+    ctx['sale'],ctx['redeemed']=after,True
+    ctx['base']['sale']=after
+    return f'{balance-1}/{total}'
+
+
+async def payment(alt,ctx,document,payload,targets,*,old_sale=False):
+    await unchanged(alt,ctx)
+    before=await alt._sale(document)
+    expected=ctx['old_sale'] if old_sale else ctx['sale']
+    if state_fingerprint(before)!=state_fingerprint(expected):fail('Документ оплаты изменился перед проводкой.')
+    amount=integer(payload['amount'],positive=True)
+    methods=[p for p in before['payment_methods'] if p.get('is_applicable') is True and all(p.get(k)==v for k,v in payload['method'].items())]
+    if len(methods)!=1 or integer(methods[0].get('applicable_amount'))<amount or (methods[0].get('is_partial_allowed') is False and integer(methods[0].get('applicable_amount'))!=amount):
+        fail('Способ оплаты или доступная сумма изменились.')
+    key='payment_transactions' if payload['method']['slug']=='account' else 'loyalty_transactions'
+    other='loyalty_transactions' if key=='payment_transactions' else 'payment_transactions'
+    await alt._request('POST',f'/locations/{alt.location_id}/sale/{document}/payment',json={'payment':payload})
+    after=await alt._sale(document)
+    old={r['id']:r for r in before['state'][key]}
+    additions=[r for r in after['state'][key] if r['id'] not in old]
+    alt.last_result={'document':document,'transaction_ids':[r['id'] for r in additions]}
+    if not additions or any(next((r for r in after['state'][key] if r['id']==identity),None)!=row for identity,row in old.items()) or before['state'][other]!=after['state'][other] or before['state']['items']!=after['state']['items']:
+        fail('Не подтверждена отдельная операция оплаты. Повтор запрещён.')
+    source='account_id' if key=='payment_transactions' else 'loyalty_certificate_id'
+    if any(r.get(source)!=payload['method'][source] or r.get('document_id')!=document or r.get('sale_item_id') not in targets for r in additions) or sum(integer(r.get('amount'),positive=True) for r in additions)!=amount or due(after)!=due(before)-amount:
+        fail('Сумма, касса/сертификат или позиция оплаты не подтверждены.')
+    if key=='loyalty_transactions' and any(r.get('type_id')!=8 for r in additions):
+        fail('Не подтверждено списание сертификата.')
+    ctx['old_sale' if old_sale else 'sale']=after
+    if not old_sale:ctx['base']['sale']=after
+    return additions
+
+
+async def check_card(alt,appt,card_id,balance):
+    cards=(await client_loyalty(alt,appt.client_id))['certificates']
+    matches=[c for c in cards if c['id']==card_id]
+    if not matches and balance==0:
+        cards=(await client_loyalty(alt,appt.client_id,certificate_statuses=['redeemed']))['certificates']
+        matches=[c for c in cards if c['id']==card_id]
+    if len(matches)!=1 or integer(matches[0].get('balance'))!=balance:
+        fail('Не подтверждён точный остаток сертификата; повтор запрещён.')
+    return matches[0]
+
+
+async def pay_certificate(alt,appt):
+    ctx=context(alt,appt)
+    if ctx['mode']!='purchase' or not ctx['redeemed'] or ctx['certificate_paid']:fail('Нарушен порядок оплаты сертификатом.')
+    card=ctx['offer']['certificate']
+    if card:
+        current=await check_card(alt,appt,card['id'],card['before'])
+        if not certificate_valid(current) or str(current.get('number') or '')!=ctx['card_number']:fail('Сертификат изменился перед оплатой.')
+        await payment(alt,ctx,ctx['base']['document'],{'method':{'slug':'loyalty_certificate','loyalty_certificate_id':card['id']},'amount':card['amount'],'number':ctx['card_number']},set(ctx['items']))
+        await check_card(alt,appt,card['id'],card['before']-card['amount'])
+    ctx['certificate_paid']=True
+
+
+async def pay_account(alt,appt,args):
+    ctx=context(alt,appt)
+    spec=ctx['plan'].membership_purchase if ctx['mode']=='purchase' else ctx['plan'].membership_topup
+    if not ctx['redeemed'] or (ctx['mode']=='purchase' and not ctx['certificate_paid']) or ctx['paid']>=len(ctx['accounts']) or args!=spec['payments'][ctx['paid']]:
+        fail('Нарушен порядок денежной оплаты текущего визита.')
+    p=ctx['accounts'][ctx['paid']]
+    before=await unchanged(alt,ctx)
+    matches=[m for m in before['payment_methods'] if m.get('account_id')==p['method']['account_id'] and m.get('slug')=='account']
+    if len(matches)!=1 or (matches[0].get('account') or {}).get('is_cash') is not p['cash']:fail('Тип кассы изменился.')
+    await payment(alt,ctx,ctx['base']['document'],{'method':p['method'],'amount':p['amount']},set(ctx['items']))
+    ctx['paid']+=1
+
+
+async def apply_topup(alt,appt):
+    ctx=context(alt,appt)
+    if ctx['mode']!='topup' or not ctx['redeemed'] or ctx['paid']!=len(ctx['accounts']) or ctx['bridge_applied'] or due(ctx['sale'])!=0:
+        fail('Доплата в текущем визите ещё не оплачена или уже зачтена.')
+    offer=ctx['offer']
+    for card in ctx['cards']:
+        current=await check_card(alt,appt,card['id'],card['amount'])
+        if not certificate_valid(current):fail('Сертификат доплаты не активен.')
+        # Only the old selected membership item may remain unpaid in that document.
+        old=await alt._sale(offer['document'])
+        if item_debt(old,offer['item'])[0]!=due(old):fail('Изменилось распределение долга старого абонемента.')
+        await payment(alt,ctx,offer['document'],{'method':{'slug':'loyalty_certificate','loyalty_certificate_id':card['id']},'amount':card['amount'],'number':card['number']},{offer['item']},old_sale=True)
+        await check_card(alt,appt,card['id'],0)
+    if item_debt(ctx['old_sale'],offer['item'])[0]!=offer['debt']:fail('После доплаты долг не совпал с проверенным отчётом.')
+    ctx['bridge_applied']=True
+
+
+async def finish(alt,appt):
+    ctx=context(alt,appt)
+    if not ctx['redeemed'] or ctx['paid']!=len(ctx['accounts']) or (ctx['mode']=='purchase' and not ctx['certificate_paid']) or (ctx['mode']=='topup' and not ctx['bridge_applied']):
+        fail('Операции оплаты в карточке визита не завершены.')
+    await unchanged(alt,ctx)
+    expected=ctx['offer']['debt'] if ctx['mode']=='purchase' else 0
+    if due(ctx['sale'])!=expected:fail('Остаток документа текущего визита не совпал с планом.')
+    current_members=(await client_loyalty(alt,appt.client_id))['abonements']
+    selected=[m for m in current_members if m['id']==ctx['member']]
+    if len(selected)!=1 or integer(selected[0].get('united_balance',selected[0].get('united_balance_services_count')))!=ctx['balance_before']-1:
+        fail('После оплаты не подтверждён итоговый остаток выбранного абонемента.')
+    finance=await financial_context(alt,await alt._raw_record(appt.id),ctx['member'],ctx['offer']['debt'],ctx['plan'].reported_prepayment)
+    ctx['prepared'].quote=dict(ctx['prepared'].quote,financial_context=finance)
+    ctx['base']['prepared']=ctx['prepared']
+    ctx['base']['payments']=[]
+    ctx['base']['next_index']=0
+    if ctx['mode']=='purchase':
+        ctx['base']['approved_goods_debt']={'item':ctx['items'][0],'amount':expected}
+    alt._closing=ctx['base']

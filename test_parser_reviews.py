@@ -1,0 +1,54 @@
+"""Reviewed extraction is scoped data; live financial validation is still required."""
+import sqlite3
+import unittest
+from unittest.mock import AsyncMock
+
+from pydantic import ValidationError
+
+from parser_cache import CachedParser
+from schemas import Report
+
+
+class ParserReviewTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.db=sqlite3.connect(':memory:')
+        self.result=Report(client='Клиент',time='10:00',report_date={'day':3,'month':12,'year':2026},
+                           main_services=[],promo=False,deposit_used=0,payments=[],membership_visit=True,
+                           pledge=0,next_service=None,next_visit={'day':4,'month':1,'time':None},
+                           total=None,questions=[]).model_dump()
+        self.parser=AsyncMock(return_value=self.result)
+        self.cache=CachedParser(self.db,self.parser)
+
+    def tearDown(self):
+        self.db.close()
+
+    async def test_exact_review_avoids_ai_and_returns_fresh_validated_data(self):
+        self.cache.remember_reviewed('Исходный отчёт',self.result,owner=1,location=2,reviewer='Codex')
+        value=await self.cache('Исходный отчёт',owner=1,location=2)
+        value['client']='Changed'
+        again=await self.cache('Исходный отчёт',owner=1,location=2)
+        self.assertEqual(again['client'],'Клиент')
+        self.parser.assert_not_awaited()
+        self.assertEqual(self.db.execute('SELECT reviewer,hits FROM parser_reviews').fetchone(),('Codex',2))
+
+    async def test_owner_branch_history_and_rules_changes_invalidate_review(self):
+        for kwargs in ({'owner':3,'location':2},{'owner':1,'location':3},
+                       {'owner':1,'location':2,'history':[{'role':'user','content':'Поправка'}]},
+                       {'owner':1,'location':2,'memories':['Новое правило']}):
+            with self.subTest(kwargs=kwargs):
+                self.cache.remember_reviewed('Исходный отчёт',self.result,owner=1,location=2,reviewer='Codex')
+                await self.cache('Исходный отчёт',**kwargs)
+        self.assertEqual(self.parser.await_count,4)
+        self.cache.version='changed'
+        await self.cache('Исходный отчёт',owner=1,location=2)
+        self.assertEqual(self.parser.await_count,5)
+
+    async def test_invalid_or_expired_reviews_are_not_trusted(self):
+        with self.assertRaises(ValidationError):
+            self.cache.remember_reviewed('Отчёт',dict(self.result,payments=[{'method':'cash','amount':-1}]),owner=1,location=2,reviewer='Codex')
+        with self.assertRaises(ValueError):
+            self.cache.remember_reviewed('Отчёт',self.result,owner=1,location=2,reviewer='')
+        self.cache.remember_reviewed('Отчёт',self.result,owner=1,location=2,reviewer='Codex')
+        self.db.execute('UPDATE parser_reviews SET created=0')
+        await self.cache('Отчёт',owner=1,location=2)
+        self.parser.assert_awaited_once()

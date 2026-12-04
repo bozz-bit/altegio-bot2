@@ -5,7 +5,7 @@ from unittest.mock import patch, AsyncMock
 
 from altegio import AltegioError
 from executor import prepare_plan, execute
-from rules import build_plan
+from rules import Step,build_plan
 import test_closing as closing_fixture
 from test_altegio import LOCATION
 from test_rules import SYMBAT
@@ -41,8 +41,16 @@ class PurchaseTests(unittest.IsolatedAsyncioTestCase):
         self.mode = None
         self.patch = patch.object(self.alt, '_request', new=self.request)
         self.patch.start()
+        # Historical separate-document flows remain tested for manual recovery only.
+        # New production dispatch is covered by test_visit_checkout.
+        async def legacy_prepare(appt,plan,*,preview=False):
+            from membership_purchase import prepare_purchase
+            return await prepare_purchase(self.alt,appt,plan,preview=preview)
+        self.legacy_dispatch=patch.object(self.alt,'prepare_execution',new=legacy_prepare)
+        self.legacy_dispatch.start()
 
     def tearDown(self):
+        self.legacy_dispatch.stop()
         self.patch.stop()
         self.f.tearDown()
 
@@ -125,6 +133,11 @@ class PurchaseTests(unittest.IsolatedAsyncioTestCase):
         plan = build_plan(report(**updates), date(2026, 11, 21), LOCATION)
         self.assertFalse(plan.questions)
         plan.appointment_id, plan.client_id = 10, 20
+        # Replay a historical plan; fresh rules always construct visit-card checkout.
+        ending=plan.steps[-2:]
+        plan.steps=[Step('create_membership_document',''),Step('sell_membership',''),Step('pay_purchase_certificate','')]
+        plan.steps += [Step('pay_purchase_account','',p) for p in plan.membership_purchase['payments']]
+        plan.steps += [Step('pay_membership',''),*ending]
         await prepare_plan(plan, self.alt)
         self.assertEqual(self.f.posts, [])
         return plan

@@ -235,9 +235,7 @@ def topup_plan(plan, r, today, *, skip_next=False):
                                'session':r.membership_session,'price':r.membership_price,
                                'debt_before':r.debt_before,'debt':r.debt,
                                'payments':[p.model_dump() for p in r.payments]}
-    normal.steps = [Step('pay_membership_topup_account',
-                        f'Доплата по существующему абонементу: {"наличные" if p.method=="cash" else "перевод"} {money(p.amount)}',
-                        p.model_dump()) for p in r.payments] + normal.steps
+    visit_checkout_steps(normal,'topup')
     return normal
 
 
@@ -269,14 +267,7 @@ def purchase_plan(plan, report, today):
                                 "payments": [p.model_dump() for p in r.payments], "debt": r.debt}
     if r.prepayment_left is not None:
         plan.membership_purchase["prepayment_left"] = r.prepayment_left
-    plan.steps = [Step("create_membership_document", "Создать отдельный документ продажи абонемента"),
-                  Step("sell_membership", "Оформить новый абонемент на клиента и принявшего мастера"),
-                  Step("pay_purchase_certificate", "Оплатить покупку проверенным остатком сертификата, если он используется")]
-    for payment in r.payments:
-        label = "наличные" if payment.method == "cash" else "перевод"
-        plan.steps.append(Step("pay_purchase_account", f"Оплата покупки абонемента: {label} {money(payment.amount)}", payment.model_dump()))
-    plan.steps.extend([Step("pay_membership", "Списать первый сеанс с нового абонемента"),
-                       Step("mark_attended", "Текущий визит: «пришла», комментарий сохранить")])
+    plan.steps = [Step("mark_attended", "Текущий визит: «пришла», комментарий сохранить")]
     comment = "ост {balance}" + (f" долг {r.debt}" if r.debt else "")
     if r.prepayment_left:
         comment += f" пред {r.prepayment_left}"
@@ -284,4 +275,21 @@ def purchase_plan(plan, report, today):
     if r.next_visit.time is None:
         args["auto_time"] = True
     plan.steps.append(Step("create_next", f"Следующая запись {nv:%d.%m.%Y %H:%M}, «ожидает»; комментарий: {comment}", args))
+    visit_checkout_steps(plan,'purchase')
     return plan
+
+
+def visit_checkout_steps(plan,mode):
+    """All new money is received on the current visit card."""
+    ending=plan.steps[-2:]
+    spec=plan.membership_purchase if mode=='purchase' else plan.membership_topup
+    steps=[Step('add_visit_membership' if mode=='purchase' else 'add_visit_topup_certificates',
+                'Добавить абонемент в карточку текущего визита' if mode=='purchase' else 'Оформить сертификаты доплаты в карточке текущего визита'),
+           Step('redeem_visit_membership','Списать один сеанс с выбранного абонемента')]
+    if mode=='purchase':
+        steps.append(Step('pay_visit_certificate','Зачесть проверенный сертификат в покупку внутри визита'))
+    for payment in spec['payments']:
+        steps.append(Step('pay_visit_account',f'Оплата в текущем визите: {"наличные" if payment["method"]=="cash" else "перевод"} {money(payment["amount"])}',payment))
+    if mode=='topup':
+        steps.append(Step('apply_visit_topup_certificates','Погасить долг выбранного абонемента оплаченными сертификатами этого визита'))
+    plan.steps=steps+ending

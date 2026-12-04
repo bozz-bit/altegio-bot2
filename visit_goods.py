@@ -1,0 +1,93 @@
+"""Append loyalty products through the same whole-visit save used by Altegio UI."""
+import copy
+
+from visit_closing import digest, fail, integer
+
+INCLUDES = ('attendance_service_items','attendance_service_items.assistants',
+            'attendance_service_items.attendance_service_composite.composite_service',
+            'attendance_good_items','attendance_good_items.marks','attendance_good_items.loyalty_abonement',
+            'attendance_good_items.loyalty_certificate','resource_instances','labels','comer',
+            'custom_field_values','client_notification_settings','duration_details')
+
+
+def save_record(payload, appt):
+    rows=payload.get('data')
+    if not isinstance(rows,list) or len(rows)!=1 or str(rows[0].get('id'))!=str(appt.id):
+        fail('Добавление товара разрешено только в одиночный проверенный визит.')
+    row=rows[0]
+    a=row['attributes']
+    if (a.get('company_id'),a.get('client_id'),a.get('staff_id'))!=(appt.location_id,appt.client_id,appt.team_member_id) or a.get('attendance') not in (1,2) or a.get('activity_id') or a.get('is_sale_bill_printed'):
+        fail('Карточка визита изменилась или не допускает продажу абонемента.')
+    included={(r['type'],str(r['id'])):r for r in payload.get('included',[])}
+    if len(included)!=len(payload.get('included',[])):
+        fail('Altegio вернул повторяющиеся данные карточки визита.')
+
+    def related(resource,name,many=False):
+        if name not in resource.get('relationships',{}):
+            fail('Не удалось прочитать все поля карточки визита. Сохранение отменено.')
+        identifiers=resource['relationships'][name]['data']
+        if identifiers is None:
+            return [] if many else None
+        identifiers=identifiers if many else [identifiers]
+        try:
+            values=[included[(r['type'],str(r['id']))] for r in identifiers]
+        except (KeyError,TypeError):
+            fail('Не загружена связанная часть карточки визита.')
+        return values if many else values[0]
+
+    # Fresh monetary flows start before any product has been added. Existing products
+    # (especially previously issued memberships) must never be re-saved or re-issued.
+    if related(row,'attendance_good_items',True):
+        fail('В визите уже есть товары. Повторная продажа автоматически не выполняется.')
+    services=[]
+    assistants=[]
+    for service in related(row,'attendance_service_items',True):
+        fields=service['attributes']
+        if related(service,'attendance_service_composite') is not None:
+            fail('Составная услуга требует отдельной проверки перед добавлением товара.')
+        services.append(dict(id=integer(service['id'],positive=True),composite_service_id=None,
+                             **{key:fields[key] for key in ('service_id','quantity','cost_per_unit','manual_cost','discount_percent')}))
+        for assistant in related(service,'assistants',True):
+            assistants.append(dict(service_id=fields['service_id'],**assistant['attributes']))
+    if not services:
+        fail('Не получена услуга карточки визита.')
+    duration=related(row,'duration_details')['attributes']
+    notifications=related(row,'client_notification_settings')['attributes']
+    custom=related(row,'custom_field_values',True)
+    comer=related(row,'comer')
+    if comer:
+        fail('Визит с дополнительным посетителем требует отдельной проверки.')
+    result={k:a[k] for k in ('external_id','staff_id','date','duration','comment','custom_color','clients_count')}
+    result.update(id=appt.id,client_id=appt.client_id,
+                  attendance_status_slug=a['attendance_status_slug'],
+                  technical_break_duration=duration['technical_break_duration'],
+                  resource_instance_ids=[integer(r['id'],positive=True) for r in related(row,'resource_instances',True)],
+                  label_ids=[integer(r['id'],positive=True) for r in related(row,'labels',True)],
+                  custom_field_values=[{k:r['attributes'][k] for k in ('code','value')} for r in custom],
+                  comer=None,client_notification_settings=notifications,
+                  is_instant_sms_notification_required=False,assistants=assistants,
+                  attendance_service_items=services,attendance_good_items=[])
+    return result
+
+
+async def read(alt,appt):
+    payload=await alt._request('GET',f'/locations/{alt.location_id}/attendances/record_{appt.id}/appointments',
+                               api_version=2,params=[('include[]',key) for key in INCLUDES])
+    return save_record(payload,appt)
+
+
+async def append(alt,appt,expected,products):
+    fresh=await read(alt,appt)
+    if digest(fresh)!=digest(expected):
+        fail('Перед продажей изменилась карточка визита. Ничего не добавлено.')
+    record=copy.deepcopy(fresh)
+    record['attendance_good_items']=products
+    await alt._request('POST',f'/locations/{alt.location_id}/attendance/appointments',api_version=2,
+                       json={'records':[record],'ignore_conflicts':False,'include':['attendance_good_items']})
+
+
+def product_line(product,amount,number):
+    return {'id':None,'good_id':product['product'],'unit_id':product['unit'],'storage_id':product['storage'],
+            'staff_id':product['staff'],'operation_unit_type':'sale','number':number,
+            'planned_activation_date':product.get('planned_activation_date'),'marks':[],
+            'quantity':1,'cost_per_unit':amount,'manual_cost':amount,'discount_percent':0}

@@ -13,17 +13,36 @@ class CachedParser:
         self.db, self.parser = db, parser
         db.execute('''CREATE TABLE IF NOT EXISTS parser_cache (
           key TEXT PRIMARY KEY, body TEXT, created REAL, hits INTEGER DEFAULT 0)''')
+        db.execute('''CREATE TABLE IF NOT EXISTS parser_reviews (
+          key TEXT PRIMARY KEY, body TEXT, reviewer TEXT, created REAL, hits INTEGER DEFAULT 0)''')
         # Scope includes the exact prompt, schema and models, so changed rules invalidate results.
         self.version = hashlib.sha256(json.dumps([SYSTEM, Report.model_json_schema(), MODEL, BACKUP_MODEL],
                                                  ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
+    def key(self,text,owner,location,history=None,memories=None):
+        source=[self.version,owner,location,text,history or [],memories or []]
+        return hashlib.sha256(json.dumps(source,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+
+    def remember_reviewed(self,text,parsed,*,owner,location,reviewer,history=None,memories=None):
+        validated=Report.model_validate(parsed).model_dump()
+        if not reviewer or len(reviewer)>100:
+            raise ValueError('Укажите источник проверенного разбора.')
+        key=self.key(text,owner,location,history,memories)
+        with self.db:
+            self.db.execute('INSERT OR REPLACE INTO parser_reviews VALUES (?,?,?,?,0)',
+                            (key,json.dumps(validated,ensure_ascii=False),reviewer,time.time()))
+
     async def __call__(self, text, *, owner, location, history=None, memories=None):
+        key=self.key(text,owner,location,history,memories)
+        reviewed=self.db.execute('SELECT body FROM parser_reviews WHERE key=? AND created>?',(key,time.time()-30*86400)).fetchone()
+        if reviewed:
+            result=Report.model_validate(json.loads(reviewed[0])).model_dump()
+            with self.db:self.db.execute('UPDATE parser_reviews SET hits=hits+1 WHERE key=?',(key,))
+            return result
         # Learned terminology may change meaning: use the AI whenever relevant memories exist.
         direct = parse_template(text,history=history) if not memories else None
         if direct is not None:
             return direct
-        source = [self.version, owner, location, text, history or [], memories or []]
-        key = hashlib.sha256(json.dumps(source, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
         row = self.db.execute('SELECT body FROM parser_cache WHERE key=? AND created>?', (key, time.time()-30*86400)).fetchone()
         if row:
             try:

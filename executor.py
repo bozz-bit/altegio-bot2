@@ -8,6 +8,8 @@ from storage import Store
 
 KINDS = {"set_promo", "pay_deposit", "pay_account", "pay_membership", "create_certificate", "mark_attended", "create_next",
          "create_membership_document", "sell_membership", "pay_purchase_certificate", "pay_purchase_account", "pay_membership_topup_account"}
+KINDS |= {'add_visit_membership','add_visit_topup_certificates','redeem_visit_membership',
+          'pay_visit_certificate','pay_visit_account','apply_visit_topup_certificates'}
 
 
 async def prepare_plan(plan: Plan, alt: Altegio) -> list[str]:
@@ -93,7 +95,19 @@ async def execute_prepared_steps(plan, alt, store, appt, prepared, *, start_numb
             alt.last_result = None
             store.event(alt.location_id, appt.id, number, step.kind, "started")
             args, text = step.args, step.text
-            if step.kind == 'pay_membership_topup_account':
+            if step.kind in ('add_visit_membership','add_visit_topup_certificates','redeem_visit_membership','pay_visit_certificate','pay_visit_account','apply_visit_topup_certificates'):
+                from visit_checkout import add_products, redeem, pay_certificate, pay_account, apply_topup
+                if step.kind in ('add_visit_membership','add_visit_topup_certificates'):
+                    await add_products(alt,appt)
+                elif step.kind=='redeem_visit_membership':
+                    balance=await redeem(alt,appt)
+                elif step.kind=='pay_visit_certificate':
+                    await pay_certificate(alt,appt)
+                elif step.kind=='pay_visit_account':
+                    await pay_account(alt,appt,args)
+                else:
+                    await apply_topup(alt,appt)
+            elif step.kind == 'pay_membership_topup_account':
                 from membership_topup import pay
                 await pay(alt,appt,args)
             elif step.kind in {"create_membership_document", "sell_membership", "pay_purchase_certificate", "pay_purchase_account"}:
@@ -125,6 +139,9 @@ async def execute_prepared_steps(plan, alt, store, appt, prepared, *, start_numb
             elif step.kind == "create_certificate":
                 await alt.create_certificate(appt.client_id, args["amount"], args["method"])
             elif step.kind == "mark_attended":
+                if getattr(alt,'_visit_checkout',None):
+                    from visit_checkout import finish
+                    await finish(alt,appt)
                 await alt.mark_attended(appt)
             elif step.kind == "create_next":
                 comment = args["comment_template"].replace("{balance}", balance).strip()
