@@ -130,7 +130,7 @@ async def prepare_topup(alt, appt, plan, *, preview, via_visit=False):
                                     None if excess else plan.reported_prepayment,read_prepayment=bool(excess))
     prepayment_after=(finance['prepayment'] or 0)+excess
     if excess and plan.reported_prepayment is not None and plan.reported_prepayment!=prepayment_after:
-        fail(f'После погашения долга останется предоплата {prepayment_after}, а в отчёте {plan.reported_prepayment}. Деньги не проведены.')
+        fail(f'После погашения долга остаток сертификатов составит {prepayment_after}, а в отчёте предоплата {plan.reported_prepayment}. Деньги не проведены.')
     if finance['purchase_document']!=document or finance['purchase_item']!=item or finance['debt']!=debt:
         fail('Покупка изменилась во время проверки доплаты.')
     offer={'membership':mid,'title':(member.get('type') or {}).get('title'),
@@ -142,7 +142,7 @@ async def prepare_topup(alt, appt, plan, *, preview, via_visit=False):
     if not preview and quote!=plan.execution_quote:
         fail('Перед доплатой изменились долг, абонемент, касса, текущий визит или следующее окно. Деньги не проведены.')
     comment='ост {balance}'+(f' долг {after}' if after else '')
-    prepayment=prepayment_after if excess else plan.reported_prepayment
+    prepayment=plan.reported_prepayment
     if prepayment:
         comment+=f' пред {prepayment}'
     next_step=next((s for s in plan.steps if s.kind=='create_next'),None)
@@ -155,7 +155,7 @@ async def prepare_topup(alt, appt, plan, *, preview, via_visit=False):
     prepared.summary=[f'Доплата к существующему абонементу: {offer["title"]}.',
                       f'Долг до оплаты {debt}; доплата {paid}; долг после оплаты {after}.',
                       f'После сеанса: ост {before-1}/{total}.',*prepared.summary]
-    if excess:prepared.summary.append(f'Переплата {excess} останется на сертификатах; предоплата после визита {prepayment_after}.')
+    if excess:prepared.summary.append(f'Переплата {excess} останется на сертификатах; их остаток после визита {prepayment_after}.')
     alt._topup={'plan':plan,'appt':appt,'base':base,'prepared':prepared,'offer':offer,'sale':sale,'paid':0}
     return prepared
 

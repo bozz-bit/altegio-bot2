@@ -85,7 +85,7 @@ async def prepare(alt,appt,plan,*,preview):
         options=[p for p in base['sale']['payment_methods'] if p.get('slug')=='account' and p.get('is_applicable') is True and (p.get('account') or {}).get('is_cash') is cash]
         if len(options)!=1:fail('В карточке текущего визита не найдена единственная касса для оплаты.')
         account_payments.append({'method':{'slug':'account','account_id':integer(options[0].get('account_id'),positive=True)},'cash':cash,'amount':payment['amount']})
-    quote=dict(prepared.quote,version=7,visit_checkout={'mode':mode,'record':digest(record),'products':products,'payments':account_payments})
+    quote=dict(prepared.quote,version=8,visit_checkout={'mode':mode,'record':digest(record),'products':products,'payments':account_payments})
     if not preview and quote!=plan.execution_quote:
         fail('Перед оплатой изменилась карточка визита, покупка, сертификат или касса. Ничего не проведено.')
     if preview:
