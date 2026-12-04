@@ -68,6 +68,19 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(seconds('nan'))
         self.assertEqual(seconds('1h2m3.5s'), 3723.5)
 
+    def test_only_exhausted_dimensions_extend_pause_and_server_retry_wins(self):
+        headers={'x-ratelimit-remaining-requests':'0','x-ratelimit-reset-requests':'10s',
+                 'x-ratelimit-remaining-tokens':'97000','x-ratelimit-reset-tokens':'20h'}
+        self.assertEqual(cooldown(api_error(headers=headers)),10)
+        self.assertEqual(cooldown(api_error(headers=dict(headers,**{'x-ratelimit-remaining-requests':'48'}))),60)
+        self.assertEqual(cooldown(api_error(headers=dict(headers,**{'x-ratelimit-remaining-tokens':'0'}))),72000)
+        self.assertEqual(cooldown(api_error(headers=dict(headers,**{'retry-after':'120'}))),120)
+
+    def test_positive_small_token_balance_still_honors_server_retry(self):
+        exc=api_error(headers={'x-ratelimit-remaining-tokens':'716','x-ratelimit-reset-tokens':'714h'})
+        exc.body={'code':'rate_limit_exceeded','type':'tokens','message':'Requested 3486. Please try again in 19h56m38.4s.'}
+        self.assertAlmostEqual(cooldown(exc),71798.4)
+
 
 class SharedContextTests(unittest.IsolatedAsyncioTestCase):
     async def test_fallback_receives_same_rules_memories_and_followup_history(self):

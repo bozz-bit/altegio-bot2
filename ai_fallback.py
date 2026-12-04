@@ -51,9 +51,21 @@ def cooldown(exc):
     if delay is None:
         milliseconds = seconds(headers.get("retry-after-ms"))
         delay = milliseconds / 1000 if milliseconds else None
+    if delay is None and isinstance(error,dict):
+        retry_hint=re.search(r'Please try again in\s+((?:\d+(?:\.\d+)?(?:ms|h|m|s))+)',str(error.get('message','')),re.I)
+        if retry_hint:delay=seconds(retry_hint[1].lower())
     if delay is None and getattr(exc, "status_code", None) == 429:
-        waits = [seconds(headers.get(name)) for name in ("x-ratelimit-reset-requests", "x-ratelimit-reset-tokens")]
-        delay = max((wait for wait in waits if wait), default=60.0)
+        exhausted,unknown,available_resets=[],[],[]
+        for dimension in ('requests','tokens','project-tokens'):
+            reset=seconds(headers.get('x-ratelimit-reset-'+dimension))
+            if reset is None:continue
+            available_resets.append(reset)
+            try:remaining=float(headers['x-ratelimit-remaining-'+dimension])
+            except (KeyError,TypeError,ValueError):remaining=None
+            if remaining is None or not math.isfinite(remaining):unknown.append(reset)
+            elif remaining<=0:exhausted.append(reset)
+        # A full bucket refill is not a mandatory pause while tokens/requests remain.
+        delay=max(exhausted) if exhausted else (unknown[0] if len(available_resets)==len(unknown)==1 else 60.0)
     return min(86400.0, max(1.0, delay if delay is not None else 30.0))
 
 
