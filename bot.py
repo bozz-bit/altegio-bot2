@@ -643,8 +643,11 @@ async def main():
     try:
         async with Bot(os.environ["TELEGRAM_BOT_TOKEN"]) as bot:
             from report_watch import run_watcher
-            auto_closer=AutoCloser(store,bot,ALLOWED & {WATCH_OWNER},LOCAL_TZ)
-            watcher=asyncio.create_task(run_watcher(store,bot,ALLOWED & {WATCH_OWNER}))
+            from clarification_photo import ClarificationPhotos
+            from report_watch import ReportInbox
+            photos=ClarificationPhotos(ReportInbox(store.db),LOCAL_TZ)
+            auto_closer=AutoCloser(store,bot,ALLOWED & {WATCH_OWNER},LOCAL_TZ,photos=photos)
+            watcher=asyncio.create_task(run_watcher(store,bot,ALLOWED & {WATCH_OWNER},photos=photos))
             automatic=asyncio.create_task(auto_closer.run())
             try:
                 await dp.start_polling(bot)

@@ -198,7 +198,7 @@ async def scan_once(client, inbox, folder_name='МЫ', allowed=None, entity_cach
             inbox.db.execute('UPDATE watch_scans SET checked=?,caught_up=? WHERE group_id=?', (time.time(),int(accepted and count<100),key))
 
 
-async def run_watcher(store, bot, allowed):
+async def run_watcher(store, bot, allowed, *, photos=None):
     import os
     from telethon import TelegramClient, errors
     inbox = ReportInbox(store.db)
@@ -231,6 +231,7 @@ async def run_watcher(store, bot, allowed):
                         await client.connect()
                         if not await client.is_user_authorized():
                             raise ValueError('Требуется повторный вход в личный Telegram.')
+                    if photos is not None: photos.client = client
                     await scan_once(client,inbox,os.getenv('TELEGRAM_REPORT_FOLDER','МЫ'),allowed,entity_cache)
                     last_error = None
                     for owner in {g[1] for g in active}:
@@ -247,11 +248,13 @@ async def run_watcher(store, bot, allowed):
                                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='📥 Входящие отчёты',callback_data='watch:inbox')]]))
                         counts[owner]=max(newest,counts.get(owner,0))
                 elif client is not None:
+                    if photos is not None: photos.client = None
                     await client.disconnect()
                     client=None
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if photos is not None: photos.client = None
                 # Не печатаем исключения Telegram: они могут содержать контакты.
                 logging.warning('Group reader paused: %s',type(exc).__name__)
                 label=type(exc).__name__
@@ -271,5 +274,6 @@ async def run_watcher(store, bot, allowed):
                     (ROOT/'data/telegram_watch_backoff.json').write_text(json.dumps({'until':until}),encoding='utf-8')
             await asyncio.sleep(30)
     finally:
+        if photos is not None: photos.client = None
         if client is not None:
             await client.disconnect()

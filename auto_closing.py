@@ -27,6 +27,7 @@ from clarification_menu import QUESTION_STATES, back_keyboard, question_revision
 from ai_fallback import AIUnavailable
 from processing_days import ProcessingDays
 from booking_policy import client_books_self
+from clarification_photo import payment_question
 
 AUTO = '⚙️ Автозакрытие'
 
@@ -197,7 +198,7 @@ class AutoQueue:
 
 class AutoCloser:
     def __init__(self, store, bot, owners, tz, *, parser=parse_report,
-                 alt_factory=Altegio, preparer=prepare_plan, executor=execute, now=None):
+                 alt_factory=Altegio, preparer=prepare_plan, executor=execute, now=None, photos=None):
         self.store, self.bot, self.owners, self.tz = store, bot, set(owners), tz
         self.queue = AutoQueue(store.db)
         self.parser, self.alt_factory = parser, alt_factory
@@ -207,6 +208,7 @@ class AutoCloser:
         self.last_daily_check = 0
         self.question_locks = {}
         self.ai_notice_until={}
+        self.photos = photos
         # Reading is side-effect free; an interrupted write must be reconciled.
         with store.db:
             store.db.execute("UPDATE auto_cases SET state='queued' WHERE state='reading'")
@@ -313,6 +315,19 @@ class AutoCloser:
             if not select and self.store.db.execute("SELECT 1 FROM auto_cases WHERE owner=? AND chat=? AND state='waiting'",(owner,chat)).fetchone():
                 return False
             await self.send(chat,report_card(case),reply_markup=back_keyboard())
+            if self.photos and payment_question(case['question']) and self.queue.active_scope(case):
+                try:
+                    photo = await self.photos.nearest(case)
+                    if photo:
+                        from aiogram.types import BufferedInputFile
+                        for data, stamp in photo:
+                            await self.bot.send_photo(chat, BufferedInputFile(data, filename='payment.jpg'),
+                                caption=f'Фото рядом с отчётом · {stamp}.\nПринадлежность клиенту нужно проверить.')
+                    else:
+                        await self.send(chat, 'Рядом с отчётом фото не найдено (проверяю вложения и соседние фото в пределах 5 минут).')
+                except Exception as exc:
+                    logging.warning('Clarification photo unavailable: %s', type(exc).__name__)
+                    await self.send(chat, 'Фото получить не удалось. Уточнение можно продолжить без него.')
             text='Нужно уточнить:\n'+case['question']+'\n\nОтветьте на это сообщение. Ответ будет относиться только к выбранному отчёту.'
             if not self.enabled(owner) or not self.queue.active_scope(case):
                 text+='\nОбработка приостановлена; ответ сохраню до её включения.'
