@@ -44,7 +44,8 @@ def location_label(location):
 
 
 def back_keyboard():
-    return Markup(inline_keyboard=[[Button(text='📥 Входящие отчёты', callback_data='watch:inbox')]])
+    return Markup(inline_keyboard=[[Button(text='📥 Входящие отчёты', callback_data='watch:inbox')],
+                                   [Button(text='🏠 Главное меню', callback_data='nav:menu')]])
 
 
 def pending_page(queue, owner, page=0, *, blocked=False):

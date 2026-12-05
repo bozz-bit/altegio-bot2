@@ -14,7 +14,8 @@ load_dotenv()
 
 from aiogram import Bot, Dispatcher, F  # noqa: E402
 from aiogram.filters import Command, CommandStart  # noqa: E402
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup  # noqa: E402
+from aiogram.exceptions import TelegramAPIError  # noqa: E402
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup, BotCommand, MenuButtonCommands  # noqa: E402
 
 from altegio import Altegio, AltegioError, Appointment, same_name  # noqa: E402
 from executor import execute, execute_no_show, prepare_plan  # noqa: E402
@@ -46,7 +47,7 @@ NEW_REPORT = "📝 Новый отчёт"
 APPOINTMENTS = "📋 Записи за день"
 MEMORY = "🧠 Память"
 PRICES = "💰 Прайс абонементов"
-MAIN_MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=CHOOSE_LOCATION), KeyboardButton(text=APPOINTMENTS)], [KeyboardButton(text=NEW_REPORT), KeyboardButton(text=MEMORY)], [KeyboardButton(text=PRICES), KeyboardButton(text=AUTO)], [KeyboardButton(text=WATCH), KeyboardButton(text=INBOX)]], resize_keyboard=True)
+MAIN_MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=CHOOSE_LOCATION), KeyboardButton(text=APPOINTMENTS)], [KeyboardButton(text=NEW_REPORT), KeyboardButton(text=MEMORY)], [KeyboardButton(text=PRICES), KeyboardButton(text=AUTO)], [KeyboardButton(text=WATCH), KeyboardButton(text=INBOX)]], resize_keyboard=True, is_persistent=True, one_time_keyboard=False, input_field_placeholder="Выберите действие или пришлите отчёт")
 
 
 def locations_keyboard(owner: int, chat: int, page: int = 0):
@@ -112,6 +113,40 @@ def allowed(user) -> bool:
 async def reply_chunks(message, text: str):
     for offset in range(0, len(text), 3500):
         await message.answer(text[offset:offset + 3500])
+
+
+async def configure_menu(bot):
+    try:
+        await bot.set_my_commands([
+            BotCommand(command='menu',description='Открыть главное меню'),
+            BotCommand(command='inbox',description='Входящие отчёты и уточнения'),
+            BotCommand(command='branches',description='Выбрать филиал'),
+            BotCommand(command='appointments',description='Записи за день'),
+            BotCommand(command='new',description='Новый отчёт'),
+            BotCommand(command='prices',description='Прайс абонементов'),
+            BotCommand(command='watch',description='Группы Telegram'),
+            BotCommand(command='auto',description='Автозакрытие'),
+            BotCommand(command='memory',description='Общие сохранённые правила'),
+        ])
+        await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+    except TelegramAPIError:
+        logging.warning('Не удалось обновить кнопку меню Telegram; /menu остаётся доступна.')
+
+
+@dp.message(Command('menu'))
+@dp.message(F.text.in_({'Меню','меню','🏠 Главное меню'}))
+async def menu(m: Message):
+    if allowed(m.from_user):
+        await m.answer('Главное меню. Выберите действие.',reply_markup=MAIN_MENU)
+
+
+@dp.callback_query(F.data=='nav:menu')
+async def menu_callback(c: CallbackQuery):
+    if not allowed(c.from_user) or not isinstance(c.message,Message):
+        await c.answer()
+        return
+    await c.answer()
+    await c.message.answer('Главное меню. Выберите действие.',reply_markup=MAIN_MENU)
 
 
 @dp.message(CommandStart())
@@ -648,6 +683,7 @@ async def main():
     store = Store(os.getenv("BOT_DB_PATH", "data/bot.sqlite3"))
     try:
         async with Bot(os.environ["TELEGRAM_BOT_TOKEN"]) as bot:
+            await configure_menu(bot)
             from report_watch import run_watcher
             from clarification_photo import ClarificationPhotos
             from report_watch import ReportInbox
