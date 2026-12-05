@@ -88,11 +88,16 @@ def source_fingerprint(raw, *, guest=False):
     return digest(value)
 
 
-def membership_balance(member):
+def membership_balance(member,*,effective_total=None):
     if member.get("is_frozen") or member.get("is_united_balance") is not True or member.get("is_united_balance_unlimited") is not False:
         fail("Для этого абонемента пока нельзя проверить остаток в формате «остаток/всего». Нужна ручная проверка.")
     remaining = integer(member.get("united_balance"))
-    total = integer(member.get("type", {}).get("united_balance_services_count"), positive=True)
+    nominal = integer(member.get("type", {}).get("united_balance_services_count"), positive=True)
+    from business_policy import PARAMETERS
+    maximum=nominal+PARAMETERS['automatic_bonus_visits']
+    total=integer(effective_total,positive=True) if effective_total is not None else max(nominal,remaining)
+    if not nominal<=total<=maximum:
+        fail('Бонусное количество сеансов превышает подтверждённое правило. Нужна сверка.')
     if remaining > total:
         fail("Остаток абонемента больше первоначального количества. Проверьте его вручную.")
     return remaining, total
@@ -121,7 +126,7 @@ def verify_membership_redemption(payment, sale, transactions, document_id, *, se
             raise ValueError
     except (InvalidOperation, KeyError, ValueError):
         fail("Сумма использования абонемента и пересчёта не совпала с суммой визита.")
-    balances = {membership_balance(row.get("loyalty_abonement", {})) for row in transactions}
+    balances = {membership_balance(row.get("loyalty_abonement", {}),effective_total=payment['total']) for row in transactions}
     if balances != {(payment["before"] - 1, payment["total"])} or due(sale) != expected_remaining:
         fail("Не подтверждено списание ровно одного визита с абонемента.")
     return f"{payment['before'] - 1}/{payment['total']}"
@@ -269,13 +274,16 @@ class VisitClosing:
             if step.kind == "pay_account":
                 payment["cash"] = is_cash
             if step.kind == "pay_membership":
-                before, total = membership_balance(option.get("loyalty_abonement", {}))
+                member=option.get('loyalty_abonement',{})
+                before, total = membership_balance(member,effective_total=getattr(self,'_membership_bonus_totals',{}).get(option['loyalty_abonement_id']))
                 if before < 1 or len(ids) != 1 or integer(option.get("applicable_amount")) < amount_due:
                     fail("Абонемент не покрывает ровно один визит целиком.")
                 expiration = option["loyalty_abonement"].get("expiration_date")
                 if expiration and datetime.fromisoformat(expiration).replace(tzinfo=None) <= now:
                     fail("Срок абонемента истёк.")
                 payment.update(before=before, total=total, amount=amount_due)
+                nominal=integer(member.get('type',{}).get('united_balance_services_count'),positive=True)
+                if total>nominal:payment.update(nominal_total=nominal,bonus_visits=total-nominal)
                 payment['type_title'] = option['loyalty_abonement'].get('type', {}).get('title')
                 number = str(option["loyalty_abonement"].get("number") or "")
                 if option["loyalty_abonement"].get("type", {}).get("is_code_required") and not number:

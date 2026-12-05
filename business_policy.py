@@ -13,6 +13,8 @@ def load_rules(path=None):
         raise ValueError('Некорректная минимальная доля оплаты абонемента.')
     if type(p.get('minor_balance_threshold')) is not int or p['minor_balance_threshold']<0:
         raise ValueError('Некорректный порог мелких остатков.')
+    if type(p.get('automatic_bonus_visits')) is not int or not 0<=p['automatic_bonus_visits']<=10:
+        raise ValueError('Некорректное количество автоматически учитываемых бонусных сеансов.')
     locations=p.get('no_next_locations')
     if not isinstance(locations,list) or any(type(x) is not int or x<=0 for x in locations) or len(set(locations))!=len(locations):
         raise ValueError('Некорректные исключения следующих записей.')

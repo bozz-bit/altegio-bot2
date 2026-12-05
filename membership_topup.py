@@ -73,7 +73,7 @@ async def prepare_topup(alt, appt, plan, *, preview, via_visit=False):
         fail('Не найден единственный существующий абонемент, покрывающий этот визит. Уточните тип/число сеансов; новый абонемент автоматически не создаётся.')
     option=options[0]
     mid=integer(option.get('loyalty_abonement_id'),positive=True)
-    before,total=membership_balance(option['loyalty_abonement'])
+    before,total=membership_balance(option['loyalty_abonement'],effective_total=getattr(alt,'_membership_bonus_totals',{}).get(mid))
     if not before:
         fail('В существующем абонементе не осталось сеансов.')
     details=option['loyalty_abonement']
@@ -100,7 +100,8 @@ async def prepare_topup(alt, appt, plan, *, preview, via_visit=False):
     errors=[]
     if excess and not via_visit:
         errors.append('Переплата проводится только сертификатами в карточке текущего визита.')
-    if spec['session'] is not None and spec['session']!=total-before+1:
+    nominal=option['loyalty_abonement']['type']['united_balance_services_count']
+    if spec['session'] is not None and spec['session']!=total-before+1 and not (total>nominal and plan.membership_session_is_clinic):
         errors.append(f'В отчёте сеанс №{spec["session"]}, а по остатку Altegio следующим будет №{total-before+1}.')
     if spec['price'] is not None and (integer(tx.get('cost'))!=spec['price'] or next(i for i in sale['state']['items'] if i['id']==item)['cost_to_pay_total']!=spec['price']):
         errors.append('Полная цена из отчёта отличается от исторической покупки выбранного абонемента.')

@@ -184,7 +184,7 @@ async def redeem(alt,appt):
     if len(options)!=1 or integer(options[0].get('applicable_amount'))!=amount:
         fail('Абонемент не покрывает ровно услугу текущего визита.')
     option=options[0]
-    balance,total=membership_balance(option['loyalty_abonement'])
+    balance,total=membership_balance(option['loyalty_abonement'],effective_total=ctx['offer']['total'])
     if balance!=ctx['balance_before'] or total!=ctx['offer']['total']:fail('Остаток выбранного абонемента изменился.')
     payment={'method':{'slug':'loyalty_abonement','loyalty_abonement_id':ctx['member']}}
     if option['loyalty_abonement'].get('number'):payment['number']=str(option['loyalty_abonement']['number'])

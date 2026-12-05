@@ -27,6 +27,7 @@ from clarification_menu import QUESTION_STATES, back_keyboard, question_revision
 from ai_fallback import AIUnavailable
 from processing_days import ProcessingDays
 from booking_policy import client_books_self
+from bonus_balances import load_known_bonuses,remember_bonuses,clinic_visit_number
 from clarification_photo import payment_question
 
 AUTO = '⚙️ Автозакрытие'
@@ -402,6 +403,7 @@ class AutoCloser:
             parsed=await resolve_membership_intent(parsed,appt,alt)
             plan = build_plan(parsed, self.now().date(), location_id=location,
                               skip_next=bool(appt and appt.client_id == 0),self_booking=client_books_self(messages))
+            plan.membership_session_is_clinic=clinic_visit_number(messages)
             if appt:
                 plan.appointment_id, plan.client_id = appt.id, appt.client_id
             self.queue.update(case['id'], day=plan.visit_date.isoformat())
@@ -419,14 +421,16 @@ class AutoCloser:
             if plan.questions:
                 self.question(case, messages, '\n'.join(questions_for_user(plan)))
                 return
+            if appt:load_known_bonuses(self.store,alt,appt.client_id,plan.execution_quote)
             await self.preparer(plan, alt)
+            if appt:remember_bonuses(self.store,alt,appt.client_id,plan.execution_quote)
             for payment in (plan.execution_quote or {}).get('payments',[]):
                 if payment['kind'] != 'pay_membership' or plan.membership_purchase:
                     continue
                 total, before = payment['total'], payment['before']
-                if parsed.get('membership_total_visits') is not None and parsed['membership_total_visits'] != total:
+                if parsed.get('membership_total_visits') is not None and parsed['membership_total_visits'] not in (total,payment.get('nominal_total',total)):
                     raise AltegioError(f'В отчёте абонемент на {parsed["membership_total_visits"]} сеансов, а выбранный в Altegio — на {total}. Уточните абонемент.')
-                if parsed.get('membership_session') is not None and parsed['membership_session'] != total-before+1:
+                if parsed.get('membership_session') is not None and parsed['membership_session'] != total-before+1 and not (payment.get('bonus_visits') and plan.membership_session_is_clinic):
                     raise AltegioError(f'В отчёте сеанс №{parsed["membership_session"]}, а по остатку Altegio следующим будет №{total-before+1}. Уточните номер сеанса или остаток.')
                 expected = service_identity(parsed.get('membership_type_name'))
                 if expected and expected != service_identity(payment.get('type_title')):

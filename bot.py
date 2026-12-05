@@ -527,6 +527,8 @@ async def handle_report(m: Message):
         parsed=await resolve_membership_intent(parsed,appointment,Altegio(location_id=location_id))
         plan = build_plan(parsed, today, location_id=location_id,
                           skip_next=bool(appointment and appointment.client_id == 0),self_booking=client_books_self(messages))
+        from bonus_balances import clinic_visit_number
+        plan.membership_session_is_clinic=clinic_visit_number(messages)
         if appointment:
             plan.appointment_id, plan.client_id = appointment.id, appointment.client_id
         if await wait_for_previous_day(m,m.from_user.id,plan.visit_date):
@@ -567,7 +569,7 @@ async def handle_report(m: Message):
         return
     try:
         await m.answer("Отчёт разобран. Проверяю оплату, абонемент и следующее окно в Altegio…")
-        details = await prepare_plan(plan, Altegio(location_id=location_id))
+        details = await prepare_plan(plan, Altegio(location_id=location_id),store=store)
     except AltegioError as exc:
         store.save_draft(m.from_user.id, m.chat.id, location_id,
                          messages + [{"role": "assistant", "content": str(exc)}], today)

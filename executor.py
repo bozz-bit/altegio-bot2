@@ -12,7 +12,7 @@ KINDS |= {'add_visit_membership','add_visit_topup_certificates','redeem_visit_me
           'pay_visit_certificate','pay_visit_account','apply_visit_topup_certificates'}
 
 
-async def prepare_plan(plan: Plan, alt: Altegio) -> list[str]:
+async def prepare_plan(plan: Plan, alt: Altegio, *, store=None) -> list[str]:
     """Проверить конкретные кассу/абонемент и следующее окно до подтверждения."""
     if plan.questions or not plan.steps or plan.location_id != alt.location_id:
         raise AltegioError("План не готов к проверке Altegio.")
@@ -20,10 +20,16 @@ async def prepare_plan(plan: Plan, alt: Altegio) -> list[str]:
     if appt.dt.date() != plan.visit_date or appt.dt.strftime("%H:%M") != plan.time or not same_name(appt.client_name, plan.client) or (plan.client_id is not None and plan.client_id != appt.client_id):
         raise AltegioError("Запись клиента изменилась. Пришлите отчёт заново.")
     appt = await alt.validate_actionable(appt)
+    if store:
+        from bonus_balances import load_known_bonuses
+        load_known_bonuses(store,alt,appt.client_id,plan.execution_quote)
     if appt.client_id == 0:
         plan.skip_next_reason = "unlinked_client"
         plan.steps = [step for step in plan.steps if step.kind != 'create_next']
     prepared = await alt.prepare_execution(appt, plan, preview=True)
+    if store:
+        from bonus_balances import remember_bonuses
+        remember_bonuses(store,alt,appt.client_id,prepared.quote)
     if plan.skip_next_reason:
         plan.appointment_id, plan.client_id = appt.id, appt.client_id
         plan.execution_quote = prepared.quote
@@ -72,7 +78,10 @@ async def execute(plan: Plan, alt: Altegio, store: Store, *, before_write=None) 
             if pending:
                 return 'Исправление цены ещё не сверено. Оплата и списание запрещены до проверки.'
         appt = await alt.validate_actionable(appt)
+        from bonus_balances import load_known_bonuses,remember_bonuses
+        load_known_bonuses(store,alt,appt.client_id,plan.execution_quote)
         prepared = await alt.prepare_execution(appt, plan)
+        remember_bonuses(store,alt,appt.client_id,prepared.quote)
         next_step = plan.steps[-1]
         if closing_only:
             expected=skip_reason(alt.location_id,guest=appt.client_id==0,self_booking=plan.client_self_booking,missing_date=plan.next_date_missing)

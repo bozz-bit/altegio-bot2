@@ -58,6 +58,7 @@ class Plan:
     skip_next_reason: str | None = None
     service_description: str | None = None
     client_self_booking: bool = False
+    membership_session_is_clinic: bool = False
     next_date_missing: bool = False
 
 
