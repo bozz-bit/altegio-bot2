@@ -68,14 +68,24 @@ def register_watch(dp,get_store,allowed,locations,short_title,locks,local_day,tz
         if auto and owner in auto.owners and (auto.enabled(owner) or get_store().db.execute('SELECT 1 FROM auto_cases WHERE owner=? AND chat=?',(owner,owner)).fetchone()):
             if auto.enabled(owner):
                 auto.queue.import_reports(tz,auto.owners)
-            counts=dict(get_store().db.execute('SELECT state,COUNT(*) FROM auto_cases WHERE owner=? AND chat=? AND NOT EXISTS(SELECT 1 FROM ignored_locations i WHERE i.owner=auto_cases.owner AND i.location=auto_cases.location) GROUP BY state',(owner,owner)).fetchall())
+            scope='owner=? AND chat=? AND NOT EXISTS(SELECT 1 FROM ignored_locations i WHERE i.owner=auto_cases.owner AND i.location=auto_cases.location)'
+            db=get_store().db
+            counts=dict(db.execute('SELECT state,COUNT(*) FROM auto_cases WHERE '+scope+' GROUP BY state',(owner,owner)).fetchall())
+            current=auto.queue.days.current(owner)
+            day_counts=dict(db.execute('SELECT state,COUNT(*) FROM auto_cases WHERE '+scope+' AND day=? GROUP BY state',(owner,owner,current)).fetchall()) if current else counts
             text,keyboard=pending_page(auto.queue,owner,page,blocked=blocked)
             state='включено' if auto.enabled(owner) else 'приостановлено'
-            text=f'Автозакрытие {state}.\nЗакрыто: {counts.get("done",0)}. В работе: {sum(counts.get(s,0) for s in ("queued","reading","executing"))}.\n\n'+text
-            current=auto.queue.days.current(owner)
-            if current:text=f'Обрабатываем {datetime.fromisoformat(current):%d.%m.%Y} во всех филиалах. Следующие даты ждут.\n'+text
+            active=sum(day_counts.get(s,0) for s in ('reading','executing'))
+            header=f'Автозакрытие {state}.\nГотово отчётов: {day_counts.get("done",0)}.\nВ очереди: {day_counts.get("queued",0)}. Выполняются сейчас: {active}.'
+            if current:
+                later=db.execute('SELECT COUNT(*) FROM auto_cases WHERE '+scope+" AND day>? AND state='queued'",(owner,owner,current)).fetchone()[0]
+                header=f'Текущая дата: {datetime.fromisoformat(current):%d.%m.%Y}.\n'+header
+                if later:header+=f'\nНа следующие даты в очереди: {later}.'
+            else:
+                header='Статистика по всем датам.\n'+header
+            text=header+'\n\n'+text
             if counts.get('archived'):
-                text+=f'\nВ архиве незавершённых: {counts["archived"]}. Восстановить: /restore_inbox. Архив не закрывает визиты и не завершает дату.'
+                text+=f'\nВ архиве незавершённых (все даты): {counts["archived"]}. Восстановить: /restore_inbox. Архив не закрывает визиты и не завершает дату.'
             new_count=get_store().db.execute("SELECT COUNT(*) FROM watch_reports WHERE owner=? AND state='queued'",(owner,)).fetchone()[0]
             if new_count:
                 keyboard.inline_keyboard.append([Button(text=f'Новые отчёты: {new_count}',callback_data='watch:new')])

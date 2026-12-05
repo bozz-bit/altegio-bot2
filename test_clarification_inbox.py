@@ -81,6 +81,22 @@ class ClarificationInboxTests(unittest.IsolatedAsyncioTestCase):
         self.f.prepare.assert_not_awaited()
         self.f.execute.assert_not_awaited()
 
+    async def test_status_does_not_mix_dates_or_call_queued_reports_active_operations(self):
+        queued=self.add();self.engine.queue.update(queued,state='queued')
+        active=self.add();self.engine.queue.update(active,state='reading')
+        done=self.add();self.engine.queue.update(done,state='done')
+        previous=self.add();self.engine.queue.update(previous,state='done',day='2026-11-01')
+        self.engine.queue.days.hand_over(OWNER,'2026-11-01',0)
+        later=self.add();self.engine.queue.update(later,state='queued',day='2026-11-04')
+        await self.handlers['inbox'](message())
+        text=Message.answer.await_args.args[0]
+        self.assertIn('Текущая дата: 02.11.2026',text)
+        self.assertIn('Готово отчётов: 1.',text)
+        self.assertIn('В очереди: 1. Выполняются сейчас: 1.',text)
+        self.assertIn('На следующие даты в очереди: 1.',text)
+        self.assertNotIn('В работе:',text)
+        self.f.parser.assert_not_awaited();self.f.execute.assert_not_awaited()
+
     async def test_selection_changes_only_active_question_and_routes_report_like_answer(self):
         a,b=self.add('Алина'),self.add('Гуля')
         before=self.engine.queue.case(a)['history']
