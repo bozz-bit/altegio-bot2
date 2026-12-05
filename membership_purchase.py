@@ -136,6 +136,9 @@ async def purchase_offer(alt, appt, spec, loyalty):
     if len(offers) != 1:
         fail("Не найден единственный абонемент из прайса, для которого цена = сегодняшняя оплата + сертификат + долг. Уточните название/число сеансов, цену или сумму сертификата; ничего не изменено.")
     kind, product, price, card, gap, debt = offers[0]
+    from closing_policy import opening_payment_enough
+    if not opening_payment_enough(price,cash_total+gap):
+        fail(f'Оплачено {cash_total+gap}, а для открытия абонемента нужно минимум {(price+2)//3} (1/3 цены {price}). До этого предоплата оформляется сертификатом; новый абонемент не создан.')
     if any((row.get("type") or {}).get("id") == kind["id"] for row in loyalty["abonements"]):
         fail("У клиента уже есть такой абонемент. Повторно продавать его нельзя: уточните, нужна ли доплата за существующий.")
     detail = (await alt._request("GET", f"/chains/{integer(kind['salon_group_id'], positive=True)}/loyalty/membership_types/{kind['id']}"))["data"]

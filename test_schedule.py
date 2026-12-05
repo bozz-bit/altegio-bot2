@@ -2,7 +2,7 @@
 import unittest
 import asyncio
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 from altegio import Altegio, AltegioError
@@ -28,17 +28,24 @@ class ScheduleTests(unittest.IsolatedAsyncioTestCase):
                  (31, []), (99, [{"from": "09:00", "to": "21:00"}])]]
         with patch.object(alt, "team_members", new=AsyncMock(return_value={30: "Анастасия", 31: "Другой мастер", 99: "Лист ожидания"})), patch.object(alt, "_request", new=AsyncMock(return_value={"data": rows})) as request:
             self.assertEqual(await alt.working_masters(DAY), {30: "Анастасия"})
-        self.assertEqual(request.await_args.kwargs["params"], {"start_date": DAY.isoformat(), "end_date": DAY.isoformat()})
+        self.assertEqual(request.await_args.kwargs["params"], {"start_date": (DAY-timedelta(days=1)).isoformat(), "end_date": DAY.isoformat()})
 
     async def test_unknown_or_malformed_schedule_is_not_no_masters(self):
         alt = Altegio(LOCATION)
         for rows in (None, [{"staff_id": 999, "date": DAY.isoformat(), "slots": []}],
-                     [{"staff_id": 30, "date": "2020-01-03", "slots": []}],
+                     [{"staff_id": 30, "date": "2020-01-06", "slots": []}],
                      [{"staff_id": 30, "date": DAY.isoformat(), "slots": None}],
                      [{"staff_id": 30, "date": DAY.isoformat(), "slots": [{}]}]):
             with self.subTest(rows=rows), patch.object(alt, "team_members", new=AsyncMock(return_value={30: "Мастер"})), patch.object(alt, "_request", new=AsyncMock(return_value={"data": rows})):
                 with self.assertRaises(AltegioError):
                     await alt.working_masters(DAY)
+
+    async def test_adjacent_days_returned_by_api_do_not_change_selected_working_columns(self):
+        alt=Altegio(LOCATION)
+        rows=[{'staff_id':30,'date':DAY.isoformat(),'slots':[{'from':'09:00','to':'18:00'}]},
+              {'staff_id':31,'date':(DAY+timedelta(days=1)).isoformat(),'slots':[{'from':'09:00','to':'18:00'}]}]
+        with patch.object(alt,'team_members',new=AsyncMock(return_value={30:'Сегодня',31:'Завтра'})),patch.object(alt,'_request',new=AsyncMock(return_value={'data':rows})):
+            self.assertEqual(await alt.working_masters(DAY),{30:'Сегодня'})
 
     async def test_one_several_or_no_working_masters_only_confirmed(self):
         alt = Altegio(LOCATION)

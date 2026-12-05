@@ -8,7 +8,7 @@
 import os
 import asyncio
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 from visit_closing import VisitClosing
@@ -198,14 +198,17 @@ class Altegio(VisitClosing):
         members, payload = await asyncio.gather(
             self.team_members(),
             self._request("GET", f"/locations/{self.location_id}/team_members/schedule",
-                          params={"start_date": day.isoformat(), "end_date": day.isoformat()}))
+                          params={"start_date": (day-timedelta(days=1)).isoformat(), "end_date": day.isoformat()}))
         try:
             if not isinstance(payload["data"], list):
                 raise ValueError
             result = {}
             for row in payload["data"]:
-                if row["date"] != day.isoformat():
+                row_day=date.fromisoformat(row['date'])
+                if row_day<day-timedelta(days=1) or row_day>day+timedelta(days=1):
                     raise ValueError
+                if row_day!=day:
+                    continue  # The API can shift inclusive date boundaries by a day.
                 key, slots = int(row["staff_id"]), row["slots"]
                 if key not in members or not isinstance(slots, list):
                     raise ValueError

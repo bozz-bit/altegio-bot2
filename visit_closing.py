@@ -166,6 +166,9 @@ class VisitClosing:
 
     async def prepare_execution(self, appt, plan, *, preview=False, _purchase_checks_only=False):
         from altegio import Prepared
+        if plan.membership_advance and not _purchase_checks_only:
+            from visit_checkout import prepare
+            return await prepare(self,appt,plan,preview=preview)
         if plan.membership_topup and not _purchase_checks_only:
             from visit_checkout import prepare
             return await prepare(self, appt, plan, preview=preview)
