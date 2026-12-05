@@ -7,7 +7,6 @@ from report_parser import BACKUP_MODEL, MODEL, SYSTEM, parse_report,apply_report
 from schemas import Report
 from report_templates import parse_template,SUPPORTED_MEMORIES
 from parser_wire import CompactReport,VERSION as WIRE_VERSION
-from parser_instructions import REFERENCE_SYSTEM
 from local_clarifications import patch_payment_method
 
 
@@ -21,11 +20,6 @@ class CachedParser:
         # Scope includes the exact prompt, schema and models, so changed rules invalidate results.
         self.version = hashlib.sha256(json.dumps([SYSTEM, Report.model_json_schema(), MODEL, BACKUP_MODEL,WIRE_VERSION,CompactReport.model_json_schema()],
                                                  ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-        # This specific change only compresses transport; canonical facts stay the
-        # same. A later prompt edit automatically disables the compatibility read.
-        unchanged=hashlib.sha256(SYSTEM.encode()).hexdigest()=='48cdb9ba30659ccbfb703a7608ff87704ad21c111d0fabfa5e49a9b8a8553046'
-        self.legacy_version=hashlib.sha256(json.dumps([REFERENCE_SYSTEM,Report.model_json_schema(),MODEL,BACKUP_MODEL],
-             ensure_ascii=False,sort_keys=True).encode()).hexdigest() if unchanged else None
 
     def key(self,text,owner,location,history=None,memories=None,*,version=None):
         source=[version or self.version,owner,location,text,history or [],memories or []]
@@ -44,16 +38,6 @@ class CachedParser:
         def dated(value):
             return Report.model_validate(apply_report_dates(value,[*(history or []),{'role':'user','content':text}])).model_dump()
         key=self.key(text,owner,location,history,memories)
-        legacy=self.key(text,owner,location,history,memories,version=self.legacy_version) if self.legacy_version else None
-        if legacy and legacy!=key:
-            # Preserve the original scope and expiry, including the review author.
-            with self.db:
-                for table,columns in (('parser_reviews','body,reviewer,created,hits'),('parser_cache','body,created,hits')):
-                    old=self.db.execute(f'SELECT {columns} FROM {table} WHERE key=? AND created>?',(legacy,time.time()-30*86400)).fetchone()
-                    if old:
-                        try:Report.model_validate(json.loads(old[0]))
-                        except (ValueError,TypeError):continue
-                        self.db.execute(f'INSERT OR IGNORE INTO {table}(key,{columns}) VALUES('+','.join('?' for _ in range(len(old)+1))+')',(key,*old))
         reviewed=self.db.execute('SELECT body FROM parser_reviews WHERE key=? AND created>?',(key,time.time()-30*86400)).fetchone()
         if reviewed:
             result=Report.model_validate(json.loads(reviewed[0])).model_dump()

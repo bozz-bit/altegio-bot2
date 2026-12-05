@@ -6,7 +6,7 @@ import unittest
 from pydantic import ValidationError
 from openai.lib._parsing._responses import type_to_text_format_param
 
-from parser_instructions import SYSTEM,REFERENCE_SYSTEM
+from parser_instructions import SYSTEM
 from parser_wire import CompactReport,compact_report,expand_report
 from schemas import Report
 from rules import build_plan
@@ -73,5 +73,5 @@ class CompactReportTests(unittest.TestCase):
             self.assertEqual(set(node['required']),set(node['properties']))
             self.assertNotIn('title',node)
         self.assertLess(len(json.dumps(new)),len(json.dumps(old))*.65)
-        self.assertLess(len(SYSTEM),len(REFERENCE_SYSTEM)*.5)
+        self.assertLess(len(SYSTEM),3500)  # Keep the actual transmitted instruction compact.
         self.assertLess(len(json.dumps(compact_report(SYMBAT))),len(json.dumps(Report.model_validate(SYMBAT).model_dump()))*.65)

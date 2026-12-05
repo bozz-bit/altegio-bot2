@@ -28,6 +28,7 @@ class Store:
             CREATE TABLE IF NOT EXISTS events (
                 location INTEGER, appointment INTEGER, step INTEGER, kind TEXT, state TEXT
             );
+            CREATE INDEX IF NOT EXISTS idx_events_visit ON events(location,appointment);
             CREATE TABLE IF NOT EXISTS execution_results (
                 location INTEGER, appointment INTEGER, step INTEGER, body TEXT,
                 PRIMARY KEY(location, appointment, step)

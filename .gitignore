@@ -5,3 +5,6 @@ __pycache__/
 data/
 *.sqlite3*
 *.session*
+*.log
+.pytest_cache/
+.ruff_cache/

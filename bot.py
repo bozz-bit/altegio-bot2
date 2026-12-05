@@ -18,7 +18,8 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from altegio import Altegio, AltegioError, Appointment, same_name  # noqa: E402
 from executor import execute, execute_no_show, prepare_plan  # noqa: E402
-from report_parser import AIUnavailable, ReportInputError, parse_report, report_messages  # noqa: E402
+from ai_fallback import AIUnavailable
+from report_parser import ReportInputError, parse_report, report_messages  # noqa: E402
 from clarifications import questions_for_user  # noqa: E402
 from rules import build_plan  # noqa: E402
 from storage import Store  # noqa: E402

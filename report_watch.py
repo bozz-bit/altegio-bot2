@@ -53,6 +53,7 @@ class ReportInbox:
             id INTEGER PRIMARY KEY, group_id INTEGER, message_id INTEGER, owner INTEGER,
             location INTEGER, body TEXT, source_date TEXT, state TEXT DEFAULT 'queued',
             UNIQUE(group_id,message_id));
+          CREATE INDEX IF NOT EXISTS idx_watch_reports_scope_state ON watch_reports(owner,location,state);
           CREATE TABLE IF NOT EXISTS watch_scans (
             group_id INTEGER PRIMARY KEY, checked REAL, caught_up INTEGER DEFAULT 0);
         ''')

@@ -58,6 +58,11 @@ class AutoQueue:
           CREATE TABLE IF NOT EXISTS auto_reply_selection (
             owner INTEGER, chat INTEGER, case_id INTEGER, PRIMARY KEY(owner,chat));
         ''')
+        db.executescript('''
+          CREATE INDEX IF NOT EXISTS idx_auto_cases_owner_state_day ON auto_cases(owner,state,day,id);
+          CREATE INDEX IF NOT EXISTS idx_auto_cases_scope_day ON auto_cases(owner,location,day,state);
+          CREATE INDEX IF NOT EXISTS idx_auto_cases_state_day ON auto_cases(state,day,id);
+        ''')
         if 'retry_after' not in {r[1] for r in db.execute('PRAGMA table_info(auto_cases)')}:
             db.execute('ALTER TABLE auto_cases ADD COLUMN retry_after REAL NOT NULL DEFAULT 0')
         self.days=ProcessingDays(self)

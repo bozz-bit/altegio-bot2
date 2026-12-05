@@ -3,9 +3,8 @@ import os
 import json
 import re
 from datetime import date
-from schemas import Report
 from parser_wire import CompactReport,expand_report
-from ai_fallback import AIUnavailable, ParserRouter
+from ai_fallback import ParserRouter
 
 MODEL = os.getenv("OPENAI_MODEL", "gpt-6-luna")
 _client = None
@@ -144,7 +143,6 @@ def apply_report_dates(parsed,messages):
 
 async def parse_report(text: str, *, history: list[dict] | None = None, context: dict | None = None, memories: list[dict] | None = None) -> dict:
     messages = report_messages(text, history)
-    visit_date = explicit_report_date(messages)
     if context is not None:
         messages = [{"role": "user", "content": "Справочные данные выбранной записи Altegio:\n" + json.dumps(context, ensure_ascii=False)}, *messages]
     if memories:

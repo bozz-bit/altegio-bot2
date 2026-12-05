@@ -12,7 +12,7 @@ from financial_context import financial_context, item_debt
 from loyalty_data import client_loyalty
 from membership_purchase import certificate_valid, products_catalog
 from rules import Step,visit_checkout_steps
-from visit_closing import digest, due, fail, integer, membership_balance, source_fingerprint, state_fingerprint, verify_membership_redemption
+from visit_closing import digest, due, fail, integer, membership_balance, state_fingerprint, verify_membership_redemption
 from visit_goods import append, product_line, read
 
 
