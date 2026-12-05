@@ -7,7 +7,7 @@ import re
 
 from schemas import Report
 
-VERSION = 3
+VERSION = 4
 SUPPORTED_MEMORIES={'проплата':'«Проплата» без суммы означает, что абонемент оплачен раньше и новых денег за него сегодня не получали. Отдельные оплаты за бритьё сохраняются как дополнительные услуги и сегодняшние платежи.'}
 DATE = r'(\d{1,2})[./](\d{1,2})(?:[./](\d{4}|\d{2}))?'
 TIME = r'([01]?\d|2[0-3])[:.]([0-5]\d)'
@@ -119,7 +119,7 @@ def parse_template(text, *, history=None):
                 parsed['time']=f'{int(name[2]):02}:{name[3]}'
             continue
         return None
-    if not member or not parsed['client'] or not parsed['next_visit']:
+    if not member or not parsed['client']:
         return None
     if payment_lines:
         parsed['membership_topup']=True

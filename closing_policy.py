@@ -1,9 +1,17 @@
 """Shared owner-approved accounting display rules; balances are never rounded away."""
-COMMENT_MINIMUM = 10_000
+from business_policy import PARAMETERS
+
+COMMENT_MINIMUM = PARAMETERS['minor_balance_threshold']
+OPENING_FRACTION=f"{PARAMETERS['opening_payment_numerator']}/{PARAMETERS['opening_payment_denominator']}"
+
+
+def minimum_opening_payment(price):
+    denominator=PARAMETERS['opening_payment_denominator']
+    return (price*PARAMETERS['opening_payment_numerator']+denominator-1)//denominator
 
 
 def opening_payment_enough(price, paid):
-    return paid * 3 >= price
+    return paid * PARAMETERS['opening_payment_denominator'] >= price * PARAMETERS['opening_payment_numerator']
 
 
 def debt_suffix(amount):

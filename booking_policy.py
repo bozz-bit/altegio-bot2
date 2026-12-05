@@ -1,7 +1,8 @@
 """Owner's location policy; never sent to the report AI."""
 import re
+from business_policy import PARAMETERS
 
-NO_NEXT_LOCATIONS=frozenset({759379,960963,931882})  # Сагадат, Шакарима, Кызылорда.
+NO_NEXT_LOCATIONS=frozenset(PARAMETERS['no_next_locations'])
 
 
 def skip_reason(location,*,guest=False,self_booking=False,missing_date=False):

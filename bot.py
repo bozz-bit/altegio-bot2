@@ -504,7 +504,8 @@ async def handle_report(m: Message):
         # Имя из предыдущей карточки не должно попадать в новый отчёт через ИИ.
         # Недостающие данные текущей записи подставляются кодом после поиска.
         memories = memory_context(store, m.from_user.id, location_id, m.text, history)
-        parsed = await parse_report(m.text, history=history, memories=memories)
+        from parser_cache import CachedParser
+        parsed = await CachedParser(store.db,parser=parse_report)(m.text,owner=m.from_user.id,location=location_id,history=history,memories=memories)
         learned = save_learning(store, m.from_user.id, location_id, parsed, m.text, history,
                                 names=[appointment.client_name, appointment.team_member_name] if appointment else [])
         if learned:

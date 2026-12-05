@@ -4,6 +4,12 @@ from report_templates import parse_template
 
 
 class ReportTemplateTests(unittest.TestCase):
+    def test_known_paid_membership_without_next_date_stays_local(self):
+        result=parse_template('Гуля 11:30\nПо аб N1 4/5\nПолностью оплачен\nДата визита: 04.12.2026')
+        self.assertEqual(result['client'],'Гуля')
+        self.assertIsNone(result['next_visit'])
+        self.assertEqual(result['payments'],[])
+        self.assertIsNone(parse_template('Гуля 11:30\nПо аб N1 4/5\nДолг или предоплата 100000'))
     def test_paid_before_and_structured_membership_need_no_ai_but_shaving_is_not_lost(self):
         text='Визит по абонементу\nИмя клиента: Феруза\nВремя визита: 10:30\nКомплекс: 1 на 5 сеансов\nПроплата\nДата след. визита: 4.01 в 11:00'
         result=parse_template(text)

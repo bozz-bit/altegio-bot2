@@ -8,6 +8,7 @@ from schemas import Report
 from report_templates import parse_template,SUPPORTED_MEMORIES
 from parser_wire import CompactReport,VERSION as WIRE_VERSION
 from parser_instructions import REFERENCE_SYSTEM
+from local_clarifications import patch_payment_method
 
 
 class CachedParser:
@@ -62,6 +63,19 @@ class CachedParser:
         # A future owner correction with the same trigger must still reach the AI.
         known=all(isinstance(m,dict) and m.get('kind')=='terminology' and
                   m.get('rule')==SUPPORTED_MEMORIES.get(m.get('trigger')) for m in (memories or []))
+        if known and history and len(history)%2==0 and history[-2].get('role')=='user' and history[-1].get('role')=='assistant':
+            previous_key=self.key(history[-2]['content'],owner,location,history[:-2],memories)
+            for table in ('parser_reviews','parser_cache'):
+                previous=self.db.execute(f'SELECT body FROM {table} WHERE key=? AND created>?',(previous_key,time.time()-30*86400)).fetchone()
+                if not previous:continue
+                try:patched=patch_payment_method(text,history[-1]['content'],json.loads(previous[0]))
+                except (ValueError,TypeError):patched=None
+                if patched is not None:
+                    patched=dated(patched)
+                    with self.db:
+                        self.db.execute('INSERT OR REPLACE INTO parser_cache VALUES (?,?,?,0)',(key,json.dumps(patched,ensure_ascii=False),time.time()))
+                        self.db.execute(f'UPDATE {table} SET hits=hits+1 WHERE key=?',(previous_key,))
+                    return patched
         direct = parse_template(text,history=history) if known else None
         if direct is not None:
             return dated(direct)
