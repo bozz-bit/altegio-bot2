@@ -56,7 +56,7 @@ async def bridge_products(alt, amount, staff):
 
 async def prepare(alt,appt,plan,*,preview):
     alt._visit_checkout=None
-    mode='advance' if plan.membership_advance else 'purchase' if plan.membership_purchase else 'topup'
+    mode=('service_advance' if plan.membership_advance.get('service_payment') is not None else 'advance') if plan.membership_advance else 'purchase' if plan.membership_purchase else 'topup'
     legacy=copy.deepcopy(plan)
     if mode=='purchase':
         from membership_purchase import prepare_purchase
@@ -67,6 +67,11 @@ async def prepare(alt,appt,plan,*,preview):
         products=[{'type':offer['type'],'product':offer['product'],'unit':offer['unit'],'storage':offer['storage'],
                    'staff':appt.team_member_id,'amount':offer['price']}]
         base=previous['base']
+    elif mode=='service_advance':
+        from service_advance import prepare_service_advance
+        legacy,prepared,previous=await prepare_service_advance(alt,appt,plan)
+        offer,base=previous['offer'],previous['base']
+        products=await bridge_products(alt,offer['advance'],appt.team_member_id)
     elif mode=='advance':
         from membership_advance import prepare_advance
         legacy,prepared,previous=await prepare_advance(alt,appt,plan)
@@ -84,7 +89,7 @@ async def prepare(alt,appt,plan,*,preview):
     record=await read(alt,appt)
     # Receipts are selected from this visit, not from the older membership document.
     account_payments=[]
-    spec=plan.membership_purchase if mode=='purchase' else plan.membership_advance if mode=='advance' else plan.membership_topup
+    spec=plan.membership_purchase if mode=='purchase' else plan.membership_advance if mode in ('advance','service_advance') else plan.membership_topup
     for payment in spec['payments']:
         cash=payment['method']=='cash'
         options=[p for p in base['sale']['payment_methods'] if p.get('slug')=='account' and p.get('is_applicable') is True and (p.get('account') or {}).get('is_cash') is cash]
@@ -105,7 +110,7 @@ async def prepare(alt,appt,plan,*,preview):
     prepared.summary=[f'Покупка и все денежные оплаты — в карточке визита {appt.dt:%d.%m.%Y %H:%M}.',*prepared.summary]
     alt._visit_checkout={'mode':mode,'plan':plan,'appt':appt,'offer':offer,'products':products,'record':record,
         'prepared':prepared,'base':base,'sale':base['sale'],'accounts':account_payments,'paid':0,'added':False,
-        'redeemed':False,'certificate_paid':False,'bridge_applied':False,'items':[],'cards':[],
+        'redeemed':mode=='service_advance','certificate_paid':False,'bridge_applied':False,'items':[],'cards':[],
         'member':offer.get('membership'),'balance_before':offer.get('before',offer.get('total')),
         'old_sale':previous.get('sale'),'card_number':previous.get('card_number','')}
     alt._closing=base
@@ -286,14 +291,17 @@ async def pay_certificate(alt,appt):
 
 async def pay_account(alt,appt,args):
     ctx=context(alt,appt)
-    spec=ctx['plan'].membership_purchase if ctx['mode']=='purchase' else ctx['plan'].membership_advance if ctx['mode']=='advance' else ctx['plan'].membership_topup
+    spec=ctx['plan'].membership_purchase if ctx['mode']=='purchase' else ctx['plan'].membership_advance if ctx['mode'] in ('advance','service_advance') else ctx['plan'].membership_topup
     if not ctx['redeemed'] or (ctx['mode']=='purchase' and not ctx['certificate_paid']) or ctx['paid']>=len(ctx['accounts']) or args!=spec['payments'][ctx['paid']]:
         fail('Нарушен порядок денежной оплаты текущего визита.')
     p=ctx['accounts'][ctx['paid']]
     before=await unchanged(alt,ctx)
     matches=[m for m in before['payment_methods'] if m.get('account_id')==p['method']['account_id'] and m.get('slug')=='account']
     if len(matches)!=1 or (matches[0].get('account') or {}).get('is_cash') is not p['cash']:fail('Тип кассы изменился.')
-    await payment(alt,ctx,ctx['base']['document'],{'method':p['method'],'amount':p['amount']},set(ctx['items']))
+    targets=set(ctx['items'])
+    if ctx['mode']=='service_advance':
+        targets.update(i['id'] for i in before['state']['items'] if i.get('service_id'))
+    await payment(alt,ctx,ctx['base']['document'],{'method':p['method'],'amount':p['amount']},targets)
     ctx['paid']+=1
 
 
@@ -331,7 +339,12 @@ async def finish(alt,appt):
     current_members=(await client_loyalty(alt,appt.client_id))['abonements']
     selected=[m for m in current_members if m['id']==ctx['member']]
     exhausted_hidden=ctx['mode']=='advance' and ctx['balance_before']==1 and not selected
-    if exhausted_hidden:
+    if ctx['mode']=='service_advance':
+        before={m['id']:m['balance'] for m in ctx['offer']['existing_memberships']}
+        after={m['id']:m.get('united_balance',m.get('united_balance_services_count')) for m in current_members}
+        if ctx['member'] is not None or before!=after:
+            fail('При оплате услуги изменились абонементы клиента.')
+    elif exhausted_hidden:
         uses=[t for t in ctx['sale']['state']['loyalty_transactions'] if t.get('loyalty_abonement_id')==ctx['member']]
         method=ctx['base']['prepared'].quote['payments'][0]
         service=next(i for i in ctx['sale']['state']['items'] if i.get('service_id'))
@@ -340,8 +353,8 @@ async def finish(alt,appt):
         fail('После оплаты не подтверждён итоговый остаток выбранного абонемента.')
     extra={}
     prepayment=ctx['plan'].reported_prepayment
-    if ctx['mode']=='advance':
-        if state_fingerprint(await alt._sale(ctx['offer']['document']))!=state_fingerprint(ctx['old_sale']):
+    if ctx['mode'] in ('advance','service_advance'):
+        if ctx['mode']=='advance' and state_fingerprint(await alt._sale(ctx['offer']['document']))!=state_fingerprint(ctx['old_sale']):
             fail('После списания изменился документ старого абонемента. Предоплата не переносится на него.')
         for card in ctx['cards']:
             await check_card(alt,appt,card['id'],card['amount'])
@@ -356,8 +369,8 @@ async def finish(alt,appt):
         prepayment=ctx['offer']['prepayment_after']
         ids={c['id'] for c in ctx['cards']}|{c['id'] for c in ctx['offer']['financial_before'].get('certificates',[])}
         extra['certificate_ids']=ids
-    finance=await financial_context(alt,await alt._raw_record(appt.id),None if exhausted_hidden else ctx['member'],None if exhausted_hidden else ctx['offer']['debt'],prepayment,
-                                    prepayment_is_snapshot=ctx['mode']=='advance' or (ctx['mode']=='topup' and bool(ctx['offer'].get('excess'))),**extra)
+    finance=await financial_context(alt,await alt._raw_record(appt.id),None if exhausted_hidden else ctx['member'],None if exhausted_hidden or ctx['mode']=='service_advance' else ctx['offer']['debt'],prepayment,
+                                    prepayment_is_snapshot=ctx['mode'] in ('advance','service_advance') or (ctx['mode']=='topup' and bool(ctx['offer'].get('excess'))),**extra)
     ctx['prepared'].quote=dict(ctx['prepared'].quote,financial_context=finance)
     ctx['base']['prepared']=ctx['prepared']
     ctx['base']['payments']=[]

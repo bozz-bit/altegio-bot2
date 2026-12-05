@@ -70,8 +70,12 @@ class RuleTests(unittest.TestCase):
         self.assertIsNone(plan.membership_purchase)
         self.assertEqual([s.kind for s in plan.steps],['pay_membership','mark_attended','create_next'])
 
-    def test_low_pledge(self):
-        self.blocked(OYGUL, pledge=100000, total=650000)
+    def test_low_pledge_keeps_paid_service_and_issues_advance_without_zeroing_price(self):
+        plan=self.plan(OYGUL,pledge=100000,total=650000)
+        self.assertFalse(plan.questions,plan.questions)
+        self.assertEqual(plan.membership_advance['service_payment'],550000)
+        self.assertEqual(plan.membership_advance['amount'],100000)
+        self.assertEqual([s.kind for s in plan.steps],['add_visit_topup_certificates','pay_visit_account','mark_attended','create_next'])
 
     def test_promo_without_pledge_is_regular_service_payment(self):
         plan = self.plan(OYGUL, pledge=0, total=550000, next_service=None)

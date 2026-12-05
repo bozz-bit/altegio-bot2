@@ -143,6 +143,8 @@ def build_plan(p: dict, today: date, location_id: int = 1309808, *, skip_next=Fa
         return purchase_plan(plan, r, today,skip_next=skip_next)
     if r.membership_visit and r.pledge:
         return advance_plan(plan,r,today)
+    if r.pledge and not r.membership_visit and r.promo and r.pledge<PROMO_MIN_PLEDGE:
+        return service_advance_plan(plan,r,today)
     paid_new = sum(x.amount for x in r.payments)
     cost = sum(s.price for s in r.main_services)
     if r.membership_visit:
@@ -315,10 +317,13 @@ def advance_plan(plan,r,today):
 def visit_checkout_steps(plan,mode):
     """All new money is received on the current visit card."""
     ending=[step for step in plan.steps if step.kind in ('mark_attended','create_next')]
-    spec=plan.membership_purchase if mode=='purchase' else plan.membership_advance if mode=='advance' else plan.membership_topup
+    spec=plan.membership_purchase if mode=='purchase' else plan.membership_advance if mode in ('advance','service_advance') else plan.membership_topup
     steps=[Step('add_visit_membership' if mode=='purchase' else 'add_visit_topup_certificates',
                 'Добавить абонемент в карточку текущего визита' if mode=='purchase' else 'Оформить предоплату будущего абонемента сертификатом в карточке визита' if mode=='advance' else 'Оформить сертификаты доплаты в карточке текущего визита'),
            Step('redeem_visit_membership','Списать один сеанс с выбранного абонемента')]
+    if mode=='service_advance':
+        steps=steps[:1]
+        steps[0].text='Добавить сертификат предоплаты в карточку текущего визита'
     if mode=='purchase':
         steps.append(Step('pay_visit_certificate','Зачесть проверенный сертификат в покупку внутри визита'))
     for payment in spec['payments']:
@@ -326,3 +331,26 @@ def visit_checkout_steps(plan,mode):
     if mode=='topup':
         steps.append(Step('apply_visit_topup_certificates','Погасить долг выбранного абонемента оплаченными сертификатами этого визита'))
     plan.steps=steps+ending
+
+
+def service_advance_plan(plan,r,today):
+    if r.deposit_used or r.certificate_used or not r.main_services or not r.payments:
+        plan.questions.append('Оплата услуги с новой предоплатой требует отдельных сумм услуги и сертификата без списания прежнего депозита.')
+        return plan
+    method=r.pledge_method
+    if method is None and len({p.method for p in r.payments})==1:method=r.payments[0].method
+    paid=sum(p.amount for p in r.payments)
+    if method is None or r.total!=paid+r.pledge:
+        plan.questions.append('Укажите способ предоплаты и точный итог: оплата услуги плюс сумма нового сертификата.')
+        return plan
+    base=r.model_dump();base.update(pledge=0,pledge_method=None,total=paid,prepayment_left=None)
+    normal=build_plan(base,today,plan.location_id,skip_next=plan.skip_next_reason=='unlinked_client',self_booking=plan.client_self_booking)
+    if normal.questions:return normal
+    receipts={}
+    for p in r.payments:receipts[p.method]=receipts.get(p.method,0)+p.amount
+    receipts[method]=receipts.get(method,0)+r.pledge
+    normal.membership_advance={'amount':r.pledge,'service_payment':paid,
+        'service_payments':[p.model_dump() for p in r.payments],
+        'payments':[{'method':m,'amount':v} for m,v in receipts.items()]}
+    visit_checkout_steps(normal,'service_advance')
+    return normal

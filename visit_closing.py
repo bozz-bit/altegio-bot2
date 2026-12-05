@@ -377,6 +377,8 @@ class VisitClosing:
         return prepared
 
     async def _booking_services(self, current_ids, title):
+        if title and re.search(r'акци',title,re.I):
+            fail('На следующий сеанс нужна обычная услуга: акционные услуги запрещены.')
         ids = current_ids
         if title:
             matches = []
@@ -401,6 +403,9 @@ class VisitClosing:
             if resources is None or resources or any(x.get("attributes", {}).get("composite_service_id") for x in meta.get("included", [])):
                 fail("Для следующей услуги нужны ресурсы или составная запись. Автоматическое создание пока недоступно.")
             service = legacy["data"]
+            names=[service.get('title',''),meta['data'].get('attributes',{}).get('title','')]
+            if any(re.search(r'акци',name,re.I) for name in names):
+                fail('На следующий сеанс нужна обычная услуга вместо акции. Укажите зону или комплекс.')
             if integer(service.get("id"), positive=True) != service_id or service.get("active") != 1 or service.get("is_multi"):
                 fail("Услуга следующей записи недоступна для обычного визита.")
             price = integer(service.get("price_min"))
