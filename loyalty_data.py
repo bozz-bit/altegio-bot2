@@ -2,9 +2,14 @@
 from visit_closing import fail, integer
 
 
-async def client_loyalty(alt, client_id, *, certificate_statuses=None):
+async def client_loyalty(alt, client_id, *, certificate_statuses=None, membership_statuses=None):
     client_id = integer(client_id, positive=True)
-    options = {} if certificate_statuses is None else {"params": [("certificate_status_slugs[]", slug) for slug in certificate_statuses]}
+    params=[]
+    if certificate_statuses is not None:
+        params.extend(("certificate_status_slugs[]",slug) for slug in certificate_statuses)
+    if membership_statuses is not None:
+        params.extend(("abonement_status_slugs[]",slug) for slug in membership_statuses)
+    options={"params":params} if params else {}
     response = await alt._request("GET", f"/locations/{alt.location_id}/client/{client_id}/loyalty", **options)
     data = response.get("data")
     if not isinstance(data, dict):

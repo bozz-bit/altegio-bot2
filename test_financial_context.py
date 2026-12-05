@@ -60,3 +60,28 @@ class MultipleMembershipTests(unittest.IsolatedAsyncioTestCase):
     async def test_unlinked_certificate_with_multiple_memberships_needs_clarification(self):
         with self.assertRaises(AltegioError):
             await self.check(linked=False)
+
+
+class ExhaustedMembershipTests(unittest.IsolatedAsyncioTestCase):
+    async def context(self,balance=0,status='wasted',identity=80):
+        sale=purchase()
+        async def request(method,path,**kw):
+            self.assertEqual(method,'GET')
+            if path=='/locations/10/client/20/loyalty':
+                members=[]
+                if ('abonement_status_slugs[]','wasted') in kw.get('params',[]):
+                    members=[{'id':identity,'goods_transaction_id':200,'united_balance_services_count':balance,
+                              'status':{'slug':status},'type':{'is_united_balance':True}}]
+                return {'data':{'abonements':members,'certificates':[]}}
+            if path.endswith('/200'):return {'data':{'id':200,'company_id':10,'client_id':20,'document_id':60}}
+            if '/sale/' in path:return {'data':sale}
+            raise AssertionError(path)
+        return await financial_context(SimpleNamespace(location_id=10,_request=request),{'client':{'id':20}},80,None,None)
+
+    async def test_exact_exhausted_member_keeps_verified_purchase_debt_without_writes(self):
+        result=await self.context()
+        self.assertEqual((result['membership'],result['debt'],result['purchase_item']),(80,0,200))
+
+    async def test_nonzero_wrong_status_or_different_member_never_passes(self):
+        for options in ({'balance':1},{'status':'expired'},{'identity':81}):
+            with self.subTest(options=options),self.assertRaises(AltegioError):await self.context(**options)

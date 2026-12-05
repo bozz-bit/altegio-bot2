@@ -68,6 +68,15 @@ async def financial_context(alt, raw, membership_id, reported_debt, reported_pre
     linked_certificates = set()
     if membership_id is not None:
         selected = [member for member in memberships if member.get("id") == membership_id]
+        if not selected:
+            # The last redemption can hide the exact member from the default
+            # active list. Read its documented 'wasted' status; never reactivate it.
+            exhausted=await client_loyalty(alt,(raw.get('client') or {}).get('id'),membership_statuses=['wasted'])
+            selected=[m for m in exhausted['abonements'] if m.get('id')==membership_id
+                      and (m.get('status') or {}).get('slug')=='wasted'
+                      and integer(m.get('united_balance',m.get('united_balance_services_count')))==0
+                      and (m.get('type') or {}).get('is_united_balance') is True]
+            if selected:memberships=memberships+selected
         if len(selected) != 1:
             fail("Не найден выбранный абонемент в карточке клиента.")
         if not selected[0].get("goods_transaction_id"):
