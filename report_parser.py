@@ -133,6 +133,12 @@ def apply_report_dates(parsed,messages):
         rd=result['report_date']
         if (rd['day'],rd['month'])==(following['day'],following['month']):result['report_date']=None
     if following is not None:result['next_visit']=following
+    if result.get('membership_purchase'):
+        humans=[m['content'] for m in messages if m['role']=='user']
+        source=humans[0] if humans else ''
+        explicit=re.search(r'^\s*(?:Комплекс|Аб)[^\n]*\(\s*\+\s*1\s+бонус\s*\)\s*$',source,re.I|re.M)
+        if explicit and not any(re.search(r'без\s+бонус|бонус\s+не\s+(?:нужен|да[её]м)',h,re.I) for h in humans[1:]):
+            result['membership_bonus_visits']=1
     return result
 
 

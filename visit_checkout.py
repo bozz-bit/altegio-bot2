@@ -163,10 +163,22 @@ async def add_products(alt,appt):
         ctx['items'].append(item['id'])
         if ctx['mode']=='purchase':
             member=issued[0]
-            if integer(member.get('united_balance',member.get('united_balance_services_count')))!=ctx['offer']['total']:
+            offer=ctx['offer']
+            nominal=offer.get('nominal_total',offer['total'])
+            if integer(member.get('united_balance',member.get('united_balance_services_count')))!=nominal:
                 fail('Начальный остаток нового абонемента не подтверждён.')
             ctx['member']=member['id']
             alt.last_result.update(membership=member['id'],purchase_item=item['id'])
+            if offer.get('bonus_visits'):
+                # A bonus is granted only to this newly issued membership, inside
+                # the journalled creation step. An uncertain POST is never retried.
+                await alt._request('POST',f'/chains/{offer["chain"]}/loyalty/memberships/{member["id"]}/set_balance',
+                                   json={'united_balance_services_count':offer['total']})
+                fresh=(await client_loyalty(alt,appt.client_id))['abonements']
+                selected=[m for m in fresh if m['id']==member['id'] and m.get('goods_transaction_id')==item['id']]
+                if len(selected)!=1 or integer(selected[0].get('united_balance',selected[0].get('united_balance_services_count')))!=offer['total']:
+                    fail('Бонус нового абонемента не подтверждён. Повтор запрещён.')
+                alt.last_result.update(bonus_visits=offer['bonus_visits'],balance_before=offer['total'])
         else:
             ctx['cards'].append({'id':issued[0]['id'],'number':number,'amount':product['amount'],'item':item['id']})
     if due(sale)!=due(ctx['sale'])+sum(p['amount'] for p in ctx['products']):

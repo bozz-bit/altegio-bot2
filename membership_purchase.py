@@ -88,6 +88,10 @@ async def products_catalog(alt):
 
 
 async def purchase_offer(alt, appt, spec, loyalty):
+    override = spec.get('price_override')
+    if override and (set(override) != {'type','expected_price','price'} or
+                     any(type(v) is not int or v <= 0 for v in override.values())):
+        fail('Не подтверждена разовая цена покупки абонемента.')
     kinds, products, storages, accounts = await asyncio.gather(
         catalog(alt), products_catalog(alt),
         alt._request("GET", f"/storages/{alt.location_id}"), alt._request("GET", f"/accounts/{alt.location_id}"))
@@ -106,11 +110,16 @@ async def purchase_offer(alt, appt, spec, loyalty):
     for kind in candidates:
         if kind.get("is_archived") or kind.get("is_united_balance") is not True or kind.get("is_united_balance_unlimited") is not False:
             continue
-        price = integer(kind.get("cost"), positive=True)
+        catalog_price = integer(kind.get("cost"), positive=True)
+        price = catalog_price
+        if override:
+            if kind['id'] != override['type'] or catalog_price != override['expected_price']:
+                continue
+            price = override['price']
         if spec["price"] is not None and price != spec["price"]:
             continue
         goods = [row for row in products if str(row.get("loyalty_abonement_type_id")) == str(kind["id"])
-                 and not row.get("deleted") and not row.get("is_archived") and integer(row.get("cost")) == price]
+                 and not row.get("deleted") and not row.get("is_archived") and integer(row.get("cost")) == catalog_price]
         if len(goods) != 1:
             continue
         if spec["debt"] is not None:
@@ -165,6 +174,15 @@ async def purchase_offer(alt, appt, spec, loyalty):
              "sale_date": appt.dt.strftime("%Y-%m-%d %H:%M:%S"),
              "certificate": None if card is None else {"id": card["id"], "amount": gap, "before": integer(card["balance"])},
              "payments": payments, "loyalty": loyalty_stamp(loyalty), "type_state": digest(detail)}
+    if override:
+        offer['price_override'] = dict(override)
+    bonus = spec.get('bonus_visits', 0)
+    from business_policy import PARAMETERS
+    if type(bonus) is not int or not 0 <= bonus <= PARAMETERS['automatic_bonus_visits']:
+        fail('Не подтверждено число бонусных сеансов новой покупки.')
+    if bonus:
+        offer.update(nominal_total=offer['total'], bonus_visits=bonus,
+                     chain=integer(kind['salon_group_id'], positive=True), total=offer['total']+bonus)
     return offer, card
 
 

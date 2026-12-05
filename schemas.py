@@ -61,6 +61,7 @@ class Report(StrictModel):
     membership_type_name: Text | None = None
     membership_total_visits: Annotated[int, Field(ge=1, le=1000)] | None = None
     membership_session: Annotated[int, Field(ge=1, le=1000)] | None = None
+    membership_bonus_visits: Annotated[int, Field(ge=0, le=1)] = 0
     membership_price: Amount | None = None
     certificate_used: Amount | None = None
     learning_notes: Annotated[list[LearningNote], Field(max_length=3)] = Field(default_factory=list)

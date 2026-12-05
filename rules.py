@@ -282,6 +282,8 @@ def purchase_plan(plan, report, today,*,skip_next=False):
                                 "payments": [p.model_dump() for p in r.payments], "debt": r.debt}
     if r.prepayment_left is not None:
         plan.membership_purchase["prepayment_left"] = r.prepayment_left
+    if r.membership_bonus_visits:
+        plan.membership_purchase['bonus_visits'] = r.membership_bonus_visits
     plan.steps = [Step("mark_attended", "Текущий визит: «пришла», комментарий сохранить")]
     if skip_next:
         visit_checkout_steps(plan,'purchase')
