@@ -29,7 +29,9 @@ def report_candidate(text):
     if re.match(r'^\s*/[a-z][a-z0-9_]*(?:@\w+)?(?:\s|$)',value):
         return False
     if (re.match(r'^\s*сколько\b[^\n?]{0,80}\b(?:оплат|заплат|внес)',value)
-            and not re.search(r'\b(?:[01]?\d|2[0-3]):[0-5]\d\b|(?:имя|клиент|время)\s*:',value)):
+            and not re.search(r'\b(?:[01]?\d|2[0-3]):[0-5]\d\b|(?:имя|клиент|время)\s*:',value)
+            # A dotted time must occupy its own line, not be part of a date or amount.
+            and not re.search(r'^[ \t]*(?:[01]?\d|2[0-3])\.[0-5]\d[ \t]*\r?$',value,re.M)):
         return False  # A question about an earlier payment is not a new visit report.
     if re.search(r'^\s*(?:план\s+продаж\s+на\s+день|работаем\s+с\s+этим\s+прайсом)\b',value):
         return False  # Объявления в группе не задают правила обработки визитов.

@@ -42,6 +42,29 @@ class InboxTests(unittest.TestCase):
         self.assertFalse(report_candidate('ПЛАН ПРОДАЖ НА ДЕНЬ — 350,000\nПродажа полных абонементов\nПредоплаты'))
         self.assertFalse(report_candidate('Косметолог\nКол-во клиентов: 8\nОбщая оплата: 300000'))
 
+    def test_payment_question_accepts_both_visit_time_formats(self):
+        for time_line in ('14:30', '14.30', ' 14.30 '):
+            for separator in ('\n', '\r\n'):
+                with self.subTest(time_line=time_line, separator=repr(separator)):
+                    report=separator.join(('Сколько в итоге оплатила?', 'Клиентка',
+                                           time_line, 'Оплата перевод 650000'))
+                    self.assertTrue(report_candidate(report))
+
+    def test_payment_chatter_does_not_use_dotted_dates_or_amounts_as_times(self):
+        for detail in ('05.12.2026', '14.300', 'Перевод 14.30', '24.30', '14.60'):
+            with self.subTest(detail=detail):
+                self.assertFalse(report_candidate(
+                    f'Сколько в итоге оплатила?\n{detail}\nПеревели 650000'))
+
+    def test_dotted_time_report_from_payment_question_enters_inbox(self):
+        group=self.inbox.groups()[0]
+        self.inbox.accept(group,message(11,'Сколько в итоге оплатила?\n14.300\nПеревели 650000'))
+        report='Сколько в итоге оплатила?\nКлиентка\n14.30\nОплата перевод 650000'
+        self.inbox.accept(group,message(12,report))
+        entries=self.inbox.queued(1)
+        self.assertEqual(len(entries),1)
+        self.assertEqual(self.inbox.open(1,entries[0][0])[1],report)
+
     def test_dedup_and_owner_scoped_open_once(self):
         group=self.inbox.groups()[0]
         self.inbox.accept(group,message())
