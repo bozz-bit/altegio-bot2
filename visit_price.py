@@ -2,7 +2,7 @@
 import copy
 
 from visit_closing import digest,fail,integer
-from visit_goods import read
+from visit_goods import read,save_attendance
 
 
 async def correct_service_price(alt,appt,store,*,expected_price,price):
@@ -43,8 +43,7 @@ async def correct_service_price(alt,appt,store,*,expected_price,price):
         db.execute('INSERT INTO visit_price_changes VALUES(?,?,?,\'started\',?,NULL)',
                    (alt.location_id,appt.id,price,digest(record)))
     # Once a write is attempted, any exception leaves an explicit unreconciled row.
-    await alt._request('POST',f'/locations/{alt.location_id}/attendance/appointments',api_version=2,
-        json={'records':[changed],'ignore_conflicts':False,'include':['attendance_service_items']})
+    await save_attendance(alt,changed,'attendance_service_items')
     verified=await read(alt,fresh)
     after=await alt.get_appointment(appt.id)
     def nonpricing(value):

@@ -58,7 +58,12 @@ class ReportDefaultsTests(unittest.IsolatedAsyncioTestCase):
             found=await match_report(report,Altegio(LOCATION),TODAY)
             bound=bind_report(report,found)
             self.assertEqual(bound['time'],'11:20');self.assertFalse(bound['questions'])
-            for changes in ({'time':'11:36'},{'main_services':[]},{'client':'Клиенткка'}):
+            # The only record with this exact name that day is found whatever the reported time.
+            for changes in ({'time':'11:36'},{'time':'14:00'},{'main_services':[]}):
+                with self.subTest(changes=changes):
+                    found=await match_report(dict(report,**changes),Altegio(LOCATION),TODAY)
+                    self.assertEqual(bind_report(dict(report,**changes),found)['time'],'11:20')
+            for changes in ({'client':'Клиенткка'},):
                 with self.subTest(changes=changes),self.assertRaises(AltegioError):
                     await match_report(dict(report,**changes),Altegio(LOCATION),TODAY)
         other=replace(a,id=a.id+1,starts_at=f'{TODAY}T11:25:00')

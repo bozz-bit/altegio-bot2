@@ -25,7 +25,9 @@ class AltegioError(RuntimeError):
 
 def same_name(first: str, second: str) -> bool:
     first, second = " ".join(first.casefold().split()), " ".join(second.casefold().split())
-    return bool(first and second) and (first == second or first.startswith(second + " ") or second.startswith(first + " "))
+    # "Хакимов Сардорбек" in a report and "Сардорбек Хакимов" in Altegio are the same person.
+    return bool(first and second) and (first == second or first.startswith(second + " ") or second.startswith(first + " ")
+                                       or sorted(first.split()) == sorted(second.split()))
 
 
 @dataclass

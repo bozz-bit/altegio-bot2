@@ -73,5 +73,16 @@ class CompactReportTests(unittest.TestCase):
             self.assertEqual(set(node['required']),set(node['properties']))
             self.assertNotIn('title',node)
         self.assertLess(len(json.dumps(new)),len(json.dumps(old))*.65)
-        self.assertLess(len(SYSTEM),3500)  # Keep the actual transmitted instruction compact.
+        self.assertLess(len(SYSTEM),3700)  # Keep the actual transmitted instruction compact (owner rules of 2026-12-09 included).
         self.assertLess(len(json.dumps(compact_report(SYMBAT))),len(json.dumps(Report.model_validate(SYMBAT).model_dump()))*.65)
+
+
+class MembershipZonesTests(unittest.TestCase):
+    def test_zone_list_on_membership_visit_is_not_a_service(self):
+        from parser_wire import expand_report
+        body=dict(name='Хакимов',time='10:00',date='08.12.2026',services=[dict(n='лицо полностью подмышки и ноги полностью',p=None)],
+                  flags=['ab'],pay=[dict(m='cash',a=1687000)],sums=None,ab=dict(name='Комплекс 3',total=7,session=1,price=None,cert=None),
+                  next=None,learn=[],ask=[])
+        result=expand_report(body)
+        self.assertEqual(result['main_services'],[])
+        self.assertFalse(any('цену' in q for q in result['questions']))

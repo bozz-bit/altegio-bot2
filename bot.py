@@ -676,8 +676,9 @@ async def main():
     global store, auto_closer
     if not ALLOWED:
         raise RuntimeError("Заполните ALLOWED_USER_IDS: без списка разрешённых пользователей бот не запускается.")
-    if not any(os.getenv(name, "").strip() for name in ("OPENAI_API_KEY", "OPENAI_BACKUP_API_KEY")):
-        raise RuntimeError("Добавьте OPENAI_API_KEY или OPENAI_BACKUP_API_KEY в локальный .env.")
+    from report_parser import claude_enabled, gateway_enabled
+    if not (claude_enabled() or gateway_enabled()):
+        raise RuntimeError("Добавьте ANTHROPIC_API_KEY (Claude) или TS_API_KEY (шлюз alem) в локальный .env.")
     logging.basicConfig(level=logging.INFO)
     # Не логируем отчёты, телефон клиента и сырые ответы внешних API.
     store = Store(os.getenv("BOT_DB_PATH", "data/bot.sqlite3"))

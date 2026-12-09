@@ -238,6 +238,18 @@ async def refresh_old_after_redemption(alt,ctx):
     ctx['old_sale']=fresh
 
 
+def split_total(rows):
+    """Altegio spreads one payment over unpaid items in kopeck parts (30769.23 + 19230.77); only their sum must be whole."""
+    from decimal import Decimal,InvalidOperation
+    try:
+        parts=[Decimal(str(r.get('amount'))) for r in rows]
+    except (InvalidOperation,TypeError):
+        parts=[Decimal(-1)]
+    if any(isinstance(r.get('amount'),bool) or not x.is_finite() or x<=0 or x!=x.quantize(Decimal('0.01')) for r,x in zip(rows,parts)):
+        return None
+    return integer(sum(parts),positive=True)
+
+
 async def payment(alt,ctx,document,payload,targets,*,old_sale=False):
     await unchanged(alt,ctx)
     before=await alt._sale(document)
@@ -257,7 +269,7 @@ async def payment(alt,ctx,document,payload,targets,*,old_sale=False):
     if not additions or any(next((r for r in after['state'][key] if r['id']==identity),None)!=row for identity,row in old.items()) or before['state'][other]!=after['state'][other] or before['state']['items']!=after['state']['items']:
         fail('Не подтверждена отдельная операция оплаты. Повтор запрещён.')
     source='account_id' if key=='payment_transactions' else 'loyalty_certificate_id'
-    if any(r.get(source)!=payload['method'][source] or r.get('document_id')!=document or r.get('sale_item_id') not in targets for r in additions) or sum(integer(r.get('amount'),positive=True) for r in additions)!=amount or due(after)!=due(before)-amount:
+    if any(r.get(source)!=payload['method'][source] or r.get('document_id')!=document or r.get('sale_item_id') not in targets for r in additions) or split_total(additions)!=amount or due(after)!=due(before)-amount:
         fail('Сумма, касса/сертификат или позиция оплаты не подтверждены.')
     if key=='loyalty_transactions' and any(r.get('type_id')!=8 for r in additions):
         fail('Не подтверждено списание сертификата.')
@@ -289,8 +301,34 @@ async def pay_certificate(alt,appt):
     ctx['certificate_paid']=True
 
 
+async def pay_deposit(alt,appt,args):
+    ctx=context(alt,appt)
+    planned=ctx['offer'].get('deposit') if ctx['mode']=='service_advance' else None
+    if not planned or ctx.get('deposit_paid') or ctx['paid'] or not ctx['added'] or args!={'amount':planned['amount']}:
+        fail('Нарушен порядок списания прежней предоплаты.')
+    # The loyalty code lives only in the runtime closing context, never in the stored plan.
+    live=[p for p in ctx['base']['payments'] if p['kind']=='pay_deposit']
+    if len(live)!=1 or live[0]['method']!=planned['method'] or live[0]['amount']!=planned['amount']:
+        fail('Прежняя предоплата изменилась перед списанием.')
+    before=await unchanged(alt,ctx)
+    services={i['id'] for i in before['state']['items'] if i.get('service_id')}
+    payload={'method':planned['method'],'amount':planned['amount']}
+    card=planned['method'].get('loyalty_certificate_id')
+    if card:
+        current=await check_card(alt,appt,card,planned['certificate_before'])
+        if not certificate_valid(current) or str(current.get('number') or '')!=live[0].get('number'):fail('Сертификат предоплаты изменился.')
+        payload['number']=live[0]['number']
+    # Altegio spreads one payment over every unpaid item in proportion, the just-added certificate included.
+    await payment(alt,ctx,ctx['base']['document'],payload,services|set(ctx['items']))
+    if card:
+        await check_card(alt,appt,card,planned['certificate_before']-planned['amount'])
+    ctx['deposit_paid']=True
+
+
 async def pay_account(alt,appt,args):
     ctx=context(alt,appt)
+    if ctx['mode']=='service_advance' and ctx['offer'].get('deposit') and not ctx.get('deposit_paid'):
+        fail('Сначала списывается прежняя предоплата.')
     spec=ctx['plan'].membership_purchase if ctx['mode']=='purchase' else ctx['plan'].membership_advance if ctx['mode'] in ('advance','service_advance') else ctx['plan'].membership_topup
     if not ctx['redeemed'] or (ctx['mode']=='purchase' and not ctx['certificate_paid']) or ctx['paid']>=len(ctx['accounts']) or args!=spec['payments'][ctx['paid']]:
         fail('Нарушен порядок денежной оплаты текущего визита.')
@@ -361,7 +399,13 @@ async def finish(alt,appt):
         prepayment=ctx['offer']['advance']
         extra['certificate_ids']={c['id'] for c in ctx['cards']}
         cards=(await client_loyalty(alt,appt.client_id))['certificates']
+        deposit=ctx['offer'].get('deposit') if ctx['mode']=='service_advance' else None
+        spent=deposit['amount'] if deposit and deposit['method'].get('loyalty_certificate_id') else 0
         for old in ctx['offer']['existing_certificates']:
+            expected=old['balance']-(spent if deposit and old['id']==deposit['method'].get('loyalty_certificate_id') else 0)
+            if expected!=old['balance']:
+                await check_card(alt,appt,old['id'],expected)
+                continue
             found=[c for c in cards if c['id']==old['id']]
             if len(found)!=1 or found[0]['balance']!=old['balance']:
                 fail('Изменился прежний остаток сертификата клиента.')

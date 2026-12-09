@@ -13,6 +13,20 @@ from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 
 
+def promo_next_title(promo):
+    """Owner-approved regular service for the visit after a promo (2026-12-09)."""
+    text = promo.casefold()
+    if re.search(r'вс[её]\s*тело', text):
+        return 'Комплекс 6'
+    if re.search(r'ног|рук', text):
+        return None  # larger promos: no approved mapping yet
+    if 'подмыш' in text and 'бикини' in text:
+        return 'Комплекс 2' if 'голен' in text else 'Комплекс 1'
+    if 'бикини' in text:
+        return 'Зона L'
+    return None
+
+
 def fail(message):
     from altegio import AltegioError
     raise AltegioError(message)
@@ -228,7 +242,13 @@ class VisitClosing:
         if plan.reported_services:
             actual = sorted((normalized(s["name"]), s["price"]) for s in current.services)
             reported = sorted((normalized(s["name"]), s["price"]) for s in plan.reported_services)
-            if actual != reported:
+            # Masters name promos freely ("Акция: 2 зоны" for "Акция Бикини"): a promo of the same price is the same service.
+            # The only promo of the record also matches a line named after its zones («Бикини подмышки», «1 посещение») at the same price.
+            promo = lambda name: name.startswith("акция")
+            sole = sum(promo(name) for name, _ in actual) == 1
+            same = lambda a, b: a == b or (len(a) == len(b) and all(x[1] == y[1] and (x[0] == y[0] or (promo(x[0]) and (promo(y[0]) or sole)))
+                                                                    for x, y in zip(sorted(a, key=lambda r: (r[1], r[0])), sorted(b, key=lambda r: (r[1], r[0])))))
+            if not same(actual, reported):
                 detail = lambda rows: '; '.join(f"{s['name']} — {s['price']:,}".replace(',', ' ') for s in rows)
                 fail(f"В отчёте: {detail(plan.reported_services)}. В записи Altegio: {detail(current.services)}. Уточните услугу или сумму; оплата не выполнена.")
         payments = []
@@ -378,19 +398,29 @@ class VisitClosing:
 
     async def _booking_services(self, current_ids, title):
         if title and re.search(r'акци',title,re.I):
-            fail('На следующий сеанс нужна обычная услуга: акционные услуги запрещены.')
+            mapped = promo_next_title(title)
+            if not mapped:
+                fail('На следующий сеанс нужна обычная услуга: акционные услуги запрещены.')
+            title = mapped
         ids = current_ids
         if title:
-            matches = []
+            matches, spaced, loose = [], [], []
+            # Branches name the same service «ЛЭ Комплекс 2» or «Комплекс 2»: the exact title wins, the prefix is a fallback.
+            bare = lambda value: re.sub(r"\s+", "", re.sub(r"^лэ\s*", "", normalized(value)))
+            squeeze = lambda value: re.sub(r"\s+", "", normalized(value))  # «Комплекс3» = «Комплекс 3»
             for page in range(1, 101):
                 rows = (await self._request("GET", f"/locations/{self.location_id}/services", api_version=2, params={"page": page, "limit": 100}))["data"]
                 if not isinstance(rows, list):
                     fail("Не удалось проверить каталог услуг.")
                 matches.extend(integer(row["id"], positive=True) for row in rows if normalized(row["attributes"]["title"]) == normalized(title))
+                spaced.extend(integer(row["id"], positive=True) for row in rows if squeeze(row["attributes"]["title"]) == squeeze(title))
+                loose.extend(integer(row["id"], positive=True) for row in rows if bare(row["attributes"]["title"]) == bare(title))
                 if len(rows) < 100:
                     break
             else:
                 fail("Каталог услуг загружен не полностью.")
+            if not matches:
+                matches = spaced or loose
             if len(matches) != 1:
                 fail("Не найдена единственная услуга следующей записи по точному названию.")
             ids = matches
@@ -399,12 +429,15 @@ class VisitClosing:
             meta, legacy = await asyncio.gather(
                 self._request("GET", f"/locations/{self.location_id}/services/{service_id}", api_version=2, params=[("include[]", "resources"), ("include[]", "company_links")]),
                 self._request("GET", f"/services/{self.location_id}/{service_id}"))
-            resources = meta["data"].get("relationships", {}).get("resources", {}).get("data")
-            if resources is None or resources or any(x.get("attributes", {}).get("composite_service_id") for x in meta.get("included", [])):
-                fail("Для следующей услуги нужны ресурсы или составная запись. Автоматическое создание пока недоступно.")
+            # A resource linked to the service is not booked by the salon (owner: «там нету никакого ресурса»), so the record carries the service alone.
+            if any(x.get("attributes", {}).get("composite_service_id") for x in meta.get("included", [])):
+                fail("Следующая услуга составная. Автоматическое создание пока недоступно.")
             service = legacy["data"]
             names=[service.get('title',''),meta['data'].get('attributes',{}).get('title','')]
             if any(re.search(r'акци',name,re.I) for name in names):
+                mapped = None if title else next((promo_next_title(name) for name in names if promo_next_title(name)), None)
+                if mapped:
+                    return await self._booking_services(current_ids, mapped)
                 fail('На следующий сеанс нужна обычная услуга вместо акции. Укажите зону или комплекс.')
             if integer(service.get("id"), positive=True) != service_id or service.get("active") != 1 or service.get("is_multi"):
                 fail("Услуга следующей записи недоступна для обычного визита.")

@@ -49,12 +49,12 @@ class ServiceAdvanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.f.current.posts)
 
     async def test_no_promo_service_can_be_booked_explicitly_or_inherited(self):
-        with self.assertRaises(AltegioError):await self.f.alt._booking_services([40],'Акция Подмышки + Бикини')
+        with self.assertRaises(AltegioError):await self.f.alt._booking_services([40],'Акция Одна зона')
         original=self.f.alt._request
         async def request(method,path,**kw):
             r=await original(method,path,**kw)
             if method=='GET' and path.endswith('/services/40') and kw.get('api_version')==2:
-                r['data']['attributes']={'title':'Акция Подмышки + Бикини'}
+                r['data']['attributes']={'title':'Акция Одна зона'}
             return r
         with patch.object(self.f.alt,'_request',new=request),self.assertRaises(AltegioError):
             await self.f.alt._booking_services([40],None)

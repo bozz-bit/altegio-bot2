@@ -89,6 +89,11 @@ def register_watch(dp,get_store,allowed,locations,short_title,locks,local_day,tz
             new_count=get_store().db.execute("SELECT COUNT(*) FROM watch_reports WHERE owner=? AND state='queued'",(owner,)).fetchone()[0]
             if new_count:
                 keyboard.inline_keyboard.append([Button(text=f'Новые отчёты: {new_count}',callback_data='watch:new')])
+            if current:
+                keyboard.inline_keyboard.append([Button(text=f'🗑 Удалить отчёты за {datetime.fromisoformat(current):%d.%m.%Y}',callback_data=f'watch:delask:{current}')])
+                past=auto.queue.days_before(owner,local_day())
+                if len(past)>1:
+                    keyboard.inline_keyboard.append([Button(text=f'🗑 Удалить все даты до сегодня ({len(past)})',callback_data='watch:delask:past')])
             if edit:
                 try:
                     await m.edit_text(text,reply_markup=keyboard)
@@ -154,6 +159,43 @@ def register_watch(dp,get_store,allowed,locations,short_title,locks,local_day,tz
                 await c.message.answer('Откройте входящие отчёты заново.')
         elif action=='new':
             await manual_inbox_menu(c.message,owner)
+        elif action in ('delask','delyes'):
+            auto=get_auto()
+            if not auto or owner not in auto.owners:
+                await c.message.answer('Автозакрытие недоступно.')
+                return
+            target=parts[2] if len(parts)>2 else ''
+            if target=='past':
+                days=auto.queue.days_before(owner,local_day())
+            else:
+                try:
+                    days=[datetime.strptime(target,'%Y-%m-%d').date().isoformat()]
+                except ValueError:
+                    await c.message.answer('Обновите список входящих отчётов.')
+                    return
+            if action=='delask':
+                cases,new_reports=auto.queue.day_summary(owner,days)
+                if not (cases or new_reports):
+                    await c.message.answer('За эту дату отчётов уже нет.')
+                    await inbox_menu(c.message,owner)
+                    return
+                names=', '.join(f'{datetime.fromisoformat(d):%d.%m.%Y}' for d in days)
+                await c.message.answer(
+                    f'Удалить НАВСЕГДА отчёты за {names}?\nОтчётов: {cases}, новых сообщений групп: {new_reports}.\n\n'
+                    'Это не архив: /restore_inbox их не вернёт. Визиты и оплаты в Altegio не меняются, журнал выполненных операций сохраняется. '
+                    'После удаления бот перейдёт к следующей дате.',
+                    reply_markup=Markup(inline_keyboard=[
+                        [Button(text='🗑 Да, удалить',callback_data=f'watch:delyes:{target}')],
+                        [Button(text='Отмена',callback_data='watch:inbox')]]))
+                return
+            try:
+                cases,new_reports=auto.queue.delete_days(owner,days)
+            except ValueError as exc:
+                await c.message.answer(str(exc))
+                return
+            hint='' if auto.enabled(owner) else '\nАвтозакрытие приостановлено: включите его командой /auto on.'
+            await c.message.answer(f'Удалено отчётов: {cases}, сообщений групп: {new_reports}.'+hint)
+            await inbox_menu(c.message,owner)
         elif action=='groups':
             await menu(c.message,owner,int(parts[2]))
         elif action in ('on','off'):

@@ -81,6 +81,29 @@ class ClarificationInboxTests(unittest.IsolatedAsyncioTestCase):
         self.f.prepare.assert_not_awaited()
         self.f.execute.assert_not_awaited()
 
+    async def test_delete_day_button_asks_confirmation_then_removes_reports_permanently(self):
+        key=self.add();later=self.add();self.engine.queue.update(later,state='queued',day='2026-11-04')
+        day=self.engine.queue.case(key)['day']
+        await self.handlers['inbox'](message())
+        buttons=[b for row in Message.answer.await_args.kwargs['reply_markup'].inline_keyboard for b in row]
+        self.assertIn(f'watch:delask:{day}',[b.callback_data for b in buttons])
+        await self.handlers['callback'](callback(f'watch:delask:{day}'))
+        asked=Message.answer.await_args
+        self.assertIn('НАВСЕГДА',asked.args[0])
+        confirm=[b.callback_data for row in asked.kwargs['reply_markup'].inline_keyboard for b in row]
+        self.assertEqual(confirm,[f'watch:delyes:{day}','watch:inbox'])
+        self.assertIsNotNone(self.engine.queue.case(key))  # пока без подтверждения ничего не удалено
+        await self.handlers['callback'](callback(f'watch:delyes:{day}'))
+        self.assertIsNone(self.engine.queue.case(key))
+        self.assertIsNotNone(self.engine.queue.case(later))
+        self.assertEqual(self.engine.queue.restore_inbox(OWNER),0)
+        self.f.parser.assert_not_awaited();self.f.execute.assert_not_awaited()
+
+    async def test_delete_day_rejects_bad_date(self):
+        key=self.add()
+        await self.handlers['callback'](callback('watch:delyes:не-дата'))
+        self.assertIsNotNone(self.engine.queue.case(key))
+
     async def test_status_does_not_mix_dates_or_call_queued_reports_active_operations(self):
         queued=self.add();self.engine.queue.update(queued,state='queued')
         active=self.add();self.engine.queue.update(active,state='reading')

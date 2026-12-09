@@ -6,7 +6,7 @@ from pydantic import BaseModel,ConfigDict
 
 from schemas import Report
 
-VERSION=1
+VERSION=2
 
 
 class WireModel(BaseModel):
@@ -27,7 +27,8 @@ class WireModel(BaseModel):
 
 class Item(WireModel):
     n:str
-    p:int
+    # Модель иногда ставит null, если цена в отчёте не названа; см. expand_report.
+    p:int|None
 
 
 class Pay(WireModel):
@@ -36,8 +37,8 @@ class Pay(WireModel):
 
 
 class Money(WireModel):
-    deposit:int
-    pledge:int
+    deposit:int|None
+    pledge:int|None
     method:Literal['cash','transfer']|None
     total:int|None
     debt:int|None
@@ -82,9 +83,27 @@ class CompactReport(WireModel):
 
 def parse_day(value):
     if value is None:return None
-    match=re.fullmatch(r'(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?',value)
+    match=re.fullmatch(r'(\d{1,2})\.(\d{1,2})(?:\.(\d{4}|\d{2}))?',value)
     if not match:raise ValueError('Некорректный формат даты в ответе ИИ.')
-    return dict(day=int(match[1]),month=int(match[2]),year=int(match[3]) if match[3] else None)
+    year=int(match[3]) if match[3] else None
+    if year is not None and year<100:year+=2000  # «08.12.26» as written in the report
+    return dict(day=int(match[1]),month=int(match[2]),year=year)
+
+
+def next_service(value):
+    # «Разово L» = a one-time zone for the next visit.
+    match=re.fullmatch(r'\s*разово\s*(xl|хл|l|л|m|м|s|с)\s*',value or '',re.I)
+    if not match:return value
+    zone={'хл':'XL','л':'L','м':'M','с':'S'}.get(match[1].casefold(),match[1].upper())
+    return f'Зона {zone}'
+
+
+ZONES=re.compile(r'лиц|подмыш|ног|рук|бикини|спин|живот|голен|бедр|ягодиц|зон',re.I)
+
+
+def same_service(first,second):
+    def norm(value):return re.sub(r'[\s\W_]+','',value).casefold()
+    return norm(first)==norm(second)
 
 
 def expand_report(value):
@@ -94,14 +113,25 @@ def expand_report(value):
     sums,ab,nv=short.sums,short.ab,short.next
     next_date=parse_day(nv.date) if nv else None
     questions=list(short.ask)
+    services=[]
+    for s in short.services:
+        if s.p is not None:
+            services.append(dict(name=s.n,price=s.p))
+        elif not (('ab' in short.flags or 'new' in short.flags) and ab and ab.name and (same_service(s.n,ab.name) or ZONES.search(s.n))):
+            # On a membership visit an unpriced line is the complex itself or its zones («лицо, подмышки»), not a paid service.
+            # Цену не угадываем. Сам абонемент на сеансе по абонементу не услуга (services=[]), его пропускаем.
+            questions.append(f'Укажите цену услуги «{s.n}».')
+    deposit=(sums.deposit or 0) if sums else 0
+    if 'new' in short.flags and ab and ab.cert and deposit==ab.cert:
+        deposit=0  # the certificate paying for the new membership, echoed by the model as a deposit
     if nv and nv.time is not None and next_date is None:
         questions.append('Укажите дату следующего визита для указанного времени.')
     body=dict(client=short.name,time=short.time,report_date=parse_day(short.date),
-              main_services=[dict(name=s.n,price=s.p) for s in short.services],
+              main_services=services,
               promo='promo' in short.flags,membership_visit='ab' in short.flags,
               membership_purchase='new' in short.flags,membership_topup='topup' in short.flags,
               payments=[dict(method=p.m,amount=p.a) for p in short.pay],
-              deposit_used=sums.deposit if sums else 0,pledge=sums.pledge if sums else 0,
+              deposit_used=deposit,pledge=(sums.pledge or 0) if sums else 0,
               pledge_method=sums.method if sums else None,total=sums.total if sums else None,
               debt=sums.debt if sums else None,prepayment_left=sums.prepay if sums else None,
               debt_before=sums.before if sums else None,
@@ -109,7 +139,7 @@ def expand_report(value):
               membership_session=ab.session if ab else None,membership_price=ab.price if ab else None,
               certificate_used=ab.cert if ab else None,
               next_visit=dict(next_date,time=nv.time) if next_date else None,
-              next_service=nv.service if nv else None,
+              next_service=next_service(nv.service) if nv else None,
               learning_notes=[dict(trigger=n.t,rule=n.r,evidence=n.e,kind=n.k) for n in short.learn],questions=questions)
     # All original bounds, strict numbers, times, list limits and text constraints
     # are checked here, before the result can reach rules, matching or Altegio.

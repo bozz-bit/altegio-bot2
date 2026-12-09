@@ -56,6 +56,12 @@ def corroborated_name(parsed,appt):
     from datetime import datetime
     left=normalized_name(parsed.get('client') or '')
     right=normalized_name(appt.client_name)
+    supplied=parsed.get('time')
+    if supplied and datetime.strptime(supplied,'%H:%M').strftime('%H:%M')==appt.dt.strftime('%H:%M'):
+        # «Махмуджанова Зиннура» in the report, «Зиннура» in Altegio, at the exact booked time.
+        short,full=sorted((left.split(),right.split()),key=len)
+        if short and len(short)<len(full) and all(len(w)>=3 for w in short) and set(short)<=set(full):
+            return True
     if ' ' not in left:
         right=right.split(' ')[0]
     if min(len(left),len(right))<3:
@@ -69,6 +75,8 @@ def corroborated_name(parsed,appt):
         return False
     if left==right:
         return True  # ё/е, soft/hard sign, case and harmless separators.
+    if time_matches and ' ' not in left and len(left)>=4 and right.startswith(left):
+        return True  # Short form «Юлдуз» of «Юлдузхон» at the exact booked time.
     if min(len(left),len(right))<6 or not one_edit(left,right):
         return False  # Avoid merging short distinct names such as Алия / Алина.
     score=SequenceMatcher(None,left,right).ratio()

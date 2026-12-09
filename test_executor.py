@@ -97,9 +97,10 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan, before)
 
     async def test_promo(self):
-        alt = FakeAltegio()
-        await execute(build_plan(OYGUL, TODAY), alt, self.store)
-        self.assertEqual([x[0] for x in alt.calls], ["promo", "account", "certificate", "attended", "next"])
+        # Promo with a prepayment is closed through the visit card (service advance), never the legacy set_promo path.
+        plan = build_plan(OYGUL, TODAY)
+        self.assertNotIn("set_promo", [s.kind for s in plan.steps])
+        self.assertEqual(plan.membership_advance["promo_price"], 550000)
 
     async def test_questions_block_api(self):
         alt = FakeAltegio()

@@ -118,7 +118,9 @@ async def purchase_offer(alt, appt, spec, loyalty):
             if kind['id'] != override['type'] or catalog_price != override['expected_price']:
                 continue
             price = override['price']
-        if spec["price"] is not None and price != spec["price"]:
+        from closing_policy import PRICE_ROUNDING
+        # Masters round the price (1 706 000 for 1 706 100): the price book wins, the difference stays in the debt.
+        if spec["price"] is not None and price != spec["price"] and (override or abs(price - spec["price"]) >= PRICE_ROUNDING):
             continue
         goods = [row for row in products if str(row.get("loyalty_abonement_type_id")) == str(kind["id"])
                  and not row.get("deleted") and not row.get("is_archived") and integer(row.get("cost")) == catalog_price]
@@ -126,6 +128,13 @@ async def purchase_offer(alt, appt, spec, loyalty):
             continue
         if spec["debt"] is not None:
             gap = price - cash_total - spec["debt"]
+            if not any(integer(card["balance"]) == gap for card in valid_cards):
+                # The reported debt was computed from a rounded price: snap to the one certificate within rounding.
+                near = [card for card in valid_cards if abs(integer(card["balance"]) - gap) < PRICE_ROUNDING]
+                if len(near) == 1:
+                    gap = integer(near[0]["balance"])
+                elif not near and abs(gap) < PRICE_ROUNDING:
+                    gap = 0
         elif spec["certificate"] is not None:
             gap = spec["certificate"]
         elif not valid_cards:

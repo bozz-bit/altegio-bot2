@@ -97,3 +97,21 @@ class NoNextExecutionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn('create_next',[s.kind for s in plan.steps])
                     future.assert_not_awaited()
             finally:f.tearDown()
+
+
+class NextServiceTitleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_le_prefix_is_ignored_only_without_exact_title(self):
+        from altegio import Altegio
+        for catalog, expected in (([('5', 'Комплекс 2')], 5), ([('5', 'Комплекс 2'), ('6', 'ЛЭ Комплекс 2')], 6)):
+            with self.subTest(catalog=catalog):
+                alt = Altegio(location_id=1323705)
+                async def request(method, path, **kw):
+                    if path.endswith('/services'):
+                        return {'data': [{'id': i, 'attributes': {'title': t}} for i, t in catalog]}
+                    if path.startswith('/locations/'):
+                        return {'data': {'relationships': {'resources': {'data': []}}, 'attributes': {'title': 'Комплекс 2'}}, 'included': []}
+                    return {'data': {'id': expected, 'title': 'Комплекс 2', 'active': 1, 'is_multi': False,
+                                     'price_min': 500000, 'price_max': 500000, 'staff': [{'id': 30, 'seance_length': 3600}]}}
+                with patch.object(alt, '_request', new=AsyncMock(side_effect=request)):
+                    result = await alt._booking_services([1], 'ЛЭ Комплекс 2')
+                self.assertEqual([s['id'] for s in result], [expected])

@@ -6,8 +6,10 @@ to change scope, skip checks, or retry an uncertain financial operation.
 import asyncio
 import json
 import logging
+import os
 import time
 from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from aiogram.types import ForceReply
 
@@ -20,6 +22,7 @@ from report_parser import explicit_report_date, parse_report, report_messages
 from report_watch import ReportInbox, report_candidate
 from rules import build_plan
 from visit_flow import bind_report, is_no_show_command, match_report
+from visit_addons import ensure_addons, missing, split_addons, with_addons
 from watch_menu import source_report
 from parser_cache import CachedParser
 from price_book import identity as service_identity
@@ -29,6 +32,21 @@ from processing_days import ProcessingDays
 from booking_policy import client_books_self
 from bonus_balances import load_known_bonuses,remember_bonuses,clinic_visit_number
 from clarification_photo import payment_question
+
+
+def report_price_correction(appt, reported):
+    """Reported price for the record's only service when just the price differs (owner rule 2026-12-09)."""
+    from visit_addons import addon_title
+    from visit_closing import normalized
+    core = [s for s in reported or [] if not addon_title(s.get('name'))]
+    if len(appt.services) != 1 or len(core) != 1:
+        return None
+    booked, wanted = appt.services[0], core[0]
+    if not wanted.get('price') or wanted['price'] == booked.get('price'):
+        return None
+    a, b = normalized(booked.get('name') or ''), normalized(wanted.get('name') or '')
+    # Same name, or the record's promo reported under any promo/zone wording (as in the closing check).
+    return wanted['price'] if a == b or a.startswith('акция') else None
 
 AUTO = '⚙️ Автозакрытие'
 
@@ -111,6 +129,61 @@ class AutoQueue:
                 self.db.execute(f'UPDATE {table} SET state=? WHERE id=? AND owner=? AND state=?',(state,key,owner,target))
             self.db.execute('DELETE FROM inbox_archive WHERE owner=?',(owner,))
         return len(rows)
+
+    def unimported_map(self,owner):
+        """Новые сообщения групп без отчёта: {id сообщения: день визита ISO}. Без архива и отклонённых."""
+        rows=self.db.execute('''SELECT r.id,r.body,r.source_date FROM watch_reports r LEFT JOIN auto_cases c ON c.watch_id=r.id
+          WHERE r.owner=? AND c.id IS NULL AND r.state<>'dismissed' ''',(owner,)).fetchall()
+        tz=ZoneInfo(os.getenv('BUSINESS_TIMEZONE','Asia/Qyzylorda'))
+        result={}
+        for key,body,stamp in rows:
+            try:source=datetime.fromisoformat(stamp).astimezone(tz).date()
+            except (TypeError,ValueError):continue
+            try:source=self.report_day(body or '',source)
+            except ValueError:pass
+            result[key]=source.isoformat()
+        return result
+
+    def days_before(self,owner,today):
+        """Даты строго раньше today (ISO), по которым есть отчёты или новые сообщения."""
+        cutoff=today.isoformat()
+        days={r[0] for r in self.db.execute('SELECT DISTINCT day FROM auto_cases WHERE owner=? AND day<?',(owner,cutoff))}
+        return sorted(days|{d for d in self.unimported_map(owner).values() if d<cutoff})
+
+    def day_summary(self,owner,days):
+        """(отчётов, новых сообщений групп) за указанные даты."""
+        days=sorted(set(days))
+        if not days:return 0,0
+        marks=','.join('?' for _ in days)
+        cases=self.db.execute(f'SELECT COUNT(*) FROM auto_cases WHERE owner=? AND day IN ({marks})',(owner,*days)).fetchone()[0]
+        return cases,sum(1 for d in self.unimported_map(owner).values() if d in days)
+
+    def delete_days(self,owner,days):
+        """Безвозвратно удаляет отчёты и сообщения очереди за даты (не архив: /restore_inbox не вернёт).
+        Журнал операций (plans/executions/events) и Altegio не затрагиваются. Из исходных сообщений групп остаётся
+        только пустая отметка «отклонено» без текста, чтобы удалённое не импортировалось повторно."""
+        days=sorted(set(days))
+        if not days:return 0,0
+        if self.db.execute("SELECT 1 FROM executions WHERE state IN ('started','recovering')").fetchone():
+            raise ValueError('Дождитесь завершения начатой операции.')
+        marks=','.join('?' for _ in days)
+        if self.db.execute(f"SELECT 1 FROM auto_cases WHERE owner=? AND day IN ({marks}) AND state IN ('reading','executing')",(owner,*days)).fetchone():
+            raise ValueError('Часть отчётов сейчас обрабатывается. Подождите минуту и повторите.')
+        rows=self.db.execute(f'SELECT id,watch_id FROM auto_cases WHERE owner=? AND day IN ({marks})',(owner,*days)).fetchall()
+        case_ids=[r[0] for r in rows]
+        report_ids=sorted({r[1] for r in rows if r[1] is not None}|{k for k,d in self.unimported_map(owner).items() if d in days})
+        with self.db:
+            for key in case_ids:
+                for table,column in (('auto_question_messages','case_id'),('auto_reply_selection','case_id')):
+                    self.db.execute(f'DELETE FROM {table} WHERE {column}=?',(key,))
+                self.db.execute("DELETE FROM inbox_archive WHERE kind='case' AND item=?",(key,))
+                self.db.execute('DELETE FROM auto_cases WHERE id=?',(key,))
+            for key in report_ids:
+                self.db.execute("DELETE FROM inbox_archive WHERE kind='report' AND item=?",(key,))
+                self.db.execute("UPDATE watch_reports SET state='dismissed',body='' WHERE id=? AND owner=?",(key,owner))
+            for table in ('auto_daily','auto_progress','auto_day_completion','manual_processing_days'):
+                self.db.execute(f'DELETE FROM {table} WHERE owner=? AND day IN ({marks})',(owner,*days))
+        return len(case_ids),len(report_ids)
 
     def enable(self, owner, enabled):
         with self.db:
@@ -401,7 +474,12 @@ class AutoCloser:
                 if previous:
                     self.question(case, messages, 'Эту запись уже обрабатывали. Нужна сверка результата в Altegio; повторное списание и оплата запрещены.', blocked=True)
                     return
+                parsed, addons = split_addons(parsed)
                 parsed = bind_report(parsed, appt)
+                if addons:
+                    parsed = with_addons(parsed, addons)
+            else:
+                addons = []
             save_learning(self.store, owner, location, parsed, case['next_text'], history,
                           names=[appt.client_name, appt.team_member_name] if appt else [])
             from membership_intent import resolve_membership_intent
@@ -426,6 +504,36 @@ class AutoCloser:
             if plan.questions:
                 self.question(case, messages, '\n'.join(questions_for_user(plan)))
                 return
+            target=report_price_correction(appt,plan.reported_services) if appt else None
+            if target:
+                if not self.allowed_to_write(case['id']):
+                    self.queue.update(case['id'], state='queued')
+                    return
+                # Owner 2026-12-09: the reported price wins over the booked one for the same single service.
+                from visit_price import correct_service_price
+                writing = True
+                await correct_service_price(alt, appt, self.store, expected_price=appt.services[0]['price'], price=target)
+                appt = await alt.get_appointment(appt.id)
+                writing = False
+            if appt and missing(appt, addons):
+                if not self.allowed_to_write(case['id']):
+                    self.queue.update(case['id'], state='queued')
+                    return
+                # Shaving etc. done during the visit: add the line so the visit total matches the report.
+                writing = True  # a failed or unconfirmed addition blocks the report until reconciled
+                appt = await ensure_addons(alt, appt, self.store, addons)
+                writing = False
+            promo_price=(plan.membership_advance or {}).get('promo_price')
+            if appt and promo_price:
+                from visit_promo import ensure_promo_prepayment, reported
+                if not self.allowed_to_write(case['id']):
+                    self.queue.update(case['id'], state='queued')
+                    return
+                # Promo with a prepayment from 200 000: zero the promo, move its price to «+ предоплата …».
+                writing = True
+                appt = await ensure_promo_prepayment(alt, appt, self.store, promo_price)
+                writing = False
+                plan.reported_services = reported(appt)
             if appt:load_known_bonuses(self.store,alt,appt.client_id,plan.execution_quote)
             await self.preparer(plan, alt)
             if appt:remember_bonuses(self.store,alt,appt.client_id,plan.execution_quote)
@@ -436,7 +544,8 @@ class AutoCloser:
                 if parsed.get('membership_total_visits') is not None and parsed['membership_total_visits'] not in (total,payment.get('nominal_total',total)):
                     raise AltegioError(f'В отчёте абонемент на {parsed["membership_total_visits"]} сеансов, а выбранный в Altegio — на {total}. Уточните абонемент.')
                 if parsed.get('membership_session') is not None and parsed['membership_session'] != total-before+1 and not (payment.get('bonus_visits') and plan.membership_session_is_clinic):
-                    raise AltegioError(f'В отчёте сеанс №{parsed["membership_session"]}, а по остатку Altegio следующим будет №{total-before+1}. Уточните номер сеанса или остаток.')
+                    # Owner: the session number follows Altegio's remaining balance; masters often miscount it in reports.
+                    logging.warning('Case %s: report session %s, Altegio session %s; closing by Altegio', case['id'], parsed['membership_session'], total-before+1)
                 expected = service_identity(parsed.get('membership_type_name'))
                 if expected and expected != service_identity(payment.get('type_title')):
                     raise AltegioError(f'В отчёте указан «{parsed["membership_type_name"]}», а в Altegio — «{payment.get("type_title") or "тип не получен"}». Уточните абонемент.')
@@ -476,7 +585,7 @@ class AutoCloser:
         except AltegioError as exc:
             self.question(case, messages, str(exc), blocked=writing)
         except Exception as exc:
-            logging.warning('Automatic report stopped: %s', type(exc).__name__)
+            logging.warning('Automatic report stopped: %s', type(exc).__name__, exc_info=True)
             self.question(case, messages,
                           'Не удалось закончить проверку. Отчёт и ответы сохранены. Проверьте подключение и ответьте «Повтори».'
                           if not writing else 'Выполнение прервалось. Сначала проверьте журнал и Altegio; автоматический повтор запрещён.',

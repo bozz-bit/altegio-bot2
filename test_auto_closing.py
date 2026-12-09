@@ -260,9 +260,19 @@ class AutomaticClosingTests(unittest.IsolatedAsyncioTestCase):
         key=self.engine.queue.add('dated',OWNER,OWNER,FIRST,'Имя\nДата 21.10',datetime(2026,11,3).date())
         self.assertEqual(self.engine.queue.case(key)['day'],'2026-10-21')
 
-    async def test_membership_type_total_and_session_conflicts_stop_before_any_write(self):
+    async def test_session_number_follows_altegio(self):
+        # Owner rule 2026-12-09: a miscounted session number in the report does not stop the visit.
+        self.parser.return_value=dict(SYMBAT,membership_session=4)
+        async def prepare(plan,alt):
+            plan.execution_quote={'payments':[{'kind':'pay_membership','total':5,'before':3,'type_title':'Комплекс 1 х5'}]}
+        self.prepare.side_effect=prepare
+        self.add('session','session')
+        await self.engine.tick()
+        self.execute.assert_awaited_once()
+
+    async def test_membership_type_and_total_conflicts_stop_before_any_write(self):
         for changes in ({'membership_type_name':'Комплекс 2'},
-                        {'membership_total_visits':7}, {'membership_session':4}):
+                        {'membership_total_visits':7}):
             with self.subTest(changes=changes):
                 self.parser.return_value=dict(SYMBAT,**changes)
                 async def prepare(plan,alt):

@@ -126,6 +126,56 @@ class ProcessingDayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.q.case(old)['state'],'needs_answer')
         self.assertEqual(self.q.case(old)['question'],'Как оплатили?')
 
+    async def test_delete_day_removes_reports_for_good_and_unblocks_next_day(self):
+        old=self.f.add();later=self.add_later()
+        self.q.update(old,state='needs_answer',question='Как оплатили?',question_message=77)
+        with self.q.db:
+            self.q.db.execute('INSERT INTO auto_reply_selection VALUES(?,?,?)',(OWNER,OWNER,old))
+            self.q.db.execute('INSERT INTO auto_question_messages VALUES(?,?,?,?,?)',(OWNER,OWNER,77,old,'r'))
+            self.q.db.execute('INSERT INTO auto_daily VALUES(?,?,?,?)',(OWNER,FIRST,TODAY.isoformat(),1))
+            self.q.db.execute('INSERT INTO auto_progress VALUES(?,?,?,?)',(OWNER,FIRST,TODAY.isoformat(),'x'))
+        self.assertFalse(self.q.days.allowed(self.q.case(later)))
+        self.assertEqual(self.q.day_summary(OWNER,[TODAY.isoformat()])[0],1)
+        self.assertEqual(self.q.delete_days(OWNER,[TODAY.isoformat()])[0],1)
+        self.assertIsNone(self.q.case(old))
+        for table in ('auto_reply_selection','auto_question_messages','auto_daily','auto_progress'):
+            self.assertFalse(self.q.db.execute(f'SELECT 1 FROM {table}').fetchone(),table)
+        self.assertTrue(self.q.days.allowed(self.q.case(later)))
+        self.assertEqual(self.q.days.current(OWNER),self.q.case(later)['day'])
+        # Это не архив: восстановить нельзя.
+        self.assertFalse(self.q.db.execute('SELECT 1 FROM inbox_archive').fetchone())
+        self.assertEqual(self.q.restore_inbox(OWNER),0)
+        self.assertIsNone(self.q.case(old))
+
+    async def test_delete_day_clears_group_messages_text_and_keeps_other_days_and_journal(self):
+        old=self.f.add();later=self.add_later();self.q.update(old,state='done')
+        before=self.q.db.execute('SELECT COUNT(*) FROM plans').fetchone()[0]
+        with self.q.db:
+            self.q.db.execute("INSERT INTO watch_reports(group_id,message_id,owner,location,body,source_date) VALUES(?,?,?,?,?,?)",
+                              (-10,5,OWNER,FIRST,'Сымбат\nПо абонементу\nДата визита: %s'%TODAY.strftime('%d.%m.%Y'),'%sT05:00:00+00:00'%TODAY.isoformat()))
+        self.q.delete_days(OWNER,[TODAY.isoformat()])
+        row=self.q.db.execute("SELECT state,body FROM watch_reports WHERE message_id=5").fetchone()
+        self.assertEqual(row,('dismissed',''))
+        self.assertIsNotNone(self.q.case(later))
+        self.assertEqual(self.q.db.execute('SELECT COUNT(*) FROM plans').fetchone()[0],before)
+        self.assertEqual(self.q.delete_days(OWNER,[TODAY.isoformat()]),(0,0))
+
+    async def test_delete_day_refuses_active_processing(self):
+        old=self.f.add()
+        for state in ('reading','executing'):
+            with self.subTest(state=state):
+                self.q.update(old,state=state)
+                with self.assertRaisesRegex(ValueError,'обрабатывается'):
+                    self.q.delete_days(OWNER,[TODAY.isoformat()])
+                self.assertIsNotNone(self.q.case(old))
+
+    async def test_days_before_lists_only_older_days_and_delete_past_clears_them(self):
+        old=self.f.add();later=self.add_later()
+        self.assertEqual(self.q.days_before(OWNER,TODAY+timedelta(days=1)),[TODAY.isoformat()])
+        self.assertEqual(self.q.days_before(OWNER,TODAY),[])
+        self.q.delete_days(OWNER,self.q.days_before(OWNER,TODAY+timedelta(days=1)))
+        self.assertIsNone(self.q.case(old));self.assertIsNotNone(self.q.case(later))
+
     async def test_completion_checks_bound_branch_even_without_its_report(self):
         old=self.f.add();self.q.update(old,state='done')
         for group,location in ((-10,FIRST),(-20,SECOND)):

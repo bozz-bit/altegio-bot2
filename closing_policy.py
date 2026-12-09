@@ -2,6 +2,7 @@
 from business_policy import PARAMETERS
 
 COMMENT_MINIMUM = PARAMETERS['minor_balance_threshold']
+PRICE_ROUNDING = PARAMETERS['price_rounding']
 OPENING_FRACTION=f"{PARAMETERS['opening_payment_numerator']}/{PARAMETERS['opening_payment_denominator']}"
 
 

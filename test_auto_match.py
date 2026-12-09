@@ -42,7 +42,16 @@ class AutoMatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_wrong_time_or_unknown_name_does_not_fall_back(self):
         alt = Altegio(FIRST)
         with patch.object(alt, "list_confirmed_appointments", new=AsyncMock(return_value=[client_appointment()])):
-            for changes in ({"time": "12:00"}, {"client": "Сым"}, {"client": "Другой клиент"}):
+            self.assertIsNotNone(await match_report(dict(SYMBAT, time="12:00"), alt, TODAY))
+            # Altegio keeps only part of the full name: accepted only at the exact booked time.
+            self.assertIsNotNone(await match_report(dict(SYMBAT, client="Ивановна Тестовая Сымбат"), alt, TODAY))
+            with self.assertRaises(AltegioError):
+                await match_report(dict(SYMBAT, client="Ивановна Тестовая Сымбат", time="12:00"), alt, TODAY)
+            # A short form of the name is accepted only at the exact booked time.
+            self.assertIsNotNone(await match_report(dict(SYMBAT, client="Сымба"), alt, TODAY))
+            with self.assertRaises(AltegioError):
+                await match_report(dict(SYMBAT, client="Сымба", time="12:00"), alt, TODAY)
+            for changes in ({"client": "Сым"}, {"client": "Другой клиент"}):
                 with self.subTest(changes=changes), self.assertRaises(AltegioError):
                     await match_report(dict(SYMBAT, **changes), alt, TODAY)
 

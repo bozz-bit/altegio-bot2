@@ -278,10 +278,21 @@ class PurchaseTests(unittest.IsolatedAsyncioTestCase):
             await self.prepared()
         self.cards[0]['balance'] = 100000
         with self.assertRaises(AltegioError):
-            await self.prepared(debt=400001)
+            await self.prepared(debt=420000)
         with self.assertRaises(AltegioError):
             await self.prepared(membership_price=800000)
         self.assertFalse(self.f.posts)
+
+    async def test_rounded_price_and_debt_keep_catalog_price_and_use_certificate(self):
+        # The master rounded: 100 000 certificate is snapped, catalog price kept, difference stays in debt.
+        plan = await self.prepared(debt=397000)
+        offer = plan.execution_quote['purchase']
+        self.assertEqual(offer['certificate']['amount'], 100000)
+        self.assertEqual(offer['debt'], 400000)
+        self.cards[0]['balance'] = 100000
+        plan = await self.prepared(membership_price=offer['price'] - 5000, debt=395000)
+        self.assertEqual(plan.execution_quote['purchase']['price'], offer['price'])
+        self.assertEqual(plan.execution_quote['purchase']['debt'], 400000)
 
     async def test_identifiers_persist_when_document_verification_fails(self):
         plan = await self.prepared()

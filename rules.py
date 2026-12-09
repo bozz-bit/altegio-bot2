@@ -5,9 +5,9 @@ import re
 
 from pydantic import ValidationError
 
-from schemas import Report
+from schemas import Payment, Report
 from booking_policy import skip_reason,booking_only_question,debt_only_question
-from closing_policy import debt_suffix, meaningful_prepayment
+from closing_policy import debt_suffix, meaningful_prepayment, minimum_opening_payment
 
 PROMO_MIN_PLEDGE = 200_000
 QUESTION_LANGUAGE_FALLBACK = "Не удалось однозначно разобрать часть отчёта. Уточните смысл сумм и условия оплаты текущего визита."
@@ -137,13 +137,27 @@ def build_plan(p: dict, today: date, location_id: int = 1309808, *, skip_next=Fa
         except ValueError:
             q.append("Уточните дату отчёта: такой даты нет в календаре.")
 
+    paid_new = sum(x.amount for x in r.payments)
+    cost = sum(s.price for s in r.main_services)
+    methods = {x.method for x in r.payments}
+    if (r.pledge and not r.membership_visit and r.main_services and len(methods) == 1
+            and r.pledge_method in (None, *methods) and paid_new == cost - r.deposit_used + r.pledge and cost > r.deposit_used):
+        # «Оплата 670 000 нал» = акция 371 000 + залог 299 000 одним способом: делим на услугу и залог.
+        method = next(iter(methods))
+        r.payments = [Payment(method=method, amount=cost - r.deposit_used)]
+        r.pledge_method = method
+        if r.total is None:
+            r.total = paid_new
+        paid_new = cost - r.deposit_used
     if r.membership_topup:
         return topup_plan(plan, r, today, skip_next=skip_next)
     if r.membership_purchase:
         return purchase_plan(plan, r, today,skip_next=skip_next)
     if r.membership_visit and r.pledge:
         return advance_plan(plan,r,today)
-    if r.pledge and not r.membership_visit and r.promo and r.pledge<PROMO_MIN_PLEDGE:
+    if r.pledge and not r.membership_visit and r.promo:
+        # Promo + prepayment left: the service is paid on the visit and the prepayment becomes a certificate.
+        # From 200 000 the promo price is moved to «+ предоплата …» first (visit_promo), below it stays as is.
         return service_advance_plan(plan,r,today)
     paid_new = sum(x.amount for x in r.payments)
     cost = sum(s.price for s in r.main_services)
@@ -263,7 +277,10 @@ def purchase_plan(plan, report, today,*,skip_next=False):
         q.append("Укажите полученную сегодня оплату абонемента и способ: наличные или перевод.")
     if r.promo or r.pledge or r.deposit_used or r.main_services:
         q.append("Новый абонемент с акцией, залогом или дополнительными услугами требует отдельного отчёта.")
-    if r.total is not None and r.total != sum(p.amount for p in r.payments):
+    paid_today = sum(p.amount for p in r.payments)
+    # «Итого» may also be the full membership price when certificate + today's money + remaining debt add up to it exactly.
+    full_price = r.membership_price is not None and r.debt is not None and r.total == r.membership_price == (r.certificate_used or 0) + paid_today + r.debt
+    if r.total is not None and r.total != paid_today and not full_price:
         q.append("«Итого» не совпадает с полученными сегодня наличными и переводом за абонемент.")
     nv = None
     if skip_next:
@@ -324,6 +341,9 @@ def visit_checkout_steps(plan,mode):
     if mode=='service_advance':
         steps=steps[:1]
         steps[0].text='Добавить сертификат предоплаты в карточку текущего визита'
+        if spec.get('deposit'):
+            # The prepayment taken earlier is subtracted from the service before today's money.
+            steps.append(Step('pay_visit_deposit',f'Списать прежнюю предоплату {money(spec["deposit"])} в оплату услуги',{'amount':spec['deposit']}))
     if mode=='purchase':
         steps.append(Step('pay_visit_certificate','Зачесть проверенный сертификат в покупку внутри визита'))
     for payment in spec['payments']:
@@ -334,13 +354,14 @@ def visit_checkout_steps(plan,mode):
 
 
 def service_advance_plan(plan,r,today):
-    if r.deposit_used or r.certificate_used or not r.main_services or not r.payments:
+    if r.certificate_used or not r.main_services or not r.payments:
         plan.questions.append('Оплата услуги с новой предоплатой требует отдельных сумм услуги и сертификата без списания прежнего депозита.')
         return plan
     method=r.pledge_method
     if method is None and len({p.method for p in r.payments})==1:method=r.payments[0].method
     paid=sum(p.amount for p in r.payments)
-    if method is None or r.total!=paid+r.pledge:
+    # «Итого» may cover everything received or only the service itself (deposit + payment); both are consistent.
+    if method is None or r.total not in (paid+r.pledge,(r.deposit_used or 0)+paid):
         plan.questions.append('Укажите способ предоплаты и точный итог: оплата услуги плюс сумма нового сертификата.')
         return plan
     base=r.model_dump();base.update(pledge=0,pledge_method=None,total=paid,prepayment_left=None)
@@ -349,8 +370,15 @@ def service_advance_plan(plan,r,today):
     receipts={}
     for p in r.payments:receipts[p.method]=receipts.get(p.method,0)+p.amount
     receipts[method]=receipts.get(method,0)+r.pledge
-    normal.membership_advance={'amount':r.pledge,'service_payment':paid,
+    normal.membership_advance={'amount':r.pledge,'service_payment':paid,'deposit':r.deposit_used or 0,
         'service_payments':[p.model_dump() for p in r.payments],
         'payments':[{'method':m,'amount':v} for m,v in receipts.items()]}
+    if r.promo and r.pledge>=PROMO_MIN_PLEDGE:
+        from visit_addons import ADDONS
+        core=[x for x in r.main_services if not any(p.search(x.name or '') for p in ADDONS.values())]
+        if len(core)!=1 or not core[0].price:
+            plan.questions.append('Уточните одну акционную услугу и её ненулевую цену.')
+            return plan
+        normal.membership_advance['promo_price']=core[0].price
     visit_checkout_steps(normal,'service_advance')
     return normal

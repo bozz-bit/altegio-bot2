@@ -3,7 +3,7 @@ import hashlib
 import json
 import time
 
-from report_parser import BACKUP_MODEL, MODEL, SYSTEM, parse_report,apply_report_dates
+from report_parser import BACKUP_MODEL, CLAUDE_MODEL, MODEL, SYSTEM_PROMPT, parse_report,apply_report_dates
 from schemas import Report
 from report_templates import parse_template,SUPPORTED_MEMORIES
 from parser_wire import CompactReport,VERSION as WIRE_VERSION
@@ -18,7 +18,7 @@ class CachedParser:
         db.execute('''CREATE TABLE IF NOT EXISTS parser_reviews (
           key TEXT PRIMARY KEY, body TEXT, reviewer TEXT, created REAL, hits INTEGER DEFAULT 0)''')
         # Scope includes the exact prompt, schema and models, so changed rules invalidate results.
-        self.version = hashlib.sha256(json.dumps([SYSTEM, Report.model_json_schema(), MODEL, BACKUP_MODEL,WIRE_VERSION,CompactReport.model_json_schema()],
+        self.version = hashlib.sha256(json.dumps([SYSTEM_PROMPT, Report.model_json_schema(), CLAUDE_MODEL, MODEL, BACKUP_MODEL,WIRE_VERSION,CompactReport.model_json_schema()],
                                                  ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
     def key(self,text,owner,location,history=None,memories=None,*,version=None):

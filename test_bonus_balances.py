@@ -53,8 +53,8 @@ class BonusReportCountTests(unittest.IsolatedAsyncioTestCase):
   key=self.f.add(text='Сымбат 09:00\nПо абонементу\nВторое посещение\nДата 2.11\nСлед сеанс 31 января 9:00')
   await self.f.engine.process(self.f.engine.queue.case(key))
   self.assertEqual(self.f.engine.queue.case(key)['state'],'done')
- async def test_explicit_wrong_session_still_needs_clarification(self):
+ async def test_explicit_wrong_session_follows_altegio(self):
+  # Owner rule 2026-12-09: the session number follows Altegio's balance; a miscounted report does not stop the visit.
   key=self.f.add(text='Сымбат 09:00\nПо абонементу\n2 сеанс\nДата 2.11\nСлед сеанс 31 января 9:00')
   await self.f.engine.process(self.f.engine.queue.case(key))
-  self.f.execute.assert_not_awaited()
-  self.assertEqual(self.f.engine.queue.case(key)['state'],'needs_answer')
+  self.f.execute.assert_awaited_once()

@@ -15,6 +15,8 @@ def load_rules(path=None):
         raise ValueError('Некорректный порог мелких остатков.')
     if type(p.get('automatic_bonus_visits')) is not int or not 0<=p['automatic_bonus_visits']<=10:
         raise ValueError('Некорректное количество автоматически учитываемых бонусных сеансов.')
+    if type(p.get('price_rounding')) is not int or not 0<=p["price_rounding"]<=50000:
+        raise ValueError('Некорректный допуск округления цены.')
     locations=p.get('no_next_locations')
     if not isinstance(locations,list) or any(type(x) is not int or x<=0 for x in locations) or len(set(locations))!=len(locations):
         raise ValueError('Некорректные исключения следующих записей.')

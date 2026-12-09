@@ -4,17 +4,19 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 import httpx
-from openai import RateLimitError, AuthenticationError, APIConnectionError, InternalServerError
+from openai import (RateLimitError, AuthenticationError, APIConnectionError, InternalServerError, APIStatusError,
+                    PermissionDeniedError, BadRequestError)
 
 from ai_fallback import AIUnavailable, ParserRouter, cooldown, seconds
 import report_parser
+os.environ.setdefault('TS_MIN_INTERVAL','0')
 from schemas import Report
 from parser_wire import compact_report
 from test_rules import SYMBAT
 
 
 def api_error(kind=RateLimitError, status=429, code='rate_limit_exceeded', headers=None):
-    response = httpx.Response(status, request=httpx.Request('POST', 'https://api.openai.com/v1/responses'), headers=headers)
+    response = httpx.Response(status, request=httpx.Request('POST', 'https://ts.ree.kz/api/ai/v1/chat/completions'), headers=headers)
     return kind('private provider message must not be forwarded', response=response, body={'code': code})
 
 
@@ -24,7 +26,7 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
         router = ParserRouter(clock=lambda: now[0])
         first = AsyncMock(side_effect=[api_error(code='insufficient_quota'), {'source': 'primary'}])
         second = AsyncMock(return_value={'source': 'reserve'})
-        providers = [('openai', first), ('openai_backup', second)]
+        providers = [('primary', first), ('backup', second)]
         self.assertEqual(await router.parse(providers), {'source': 'reserve'})
         self.assertEqual(await router.parse(providers), {'source': 'reserve'})
         self.assertEqual(first.await_count, 1)
@@ -33,10 +35,10 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second.await_count, 2)
 
     async def test_outage_and_connection_error_use_reserve(self):
-        for exc in (api_error(InternalServerError, 503), APIConnectionError(request=httpx.Request('POST', 'https://api.openai.com'))):
+        for exc in (api_error(InternalServerError, 503), APIConnectionError(request=httpx.Request('POST', 'https://ts.ree.kz'))):
             router = ParserRouter()
             reserve = AsyncMock(return_value=SYMBAT)
-            result = await router.parse([('openai', AsyncMock(side_effect=exc)), ('openai_backup', reserve)])
+            result = await router.parse([('primary', AsyncMock(side_effect=exc)), ('backup', reserve)])
             self.assertEqual(result, SYMBAT)
             reserve.assert_awaited_once()
 
@@ -44,7 +46,7 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
         for exc in (ValueError('invalid schema/refusal'), api_error(AuthenticationError, 401)):
             backup = AsyncMock()
             with self.subTest(error=type(exc).__name__), self.assertRaises(type(exc)):
-                await ParserRouter().parse([('openai', AsyncMock(side_effect=exc)), ('openai_backup', backup)])
+                await ParserRouter().parse([('primary', AsyncMock(side_effect=exc)), ('backup', backup)])
             backup.assert_not_awaited()
 
     async def test_both_limited_stop_without_repeated_calls_or_raw_error(self):
@@ -52,14 +54,86 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
         router = ParserRouter()
         for _ in range(2):
             with self.assertRaises(AIUnavailable) as error:
-                await router.parse([('openai', primary), ('openai_backup', backup)])
+                await router.parse([('primary', primary), ('backup', backup)])
             self.assertNotIn('private', str(error.exception))
         self.assertEqual(primary.await_count, 1)
         self.assertEqual(backup.await_count, 1)
 
-    async def test_unconfigured_reserve_reports_missing_connection(self):
-        with self.assertRaisesRegex(AIUnavailable, 'ещё не подключён'):
-            await ParserRouter().parse([('openai', AsyncMock(side_effect=api_error()))])
+    async def test_single_model_limit_gives_safe_message(self):
+        with self.assertRaisesRegex(AIUnavailable, 'временно недоступен') as error:
+            await ParserRouter().parse([('primary', AsyncMock(side_effect=api_error()))])
+        self.assertNotIn('private', str(error.exception))
+
+    async def test_shared_rate_limit_waits_instead_of_calling_backup(self):
+        now=[10.0]
+        router=ParserRouter(clock=lambda:now[0],stop_on_rate_limit=True)
+        first,second=AsyncMock(side_effect=api_error(code='rate_limited',headers={'retry-after':'7'})),AsyncMock(return_value={'ok':1})
+        with self.assertRaises(AIUnavailable) as raised:
+            await router.parse([('primary',first),('backup',second)])
+        second.assert_not_awaited()
+        self.assertEqual(int(raised.exception.retry_after),7)
+        with self.assertRaises(AIUnavailable):
+            await router.parse([('primary',first),('backup',second)])
+        first.assert_awaited_once()
+        now[0]+=8
+        first.side_effect=None;first.return_value={'ok':2}
+        self.assertEqual(await router.parse([('primary',first),('backup',second)]),{'ok':2})
+
+    async def test_repeated_rate_limit_backs_off_to_minute_then_doubles_and_resets_on_success(self):
+        now=[10.0]
+        router=ParserRouter(clock=lambda:now[0],stop_on_rate_limit=True,rate_limit_pause=60.0)
+        failing=AsyncMock(side_effect=api_error(code='rate_limited',headers={'retry-after':'2'}))
+        waits=[]
+        for _ in range(4):
+            with self.assertRaises(AIUnavailable) as raised:
+                await router.parse([('primary',failing)])
+            waits.append(int(raised.exception.retry_after))
+            now[0]+=waits[-1]+1
+        self.assertEqual(waits,[60,120,240,300])
+        failing.side_effect=None;failing.return_value={'ok':1}
+        self.assertEqual(await router.parse([('primary',failing)]),{'ok':1})
+        failing.side_effect=api_error(code='rate_limited',headers={'retry-after':'2'})
+        with self.assertRaises(AIUnavailable) as raised:
+            await router.parse([('primary',failing)])
+        self.assertEqual(int(raised.exception.retry_after),60)
+
+    async def test_pacer_runs_ai_requests_one_at_a_time_with_min_interval(self):
+        import asyncio
+        pacer=report_parser.RequestPacer()
+        active=[];peak=[0];starts=[]
+        async def call():
+            async with pacer.slot():
+                active.append(1);peak[0]=max(peak[0],len(active));starts.append(asyncio.get_running_loop().time())
+                await asyncio.sleep(0.01);active.pop()
+        with patch.dict(os.environ,{'TS_MIN_INTERVAL':'0.05'}):
+            await asyncio.gather(*(call() for _ in range(4)))
+        self.assertEqual(peak[0],1)
+        self.assertTrue(all(b-a>=0.045 for a,b in zip(starts,starts[1:])),starts)
+
+    async def test_gateway_balance_budget_and_model_errors_switch_to_backup_and_pause_primary(self):
+        for status, code, kind in ((402, 'insufficient_balance', APIStatusError), (503, 'budget_exhausted', InternalServerError),
+                                   (403, 'model_not_allowed', PermissionDeniedError)):
+            with self.subTest(code=code):
+                now = [10.0]
+                router = ParserRouter(clock=lambda: now[0])
+                first, second = AsyncMock(side_effect=api_error(kind, status, code)), AsyncMock(return_value={'ok': 1})
+                providers = [('primary', first), ('backup', second)]
+                self.assertEqual(await router.parse(providers), {'ok': 1})
+                self.assertEqual(await router.parse(providers), {'ok': 1})
+                self.assertEqual(first.await_count, 1)
+                now[0] += 1801
+                await router.parse(providers)
+                self.assertEqual(first.await_count, 2)
+
+    async def test_gateway_rate_limit_uses_retry_after_until_midnight(self):
+        self.assertEqual(cooldown(api_error(code='rate_limited', headers={'retry-after': '5400'})), 5400)
+
+    async def test_bad_request_and_invalid_key_still_not_bypassed(self):
+        for status, code, kind in ((400, 'bad_request', BadRequestError), (401, 'invalid_api_key', AuthenticationError)):
+            backup = AsyncMock()
+            with self.subTest(code=code), self.assertRaises(kind):
+                await ParserRouter().parse([('primary', AsyncMock(side_effect=api_error(kind, status, code))), ('backup', backup)])
+            backup.assert_not_awaited()
 
     def test_retry_after_and_reset_times_are_respected(self):
         self.assertEqual(cooldown(api_error(headers={'retry-after': '120'})), 120)
@@ -88,9 +162,10 @@ class SharedContextTests(unittest.IsolatedAsyncioTestCase):
         history = [{'role': 'user', 'content': 'Отчёт клиента'}, {'role': 'assistant', 'content': 'Что означает обозначение?'}]
         memories = [{'trigger': 'в наличии', 'rule': 'Наличные за абонемент.', 'kind': 'terminology'}]
         primary, backup = AsyncMock(side_effect=api_error()), AsyncMock(return_value=SYMBAT)
-        with patch.dict(os.environ, {'OPENAI_API_KEY': 'test', 'OPENAI_BACKUP_API_KEY': 'test-reserve'}), \
+        with patch.dict(os.environ, {'TS_API_KEY': 'test'}), \
              patch.object(report_parser, '_router', ParserRouter()), \
-             patch.object(report_parser, 'parse_openai', new=primary), patch.object(report_parser, 'parse_backup', new=backup):
+             patch.object(report_parser, 'BACKUP_MODEL', 'reserve-model'), \
+             patch.object(report_parser, 'parse_primary', new=primary), patch.object(report_parser, 'parse_backup', new=backup):
             result = await report_parser.parse_report('Ответ пользователя', history=history, memories=memories, context={'time': '09:00'})
         self.assertEqual(result, SYMBAT)
         self.assertEqual(primary.await_args.args, backup.await_args.args)
@@ -102,91 +177,80 @@ class SharedContextTests(unittest.IsolatedAsyncioTestCase):
     async def test_questions_are_not_a_reason_to_switch_models(self):
         parsed = dict(SYMBAT, questions=['Уточните смысл суммы.'])
         primary, backup = AsyncMock(return_value=parsed), AsyncMock()
-        with patch.dict(os.environ, {'OPENAI_API_KEY': 'test', 'OPENAI_BACKUP_API_KEY': 'test-reserve'}), \
+        with patch.dict(os.environ, {'TS_API_KEY': 'test'}), \
              patch.object(report_parser, '_router', ParserRouter()), \
-             patch.object(report_parser, 'parse_openai', new=primary), patch.object(report_parser, 'parse_backup', new=backup):
+             patch.object(report_parser, 'BACKUP_MODEL', 'reserve-model'), \
+             patch.object(report_parser, 'parse_primary', new=primary), patch.object(report_parser, 'parse_backup', new=backup):
             result = await report_parser.parse_report('Отчёт')
         self.assertEqual(result['questions'], parsed['questions'])
         backup.assert_not_awaited()
 
 
+def completion(raw, finish='stop', model=None):
+    return {'id': 'chatcmpl-test', 'object': 'chat.completion', 'created': 1, 'model': model or report_parser.MODEL,
+            'choices': [{'index': 0, 'finish_reason': finish, 'message': {'role': 'assistant', 'content': raw}}],
+            'usage': {'prompt_tokens': 10, 'completion_tokens': 10, 'total_tokens': 20, 'cost_coins': 1}}
+
+
 class BackupSDKTests(unittest.IsolatedAsyncioTestCase):
-    async def parse_fake(self, raw, status='completed', refusal=False):
+    async def test_backup_model_uses_same_prompt_schema_and_no_tools(self):
         from openai import AsyncOpenAI
         captured = []
         def handler(request):
-            self.assertEqual(request.url.path, '/v1/responses')
+            self.assertEqual(request.url.path, '/api/ai/v1/chat/completions')
             captured.append(json.loads(request.content))
-            content = {'type': 'refusal', 'refusal': 'Отказ'} if refusal else {'type': 'output_text', 'text': raw, 'annotations': []}
-            return httpx.Response(200, json={'id': 'resp_backup', 'object': 'response', 'created_at': 1,
-                'status': status, 'model': report_parser.BACKUP_MODEL, 'error': None,
-                'output': [{'id': 'msg_backup', 'type': 'message', 'role': 'assistant', 'status': 'completed', 'content': [content]}]})
-        async with AsyncOpenAI(api_key='test-backup', max_retries=0, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))) as sdk:
-            with patch.object(report_parser, 'backup_client', return_value=sdk):
+            return httpx.Response(200, json=completion(json.dumps(compact_report(SYMBAT)), model='reserve-model'))
+        async with AsyncOpenAI(api_key='test', base_url=report_parser.BASE_URL, max_retries=0,
+                               http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))) as sdk:
+            with patch.object(report_parser, 'client', return_value=sdk), patch.object(report_parser, 'BACKUP_MODEL', 'reserve-model'):
                 result = await report_parser.parse_backup([{'role': 'user', 'content': 'Отчёт как данные'}])
-        return result, captured[0]
-
-    async def test_backup_sdk_uses_same_prompt_schema_and_no_tools(self):
-        result, sent = await self.parse_fake(json.dumps(compact_report(SYMBAT)))
         self.assertEqual(result, Report.model_validate(SYMBAT).model_dump())
-        self.assertEqual(sent['instructions'], report_parser.SYSTEM)
-        self.assertEqual(sent['input'], [{'role': 'user', 'content': 'Отчёт как данные'}])
-        self.assertTrue(sent['text']['format']['strict'])
-        self.assertFalse(sent['store'])
+        sent = captured[0]
+        self.assertEqual(sent['model'], 'reserve-model')
+        self.assertEqual(sent['messages'], [{'role': 'system', 'content': report_parser.SYSTEM_PROMPT},
+                                            {'role': 'user', 'content': 'Отчёт как данные'}])
         self.assertNotIn('tools', sent)
 
-    async def test_incomplete_refused_and_wrong_types_never_reach_plan(self):
-        bad=compact_report(SYMBAT)
-        bad['pay']=[{'m':'cash','a':'123'}]
-        for raw, status, refusal in ((json.dumps(compact_report(SYMBAT)), 'incomplete', False), ('', 'completed', True),
-                                     (json.dumps(bad), 'completed', False)):
-            with self.subTest(status=status, refusal=refusal), self.assertRaises(ValueError):
-                await self.parse_fake(raw, status, refusal)
-
-    async def test_two_real_sdk_clients_failover_with_same_memory_and_history(self):
+    async def test_failover_between_models_of_one_key_keeps_memory_and_history(self):
         from openai import AsyncOpenAI
-        sent = {}
-        def primary(request):
-            self.assertEqual(request.headers['authorization'], 'Bearer test-primary')
-            sent['primary'] = json.loads(request.content)
-            return httpx.Response(429, json={'error': {'message': 'Quota exhausted', 'type': 'insufficient_quota', 'code': 'insufficient_quota'}})
-        def backup(request):
-            self.assertEqual(request.headers['authorization'], 'Bearer test-backup')
-            sent['backup'] = json.loads(request.content)
-            return httpx.Response(200, json={'id': 'resp_backup', 'object': 'response', 'created_at': 1,
-                'status': 'completed', 'model': report_parser.BACKUP_MODEL, 'error': None,
-                'output': [{'id': 'msg_backup', 'type': 'message', 'role': 'assistant', 'status': 'completed',
-                            'content': [{'type': 'output_text', 'text': json.dumps(compact_report(SYMBAT)), 'annotations': []}]}]})
-        async with AsyncOpenAI(api_key='test-primary', max_retries=0, http_client=httpx.AsyncClient(transport=httpx.MockTransport(primary))) as first, \
-                   AsyncOpenAI(api_key='test-backup', max_retries=0, http_client=httpx.AsyncClient(transport=httpx.MockTransport(backup))) as second:
-            with patch.dict(os.environ, {'OPENAI_API_KEY': 'test-primary', 'OPENAI_BACKUP_API_KEY': 'test-backup'}), \
-                 patch.object(report_parser, '_router', ParserRouter()), patch.object(report_parser, 'client', return_value=first), \
-                 patch.object(report_parser, 'backup_client', return_value=second):
+        sent = []
+        def handler(request):
+            self.assertEqual(request.headers['authorization'], 'Bearer test-key')
+            body = json.loads(request.content)
+            sent.append(body)
+            if body['model'] == report_parser.MODEL:
+                return httpx.Response(402, json={'error': {'message': 'Не хватает монет', 'type': 'error', 'code': 'insufficient_balance'}})
+            return httpx.Response(200, json=completion(json.dumps(compact_report(SYMBAT)), model=body['model']))
+        async with AsyncOpenAI(api_key='test-key', base_url=report_parser.BASE_URL, max_retries=0,
+                               http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))) as sdk:
+            with patch.dict(os.environ, {'TS_API_KEY': 'test-key'}), patch.object(report_parser, '_router', ParserRouter()), \
+                 patch.object(report_parser, 'client', return_value=sdk), patch.object(report_parser, 'BACKUP_MODEL', 'reserve-model'):
                 parsed = await report_parser.parse_report('Ответ', history=[{'role': 'user', 'content': 'Отчёт'}, {'role': 'assistant', 'content': 'Уточнение?'}],
                                                           memories=[{'trigger': 'термин', 'rule': 'Пояснение абонемента', 'kind': 'terminology'}])
         self.assertEqual(parsed, Report.model_validate(SYMBAT).model_dump())
-        self.assertEqual(sent['primary'], sent['backup'])
+        self.assertEqual([m['model'] for m in sent], [report_parser.MODEL, 'reserve-model'])
+        self.assertEqual(sent[0]['messages'], sent[1]['messages'])
+        self.assertIn('Пояснение абонемента', sent[1]['messages'][1]['content'])
 
-    async def test_same_key_is_not_used_as_its_own_reserve(self):
+    async def test_same_model_is_not_used_as_its_own_reserve(self):
         first, second = AsyncMock(side_effect=api_error()), AsyncMock()
-        with patch.dict(os.environ, {'OPENAI_API_KEY': 'same-key', 'OPENAI_BACKUP_API_KEY': 'same-key'}), \
-             patch.object(report_parser, '_router', ParserRouter()), patch.object(report_parser, 'parse_openai', new=first), \
+        with patch.dict(os.environ, {'TS_API_KEY': 'k'}), patch.object(report_parser, 'BACKUP_MODEL', report_parser.MODEL), \
+             patch.object(report_parser, '_router', ParserRouter()), patch.object(report_parser, 'parse_primary', new=first), \
              patch.object(report_parser, 'parse_backup', new=second):
             with self.assertRaises(AIUnavailable):
                 await report_parser.parse_report('Отчёт')
         first.assert_awaited_once()
         second.assert_not_awaited()
 
-    async def test_backup_does_not_inherit_primary_organization_headers(self):
-        from openai import AsyncOpenAI
-        with patch.dict(os.environ, {'OPENAI_API_KEY': 'main', 'OPENAI_BACKUP_API_KEY': 'backup',
-                                     'OPENAI_ORG_ID': 'main-org', 'OPENAI_PROJECT_ID': 'main-project',
+    async def test_client_points_to_gateway_and_ignores_openai_environment(self):
+        with patch.dict(os.environ, {'TS_API_KEY': 'ts-key', 'TS_BASE_URL': '', 'OPENAI_API_KEY': 'must-not-be-used',
+                                     'OPENAI_ORG_ID': 'org', 'OPENAI_PROJECT_ID': 'project',
                                      'OPENAI_BASE_URL': 'https://unused.invalid/v1'}), \
-             patch.object(report_parser, '_backup_client', None):
-            sdk = report_parser.backup_client()
-            self.assertEqual(sdk.api_key, 'backup')
+             patch.object(report_parser, '_client', None):
+            sdk = report_parser.client()
+            self.assertEqual(sdk.api_key, 'ts-key')
             self.assertIsNone(sdk.organization)
             self.assertIsNone(sdk.project)
             self.assertEqual(sdk.max_retries, 0)
-            self.assertEqual(str(sdk.base_url), 'https://api.openai.com/v1/')
+            self.assertEqual(str(sdk.base_url), 'https://ts.ree.kz/api/ai/v1/')
             await sdk.close()

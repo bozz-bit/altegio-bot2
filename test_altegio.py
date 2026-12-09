@@ -7,7 +7,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from altegio import Altegio, AltegioError
+from altegio import Altegio, AltegioError, same_name
 from executor import execute_no_show
 from storage import Store
 
@@ -65,6 +65,11 @@ class AltegioReadTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(alt, "_request", new=AsyncMock(return_value=payload)):
             with self.assertRaises(AltegioError):
                 await alt.list_appointments(DAY)
+
+    def test_same_name_ignores_word_order(self):
+        self.assertTrue(same_name("Хакимов Сардорбек", "Сардорбек Хакимов"))
+        self.assertTrue(same_name("Хакимов", "Хакимов Сардорбек"))
+        self.assertFalse(same_name("Хакимов Сардорбек", "Хакимов Бобур"))
 
     async def test_same_name_and_time_require_explicit_selection(self):
         alt = Altegio(LOCATION)

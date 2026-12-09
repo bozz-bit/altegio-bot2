@@ -17,7 +17,9 @@ OYGUL = {"client": "Ойгуль", "time": "12:00", "report_date": None,
          "main_services": [{"name": "Акция", "price": 550000}], "promo": True,
          "deposit_used": 0, "payments": [{"method": "cash", "amount": 550000}],
          "membership_visit": False, "pledge": 200000, "next_service": "ЛЭ Комплекс 1",
-         "next_visit": {"day": 26, "month": 11, "time": "14:00"}, "total": 750000, "questions": []}
+         "next_visit": {"day": 26, "month": 11, "time": "14:00"}, "total": 750000, "questions": [],
+         # Pledge 200 000 is the 1/3 of this future membership: the promo-prepayment scenario, not a plain certificate.
+         "membership_price": 600000}
 
 SYMBAT = {"client": "Сымбат", "time": "9:00", "report_date": None, "main_services": [],
           "promo": False, "deposit_used": 0, "payments": [], "membership_visit": True,
@@ -49,12 +51,21 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(steps[-1].args["service"], "ЛЭ Комплекс 1")
 
     def test_promo_allocations(self):
-        steps = self.plan(OYGUL).steps
-        self.assertEqual(steps[0].kind, "set_promo")
-        self.assertEqual(steps[0].args["price"], 550000)
-        self.assertEqual(steps[1].args["amount"], 550000)
-        self.assertEqual(steps[2].args["amount"], 200000)
-        self.assertEqual(steps[-1].args["comment_template"], "пред 200000")
+        # Promo + prepayment from 200 000: promo zeroed, its price moved to «+ предоплата», pledge -> certificate.
+        plan = self.plan(OYGUL)
+        self.assertFalse(plan.questions, plan.questions)
+        self.assertEqual(plan.membership_advance["promo_price"], 550000)
+        self.assertEqual(plan.membership_advance["service_payment"], 550000)
+        self.assertEqual(plan.membership_advance["amount"], 200000)
+        self.assertEqual([s.kind for s in plan.steps], ["add_visit_topup_certificates", "pay_visit_account", "mark_attended", "create_next"])
+        self.assertEqual(plan.steps[1].args, {"method": "cash", "amount": 750000})
+
+    def test_promo_with_large_prepayment_below_membership_third_still_zeroes_promo(self):
+        # Дилфуза: promo 371 000, pledge 299 000, membership 3 088 800 (1/3 = 1 029 600).
+        plan = self.plan(OYGUL, main_services=[{"name": "Акция", "price": 371000}], payments=[{"method": "cash", "amount": 670000}],
+                         pledge=299000, total=670000, membership_price=3088800)
+        self.assertFalse(plan.questions, plan.questions)
+        self.assertEqual(plan.membership_advance["promo_price"], 371000)
 
     def test_membership_next_year(self):
         steps = self.plan(SYMBAT).steps
@@ -76,6 +87,17 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(plan.membership_advance['service_payment'],550000)
         self.assertEqual(plan.membership_advance['amount'],100000)
         self.assertEqual([s.kind for s in plan.steps],['add_visit_topup_certificates','pay_visit_account','mark_attended','create_next'])
+
+    def test_low_pledge_with_prior_deposit_writes_deposit_off_first(self):
+        # Шахло: promo 200 000, admin prepayment 50 000, cash 150 000 + pledge 50 000.
+        plan=self.plan(OYGUL,main_services=[{"name":"Акция","price":200000}],deposit_used=50000,
+                       payments=[{"method":"cash","amount":200000}],pledge=50000,total=200000)
+        self.assertFalse(plan.questions,plan.questions)
+        self.assertEqual(plan.membership_advance['service_payment'],150000)
+        self.assertEqual(plan.membership_advance['deposit'],50000)
+        self.assertEqual(plan.membership_advance['amount'],50000)
+        self.assertEqual([s.kind for s in plan.steps],['add_visit_topup_certificates','pay_visit_deposit','pay_visit_account','mark_attended','create_next'])
+        self.assertEqual(plan.steps[1].args['amount'],50000)
 
     def test_promo_without_pledge_is_regular_service_payment(self):
         plan = self.plan(OYGUL, pledge=0, total=550000, next_service=None)

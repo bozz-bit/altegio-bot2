@@ -52,7 +52,11 @@ def save_record(payload, appt):
     if not services:
         fail('Не получена услуга карточки визита.')
     duration=related(row,'duration_details')['attributes']
-    notifications=related(row,'client_notification_settings')['attributes']
+    settings=related(row,'client_notification_settings')
+    if not settings:
+        # Altegio rejects (422) a record saved without them, so stop before any write.
+        fail('У клиента нет настроек уведомлений в карточке визита; изменение записи нужно сделать вручную.')
+    notifications=settings['attributes']
     custom=related(row,'custom_field_values',True)
     comer=related(row,'comer')
     if comer:
@@ -76,14 +80,25 @@ async def read(alt,appt):
     return save_record(payload,appt)
 
 
+async def save_attendance(alt,record,include):
+    """Save one attendance record. Owner 2026-12-09: when Altegio refuses with 409 because of an overlap,
+    confirm once (like pressing «ОК») — a refused save changed nothing; every caller verifies the result."""
+    from altegio import AltegioError
+    path=f'/locations/{alt.location_id}/attendance/appointments'
+    try:
+        return await alt._request('POST',path,api_version=2,json={'records':[record],'ignore_conflicts':False,'include':[include]})
+    except AltegioError as exc:
+        if 'ошибку 409' not in str(exc):raise
+    return await alt._request('POST',path,api_version=2,json={'records':[record],'ignore_conflicts':True,'include':[include]})
+
+
 async def append(alt,appt,expected,products):
     fresh=await read(alt,appt)
     if digest(fresh)!=digest(expected):
         fail('Перед продажей изменилась карточка визита. Ничего не добавлено.')
     record=copy.deepcopy(fresh)
     record['attendance_good_items']=products
-    await alt._request('POST',f'/locations/{alt.location_id}/attendance/appointments',api_version=2,
-                       json={'records':[record],'ignore_conflicts':False,'include':['attendance_good_items']})
+    await save_attendance(alt,record,'attendance_good_items')
 
 
 def product_line(product,amount,number):

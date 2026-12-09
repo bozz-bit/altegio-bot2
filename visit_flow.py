@@ -44,7 +44,10 @@ async def match_report(parsed: dict, alt: Altegio, today: date) -> Appointment |
              and (not report.time or row.dt.strftime("%H:%M") == datetime.strptime(report.time, "%H:%M").strftime("%H:%M"))]
     if not found:
         named=[row for row in rows if same_name(row.client_name,report.client)]
-        if len(named)==1 and corroborated_time(parsed,named[0]):found=named
+        if len(named)==1:
+            # The only confirmed visit of this client that day: masters often write the time
+            # they actually started (9:30 for a 09:00 booking), so the report time is not proof against it.
+            found=named
     if not found and not any(same_name(row.client_name,report.client) for row in rows):
         found=[row for row in rows if corroborated_name(parsed,row)]
     if len(found)>1:
@@ -77,7 +80,8 @@ def bind_report(parsed: dict, appointment: Appointment) -> dict:
         questions.append("Имя в отчёте отличается от выбранного клиента. Выберите правильную запись.")
     else:
         result["client"] = appointment.client_name
-    if result.get("time") and datetime.strptime(result["time"], "%H:%M").strftime("%H:%M") != appointment.dt.strftime("%H:%M") and not corroborated_time(result,appointment):
+    if (result.get("time") and datetime.strptime(result["time"], "%H:%M").strftime("%H:%M") != appointment.dt.strftime("%H:%M")
+            and not corroborated_time(result,appointment) and not same_name(result.get("client") or "", appointment.client_name)):
         questions.append("Время в отчёте отличается от выбранной записи. Выберите правильную запись.")
     else:
         result["time"] = appointment.dt.strftime("%H:%M")

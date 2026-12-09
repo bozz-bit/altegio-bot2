@@ -22,3 +22,34 @@ class MembershipIntentTests(unittest.IsolatedAsyncioTestCase):
   alt._raw_record.reset_mock()
   await resolve_membership_intent(dict(parsed,membership_session=2),appt,alt)
   alt._raw_record.assert_not_awaited()
+
+class OwnerMembershipRuleTests(unittest.IsolatedAsyncioTestCase):
+ base=dict(membership_visit=True,membership_session=1,payments=[{'method':'cash','amount':1687000}],membership_type_name='Комплекс 3',membership_total_visits=7)
+ async def rule(self,members,**changes):
+  from membership_intent import owner_membership_rule
+  with patch('membership_intent.client_loyalty',new=AsyncMock(return_value={'abonements':members,'certificates':[]})):
+   return await owner_membership_rule(dict(self.base,**changes),NS(id=1,client_id=2),NS(_raw_record=AsyncMock(return_value={'client':{'id':2}})))
+ async def test_no_membership_means_new_purchase(self):
+  result=await self.rule([])
+  self.assertTrue(result['membership_purchase'])
+ async def test_existing_membership_means_debt_payment(self):
+  with patch('financial_context.financial_context',new=AsyncMock(return_value={'debt':941700})):
+   result=await self.rule([{'id':9,'status':{'slug':'active'}}],membership_session=3,membership_purchase=True)
+  self.assertTrue(result['membership_topup']);self.assertFalse(result.get('membership_purchase'))
+ async def test_paid_off_membership_keeps_new_purchase(self):
+  with patch('financial_context.financial_context',new=AsyncMock(return_value={'debt':0})):
+   result=await self.rule([{'id':9,'status':{'slug':'active'}}],membership_purchase=True)
+  self.assertTrue(result['membership_purchase']);self.assertFalse(result.get('membership_topup'))
+ async def test_new_purchase_needs_first_session_and_type(self):
+  self.assertFalse((await self.rule([],membership_session=3)).get('membership_purchase'))
+  self.assertFalse((await self.rule([],membership_type_name=None)).get('membership_purchase'))
+ async def test_promo_or_services_are_left_alone(self):
+  self.assertFalse((await self.rule([],promo=True)).get('membership_purchase'))
+  self.assertFalse((await self.rule([],main_services=[{'name':'x','price':1}])).get('membership_purchase'))
+
+class GiftSessionTests(unittest.TestCase):
+ def test_gift_procedure_is_bonus_session(self):
+  from report_parser import apply_report_dates
+  text='Визит по абонементу\nЗоны: Комплекс3 (1/7) +1 процедура в подарок от руководителя'
+  result=apply_report_dates({'membership_visit':True},[{'role':'user','content':text}])
+  self.assertEqual(result.get('membership_bonus_visits'),1)
