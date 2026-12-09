@@ -42,11 +42,14 @@ class RuleTests(unittest.TestCase):
                 self.assertFalse(self.plan(report).questions)
 
     def test_durdona_allocations(self):
-        steps = self.plan(DURDONA).steps
-        self.assertEqual([s.kind for s in steps], ["pay_deposit", "pay_account", "create_certificate", "mark_attended", "create_next"])
-        self.assertEqual(steps[0].args["amount"], 300000)
-        self.assertEqual(steps[1].args, {"amount": 386000, "method": "transfer"})
-        self.assertEqual(steps[2].args, {"amount": 888000, "method": "transfer"})
+        # Owner 2026-12-09: a regular service with a new pledge is closed like a promo one, inside the visit card.
+        plan = self.plan(DURDONA)
+        steps = plan.steps
+        self.assertEqual([s.kind for s in steps], ["add_visit_topup_certificates", "pay_visit_deposit", "pay_visit_account", "mark_attended", "create_next"])
+        self.assertEqual(steps[1].args["amount"], 300000)
+        self.assertEqual(steps[2].args, {"amount": 386000 + 888000, "method": "transfer"})
+        self.assertEqual(plan.membership_advance["amount"], 888000)
+        self.assertEqual(plan.membership_advance["service_payment"], 386000)
         self.assertEqual(steps[-1].args["comment_template"], "пред 888000")
         self.assertEqual(steps[-1].args["service"], "ЛЭ Комплекс 1")
 

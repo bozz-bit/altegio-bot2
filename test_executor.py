@@ -10,6 +10,8 @@ from executor import execute
 from rules import Step, build_plan
 from storage import Store
 from test_rules import DURDONA, OYGUL, SYMBAT, TODAY
+# Deposit + transfer without a new pledge: still the legacy card-less closing path.
+PLAIN = dict(DURDONA, pledge=0, total=386000)
 
 
 class FakeAltegio(Altegio):
@@ -89,11 +91,11 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_waiting_list(self):
         alt = FakeAltegio(waiting=True)
-        plan = build_plan(DURDONA, TODAY)
+        plan = build_plan(PLAIN, TODAY)
         before = copy.deepcopy(plan)
         await execute(plan, alt, self.store)
         self.assertEqual(alt.calls[-1][1][1], 99)
-        self.assertEqual(alt.calls[-1][1][-2:], ("пред 888000", "waiting"))
+        self.assertEqual(alt.calls[-1][1][-2:], ("", "waiting"))
         self.assertEqual(plan, before)
 
     async def test_promo(self):
@@ -124,7 +126,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_no_retry_after_timeout_or_restart(self):
         alt = FakeAltegio(fail="account")
-        plan = build_plan(DURDONA, TODAY)
+        plan = build_plan(PLAIN, TODAY)
         result = await execute(plan, alt, self.store)
         self.assertIn("может быть неизвестен", result)
         self.assertEqual([x[0] for x in alt.calls], ["deposit", "account"])

@@ -17,7 +17,8 @@ async def prepare_service_advance(alt,appt,plan):
         if rewritten(appt.services,promo)!='done':
             fail('Сначала акцию нужно обнулить и добавить «+ предоплата от 100000 сум или покупка абонемента» по цене акции.')
     amount=integer(spec.get('amount'),positive=True)
-    service=integer(spec.get('service_payment'),positive=True)
+    service=integer(spec.get('service_payment') or 0)
+    if not service and not spec.get('deposit'):fail('Не указана оплата услуги.')
     if sum(p['amount'] for p in spec['payments'])!=service+amount or sum(p['amount'] for p in spec['service_payments'])!=service:
         fail('Оплата услуги и предоплата не совпали с общей полученной суммой.')
     legacy=copy.deepcopy(plan);legacy.membership_advance=None;legacy.reported_prepayment=None;legacy.reported_debt=None

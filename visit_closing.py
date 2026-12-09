@@ -146,6 +146,17 @@ def verify_membership_redemption(payment, sale, transactions, document_id, *, se
     return f"{payment['before'] - 1}/{payment['total']}"
 
 
+def certificate_split(options, amount):
+    """The only set of whole certificate balances that gives exactly the amount, or None."""
+    from itertools import combinations
+    cards = [o for o in options if integer(o.get('applicable_amount')) > 0]
+    if len(cards) > 10:
+        return None
+    found = [list(c) for n in range(2, len(cards) + 1) for c in combinations(cards, n)
+             if sum(integer(o.get('applicable_amount')) for o in c) == amount]
+    return found[0] if len(found) == 1 else None
+
+
 class VisitClosing:
     def _context_for(self, appt):
         context = getattr(self, "_closing", None)
@@ -268,9 +279,19 @@ class VisitClosing:
                 options = [m for m in options if m.get("slug") == "deposit"]
                 label, key = "депозит", "deposit_id"
                 if not options:
-                    options=[m for m in sale['payment_methods'] if m.get('is_applicable') is True
-                             and m.get('slug')=='loyalty_certificate' and integer(m.get('applicable_amount'))>=step.args['amount']]
+                    cards=[m for m in sale['payment_methods'] if m.get('is_applicable') is True and m.get('slug')=='loyalty_certificate']
+                    options=[m for m in cards if integer(m.get('applicable_amount'))>=step.args['amount']]
                     label,key='сертификат предоплаты','loyalty_certificate_id'
+                    if not options and not _purchase_checks_only:
+                        # Owner 2026-12-09: a prepayment kept on several certificates (100 000 + 2 000) is spent
+                        # from each of them whole, when exactly one set of the client's certificates gives the sum.
+                        parts=certificate_split(cards,step.args['amount'])
+                        if parts is None:
+                            fail(f"Не найден единственный подходящий способ оплаты: {label}. Нужен выбор кассы/абонемента вручную.")
+                        for option in parts:
+                            payments.append(await self._certificate_payment(current,option,integer(option.get('applicable_amount'),positive=True)))
+                        summary.append(f'Предоплата {step.args["amount"]} будет списана с {len(parts)} проверенных сертификатов клиента.')
+                        continue
             else:
                 options = [m for m in options if m.get("slug") == "loyalty_abonement" and m.get("applicable_count") == 1]
                 if plan.selected_membership_id is not None:
@@ -281,15 +302,7 @@ class VisitClosing:
             option = options[0]
             payment = {"kind": step.kind, "method": {"slug": option["slug"], key: integer(option.get(key), positive=True)}}
             if step.kind=='pay_deposit' and option['slug']=='loyalty_certificate':
-                from loyalty_data import client_loyalty
-                from membership_purchase import certificate_valid
-                cards=(await client_loyalty(self,current.client_id))['certificates']
-                cards=[c for c in cards if c['id']==payment['method']['loyalty_certificate_id']]
-                if len(cards)!=1 or not certificate_valid(cards[0]) or integer(cards[0]['balance'])<step.args['amount']:
-                    fail('Не подтверждён активный сертификат предоплаты этого клиента.')
-                payment['certificate_before']=integer(cards[0]['balance'])
-                payment['number']=str(cards[0].get('number') or '')
-                if not payment['number']:fail('Не получен код сертификата предоплаты.')
+                payment=await self._certificate_payment(current,option,step.args['amount'])
                 summary.append(f'Предоплата {step.args["amount"]} будет списана с проверенного сертификата клиента.')
             if step.kind == "pay_account":
                 payment["cash"] = is_cash
@@ -580,7 +593,31 @@ class VisitClosing:
         await self._pay(appt, "pay_account", amount, method)
 
     async def pay_with_deposit(self, appt, amount):
-        await self._pay(appt, "pay_deposit", amount)
+        # One report deposit may be spread over several certificates, each a separate verified payment.
+        context = self._context_for(appt)
+        paid = 0
+        while paid < amount:
+            if context["next_index"] >= len(context["payments"]) or context["payments"][context["next_index"]]["kind"] != "pay_deposit":
+                fail("Нет подготовленной операции оплаты.")
+            part = context["payments"][context["next_index"]]["amount"]
+            await self._pay(appt, "pay_deposit", part)
+            paid += part
+        if paid != amount:
+            fail("Сумма предоплаты не совпала с подготовленным планом.")
+
+    async def _certificate_payment(self, current, option, amount):
+        from loyalty_data import client_loyalty
+        from membership_purchase import certificate_valid
+        payment = {"kind": "pay_deposit", "method": {"slug": "loyalty_certificate", "loyalty_certificate_id": integer(option.get("loyalty_certificate_id"), positive=True)}}
+        cards = [c for c in (await client_loyalty(self, current.client_id))['certificates'] if c['id'] == payment['method']['loyalty_certificate_id']]
+        if len(cards) != 1 or not certificate_valid(cards[0]) or integer(cards[0]['balance']) < amount:
+            fail('Не подтверждён активный сертификат предоплаты этого клиента.')
+        payment['certificate_before'] = integer(cards[0]['balance'])
+        payment['number'] = str(cards[0].get('number') or '')
+        if not payment['number']:
+            fail('Не получен код сертификата предоплаты.')
+        payment['amount'] = amount
+        return payment
 
     async def pay_with_membership(self, appt):
         return await self._pay(appt, "pay_membership")

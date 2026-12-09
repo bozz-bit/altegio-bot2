@@ -1,6 +1,7 @@
 """Append loyalty products through the same whole-visit save used by Altegio UI."""
 import copy
 
+from altegio import AltegioError
 from visit_closing import digest, fail, integer
 
 INCLUDES = ('attendance_service_items','attendance_service_items.assistants',
@@ -10,7 +11,7 @@ INCLUDES = ('attendance_service_items','attendance_service_items.assistants',
             'custom_field_values','client_notification_settings','duration_details')
 
 
-def save_record(payload, appt):
+def save_record(payload, appt, keep_goods=False):
     rows=payload.get('data')
     if not isinstance(rows,list) or len(rows)!=1 or str(rows[0].get('id'))!=str(appt.id):
         fail('Добавление товара разрешено только в одиночный проверенный визит.')
@@ -37,8 +38,19 @@ def save_record(payload, appt):
 
     # Fresh monetary flows start before any product has been added. Existing products
     # (especially previously issued memberships) must never be re-saved or re-issued.
-    if related(row,'attendance_good_items',True):
-        fail('В визите уже есть товары. Повторная продажа автоматически не выполняется.')
+    goods=[]
+    for good in related(row,'attendance_good_items',True):
+        if not keep_goods:
+            fail('В визите уже есть товары. Повторная продажа автоматически не выполняется.')
+        # Only certificates this flow has just sold are re-saved, with their code (Altegio: «Gift card number not specified»).
+        card=related(good,'loyalty_certificate')
+        if card is None or related(good,'loyalty_abonement') is not None or not str(card['attributes'].get('number') or ''):
+            fail('В визите есть товар без кода сертификата. Продолжение нужно проверить вручную.')
+        f=good['attributes']
+        goods.append({'id':integer(good['id'],positive=True),'good_id':f['good_id'],'unit_id':f['unit_id'],'storage_id':f['storage_id'],
+                      'staff_id':f['staff_id'],'operation_unit_type':f['operation_unit_type'],'number':str(card['attributes']['number']),
+                      'planned_activation_date':None,'marks':[],'quantity':f['quantity'],'cost_per_unit':f['cost_per_unit'],
+                      'manual_cost':f['manual_cost'],'discount_percent':f['discount_percent']})
     services=[]
     assistants=[]
     for service in related(row,'attendance_service_items',True):
@@ -70,14 +82,14 @@ def save_record(payload, appt):
                   custom_field_values=[{k:r['attributes'][k] for k in ('code','value')} for r in custom],
                   comer=None,client_notification_settings=notifications,
                   is_instant_sms_notification_required=False,assistants=assistants,
-                  attendance_service_items=services,attendance_good_items=[])
+                  attendance_service_items=services,attendance_good_items=goods)
     return result
 
 
-async def read(alt,appt):
+async def read(alt,appt,keep_goods=False):
     payload=await alt._request('GET',f'/locations/{alt.location_id}/attendances/record_{appt.id}/appointments',
                                api_version=2,params=[('include[]',key) for key in INCLUDES])
-    return save_record(payload,appt)
+    return save_record(payload,appt,keep_goods)
 
 
 async def save_attendance(alt,record,include):
@@ -98,7 +110,24 @@ async def append(alt,appt,expected,products):
         fail('Перед продажей изменилась карточка визита. Ничего не добавлено.')
     record=copy.deepcopy(fresh)
     record['attendance_good_items']=products
-    await save_attendance(alt,record,'attendance_good_items')
+    try:
+        await save_attendance(alt,record,'attendance_good_items')
+        return
+    except AltegioError as exc:
+        if len(products)<2 or 'ошибку 400' not in str(exc):raise
+    # Owner 2026-12-09: Altegio refused (400) two new certificates in one save but took them one by one.
+    # A 400 is a rejected request: confirm nothing was added before going on.
+    if digest(await read(alt,appt))!=digest(expected):
+        fail('После отказа Altegio карточка визита изменилась. Сертификаты не добавлены повторно.')
+    for index,product in enumerate(products):
+        if index:
+            fresh=await read(alt,appt,keep_goods=True)
+            sold=fresh['attendance_good_items']
+            if len(sold)!=index or digest(dict(fresh,attendance_good_items=[]))!=digest(expected):
+                fail('После добавления сертификата карточка визита изменилась. Остальные не добавлены.')
+        record=copy.deepcopy(fresh)
+        record['attendance_good_items']=record['attendance_good_items']+[product]
+        await save_attendance(alt,record,'attendance_good_items')
 
 
 def product_line(product,amount,number):

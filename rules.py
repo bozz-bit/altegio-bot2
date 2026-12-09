@@ -155,9 +155,10 @@ def build_plan(p: dict, today: date, location_id: int = 1309808, *, skip_next=Fa
         return purchase_plan(plan, r, today,skip_next=skip_next)
     if r.membership_visit and r.pledge:
         return advance_plan(plan,r,today)
-    if r.pledge and not r.membership_visit and r.promo:
-        # Promo + prepayment left: the service is paid on the visit and the prepayment becomes a certificate.
-        # From 200 000 the promo price is moved to «+ предоплата …» first (visit_promo), below it stays as is.
+    if r.pledge and not r.membership_visit and (r.promo or r.main_services):
+        # Service + prepayment left: the service is paid on the visit and the prepayment becomes a certificate
+        # sold inside the visit (owner 2026-12-09: also for regular services, not only promos).
+        # From 200 000 a promo price is moved to «+ предоплата …» first (visit_promo), below it stays as is.
         return service_advance_plan(plan,r,today)
     paid_new = sum(x.amount for x in r.payments)
     cost = sum(s.price for s in r.main_services)
@@ -354,8 +355,11 @@ def visit_checkout_steps(plan,mode):
 
 
 def service_advance_plan(plan,r,today):
-    if r.certificate_used or not r.main_services or not r.payments:
+    if r.certificate_used or not r.main_services or not (r.payments or r.deposit_used):
         plan.questions.append('Оплата услуги с новой предоплатой требует отдельных сумм услуги и сертификата без списания прежнего депозита.')
+        return plan
+    if not r.promo and not r.next_service and plan.skip_next_reason!='unlinked_client':
+        plan.questions.append('Какой комплекс ЛЭ поставить в следующую запись? Например, «1/3» — «ЛЭ Комплекс 1».')
         return plan
     method=r.pledge_method
     if method is None and len({p.method for p in r.payments})==1:method=r.payments[0].method
@@ -367,6 +371,10 @@ def service_advance_plan(plan,r,today):
     base=r.model_dump();base.update(pledge=0,pledge_method=None,total=paid,prepayment_left=None)
     normal=build_plan(base,today,plan.location_id,skip_next=plan.skip_next_reason=='unlinked_client',self_booking=plan.client_self_booking)
     if normal.questions:return normal
+    nxt=next((s for s in normal.steps if s.kind=='create_next'),None)
+    if nxt and meaningful_prepayment(r.pledge):
+        nxt.args['comment_template']=(nxt.args['comment_template']+f' пред {r.pledge}').strip()
+        nxt.text=nxt.text.split('; комментарий:')[0]+'; комментарий: '+nxt.args['comment_template']
     receipts={}
     for p in r.payments:receipts[p.method]=receipts.get(p.method,0)+p.amount
     receipts[method]=receipts.get(method,0)+r.pledge
