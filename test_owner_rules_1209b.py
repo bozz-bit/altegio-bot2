@@ -95,3 +95,16 @@ class DepositFromSeveralCertificatesTest(unittest.IsolatedAsyncioTestCase):
         await alt.pay_with_deposit(None, 102000)
         self.assertEqual(paid, [('pay_deposit', 100000), ('pay_deposit', 2000)])
         self.assertEqual(context['next_index'], 2)
+
+
+class MissedReportWordingTest(unittest.TestCase):
+    def test_short_wordings_are_reports_and_chatter_is_not(self):
+        from report_watch import report_candidate
+        reports = ['Фарангиз\n12:00\n6 сеанс\nАб 1/7 3.472.700 \nПроплата \n\nСлед запись 14.01 в 13:30\nСлед.опл: 0',
+                   'Нозанин 16:00\nАб 1/7\nПоследний сеанс.\nВсё оплачено',
+                   '1️⃣\n09.12.26\nМуштари\n10:30\n4 с S/7 - 100.000\nОстаток 43.000\nСлед прием 06.01.27 в 10:30',
+                   'Мохичехра 16:00\nВся сумма оплачена \n\nАб №1(9)-4.138.000\n\nСлед запись:08.02///16:00']
+        chatter = ['доброго дня, где наличные за вчера?', 'Из них 514 000 сказали чтобы я взяла за счет ЗП.',
+                   'Да свой остаток заберите', 'Добрый день\nСегодня были клиенты?', 'Выручка за 8.12']
+        self.assertTrue(all(report_candidate(t) for t in reports))
+        self.assertFalse(any(report_candidate(t) for t in chatter))
