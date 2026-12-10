@@ -60,6 +60,28 @@ def due(sale):
     return amounts.pop()
 
 
+def approved_service_remainder(plan, current, items, amount_due):
+    """A manually approved remainder bound to one unchanged service visit."""
+    spec = plan.approved_service_debt
+    if spec is None:
+        return None
+    required = {'location', 'appointment', 'client', 'visit_date', 'service_total', 'amount', 'approval'}
+    if (not isinstance(spec, dict) or set(spec) != required
+            or not isinstance(spec['approval'], str) or not 10 <= len(spec['approval']) <= 200):
+        fail('Не подтверждено явное разрешение оставить долг за услугу.')
+    if (spec['location'], spec['appointment'], spec['client'], spec['visit_date']) != (
+            current.location_id, current.id, current.client_id, current.dt.date().isoformat()):
+        fail('Разрешение оставить долг относится к другому визиту.')
+    amount = integer(spec['amount'], positive=True)
+    if (not current.client_id or integer(spec['service_total'], positive=True) != amount_due
+            or amount >= amount_due or len(items) != 1 or len(current.services) != 1
+            or plan.membership_purchase or plan.membership_topup or plan.membership_advance
+            or plan.reported_debt is not None or plan.reported_prepayment is not None
+            or any(s.kind not in ('pay_account', 'mark_attended', 'create_next') for s in plan.steps)):
+        fail('Разрешённый долг допустим только для одной услуги с точно проверенной частичной оплатой.')
+    return {'item': integer(items[0]['id'], positive=True), 'amount': amount, 'approval': spec['approval']}
+
+
 def state_fingerprint(sale):
     state = sale["state"]
     return digest({key: sorted(state[key], key=lambda row: integer(row["id"], positive=True))
@@ -262,6 +284,7 @@ class VisitClosing:
             if not same(actual, reported):
                 detail = lambda rows: '; '.join(f"{s['name']} — {s['price']:,}".replace(',', ' ') for s in rows)
                 fail(f"В отчёте: {detail(plan.reported_services)}. В записи Altegio: {detail(current.services)}. Уточните услугу или сумму; оплата не выполнена.")
+        service_debt = approved_service_remainder(plan, current, items, amount_due)
         payments = []
         summary = ["Запись без карточки: закрываем только текущий визит. Следующую запись не создаём."] if guest else []
         for step in plan.steps:
@@ -276,10 +299,13 @@ class VisitClosing:
                 label = "наличные" if is_cash else "перевод"
                 key = "account_id"
             elif step.kind == "pay_deposit":
-                options = [m for m in options if m.get("slug") == "deposit"]
+                options = [m for m in options if m.get("slug") == "deposit"] if plan.selected_certificate_id is None else []
                 label, key = "депозит", "deposit_id"
                 if not options:
                     cards=[m for m in sale['payment_methods'] if m.get('is_applicable') is True and m.get('slug')=='loyalty_certificate']
+                    if plan.selected_certificate_id is not None:
+                        chosen = integer(plan.selected_certificate_id, positive=True)
+                        cards = [m for m in cards if m.get('loyalty_certificate_id') == chosen]
                     options=[m for m in cards if integer(m.get('applicable_amount'))>=step.args['amount']]
                     label,key='сертификат предоплаты','loyalty_certificate_id'
                     if not options and not _purchase_checks_only:
@@ -333,7 +359,7 @@ class VisitClosing:
                 title = (option.get("account") or {}).get("title", label)
                 summary.append(f"{label.capitalize()}: {title}, сумма {amount:,}.".replace(",", " "))
             payments.append(payment)
-        if not _purchase_checks_only and (not payments or sum(p["amount"] for p in payments) != amount_due or (any(p["kind"] == "pay_membership" for p in payments) and len(payments) != 1)):
+        if not _purchase_checks_only and (not payments or sum(p["amount"] for p in payments) + (service_debt["amount"] if service_debt else 0) != amount_due or (any(p["kind"] == "pay_membership" for p in payments) and len(payments) != 1)):
             fail("Оплаты отчёта не покрывают точный остаток документа Altegio.")
         from financial_context import financial_context
         memberships = [p["method"]["loyalty_abonement_id"] for p in payments if p["kind"] == "pay_membership"]
@@ -368,17 +394,26 @@ class VisitClosing:
                      "payments": [{k: v for k, v in p.items() if k != "number"} for p in payments],
                      "financial_context": finance, "next": None,
                      "skip_next_reason": reason, "missing_phone": missing_phone}
+            if service_debt:
+                quote['service_debt'] = service_debt
             if not preview and quote != plan.execution_quote:
                 fail("После подготовки изменились визит, данные клиента или касса. Подготовьте отчёт заново; оплата не выполнена.")
             prepared = Prepared(current.team_member_id, None, None, quote=quote, summary=summary)
             self._closing = {"appointment": current, "source": quote["source"], "sale": sale, "guest": guest,
-                             "document": document_id, "payments": payments, "next_index": 0, "prepared": prepared}
+                             "document": document_id, "payments": payments, "next_index": 0, "prepared": prepared,
+                             "approved_service_debt": service_debt}
             return prepared
         next_args = plan.steps[-1].args
         auto_time = bool(next_args.get("auto_time") and preview)
         if (not auto_time and next_args["dt"] <= now) or next_args["dt"].date() < now.date() or next_args["dt"].second or next_args["dt"].minute % 5:
             fail("Следующий визит должен быть в будущем, время — с шагом 5 минут.")
-        self._next_services = await self._booking_services(ids, next_args["service"])
+        next_ids = plan.selected_next_service_ids
+        if next_ids is not None:
+            if (not isinstance(next_ids, list) or not 1 <= len(next_ids) <= 10
+                    or any(type(v) is not int or v <= 0 for v in next_ids)
+                    or len(set(next_ids)) != len(next_ids) or next_args['service']):
+                fail('Не подтверждён однозначный выбор услуг следующего визита.')
+        self._next_services = await self._booking_services(next_ids if next_ids is not None else ids, next_args["service"])
         self._technical_break = integer(raw.get("technical_break_duration") or 0)
         if self._technical_break > 3600 or self._technical_break % 300:
             fail("Не удалось проверить технический перерыв следующей записи.")
@@ -400,13 +435,15 @@ class VisitClosing:
                  "next": {"staff": prepared.team_member_id, "waiting": prepared.uses_waiting_list,
                           "services": [{"id": s["id"], "price": s["price"]} for s in self._next_services], "duration": duration,
                           "technical_break": self._technical_break, "dt": prepared.dt.isoformat()}}
+        if service_debt:
+            quote['service_debt'] = service_debt
         if not preview and quote != plan.execution_quote:
             fail("После подготовки изменились визит, баланс, касса или следующее окно. Пришлите отчёт заново; деньги не списаны.")
         prepared.quote, prepared.summary = quote, summary
         self._closing = {"appointment": current, "source": quote["source"], "sale": sale,
                          "guest": guest,
                          "document": document_id, "payments": payments, "next_index": 0,
-                         "prepared": prepared, "duration": duration}
+                         "prepared": prepared, "duration": duration, "approved_service_debt": service_debt}
         return prepared
 
     async def _booking_services(self, current_ids, title):
@@ -625,7 +662,7 @@ class VisitClosing:
     async def mark_attended(self, appt):
         self._context_for(appt)
         sale = await self._unchanged()
-        approved=self._closing.get('approved_goods_debt')
+        approved=self._closing.get('approved_goods_debt') or self._closing.get('approved_service_debt')
         expected=approved['amount'] if approved else 0
         if approved:
             from financial_context import item_debt
@@ -651,6 +688,12 @@ class VisitClosing:
         if context.get('guest'):
             fail('Для записи без карточки следующая запись не создаётся.')
         prepared = context["prepared"]
+        if context.get('approved_service_debt'):
+            from financial_context import item_debt
+            debt = context['approved_service_debt']
+            latest_sale = await self._unchanged()
+            if due(latest_sale) != debt['amount'] or item_debt(latest_sale, debt['item'])[0] != debt['amount']:
+                fail('Перед следующей записью изменился разрешённый долг услуги.')
         if (team_member_id, service, dt, status) != (prepared.team_member_id, prepared.service, prepared.dt, "waiting"):
             fail("Следующая запись не совпадает с подготовленным планом.")
         finance = (prepared.quote or {}).get("financial_context")

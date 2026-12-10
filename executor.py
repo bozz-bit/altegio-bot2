@@ -37,7 +37,7 @@ async def prepare_plan(plan: Plan, alt: Altegio, *, store=None) -> list[str]:
     next_step = plan.steps[-1]
     if next_step.args.get("auto_time"):
         next_step.args["dt"] = prepared.dt
-        next_step.text = (f"Следующая запись {prepared.dt:%d.%m.%Y %H:%M}: {next_step.args['service'] or 'та же услуга'}, «ожидает»; "
+        next_step.text = (f"Следующая запись {prepared.dt:%d.%m.%Y %H:%M}: {next_step.args['service'] or ('выбранные обычные услуги' if plan.selected_next_service_ids else 'та же услуга')}, «ожидает»; "
                           f"время подобрано автоматически с 09:00; комментарий: {next_step.args['comment_template'] or 'пустой'}")
     plan.appointment_id, plan.client_id = appt.id, appt.client_id
     plan.execution_quote = prepared.quote

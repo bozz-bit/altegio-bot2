@@ -55,6 +55,10 @@ class Plan:
     membership_topup: dict | None = None
     membership_advance: dict | None = None
     selected_membership_id: int | None = None
+    # Operator-only selections; the AI Report schema does not accept these fields.
+    selected_certificate_id: int | None = None
+    selected_next_service_ids: list[int] | None = None
+    approved_service_debt: dict | None = None
     skip_next_reason: str | None = None
     service_description: str | None = None
     client_self_booking: bool = False
