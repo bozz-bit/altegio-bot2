@@ -89,6 +89,21 @@ async def products_catalog(alt):
     return products
 
 
+def verified_opening_exception(spec, appt, kind, price, paid):
+    """Only a separately approved, exact visit can depart from the opening threshold."""
+    value = spec.get('opening_payment_override')
+    if value is None:
+        return None
+    numbers = ('location', 'appointment', 'client', 'type', 'price', 'paid')
+    if (not isinstance(value, dict) or set(value) != {*numbers, 'visit_date', 'approval'}
+            or any(type(value[k]) is not int or value[k] <= 0 for k in numbers)
+            or not isinstance(value['approval'], str) or not 10 <= len(value['approval']) <= 200
+            or tuple(value[k] for k in numbers) != (appt.location_id, appt.id, appt.client_id, kind['id'], price, paid)
+            or value['visit_date'] != appt.dt.date().isoformat()):
+        fail('Разовое разрешение открыть абонемент относится к другому визиту, типу, цене или оплате.')
+    return dict(value)
+
+
 async def purchase_offer(alt, appt, spec, loyalty):
     override = spec.get('price_override')
     if override and (set(override) != {'type','expected_price','price'} or
@@ -157,7 +172,8 @@ async def purchase_offer(alt, appt, spec, loyalty):
         fail("Не найден единственный абонемент из прайса, для которого цена = сегодняшняя оплата + сертификат + долг. Уточните название/число сеансов, цену или сумму сертификата; ничего не изменено.")
     kind, product, price, card, gap, debt = offers[0]
     from closing_policy import opening_payment_enough,minimum_opening_payment,OPENING_FRACTION
-    if not opening_payment_enough(price,cash_total+gap):
+    opening_exception = verified_opening_exception(spec, appt, kind, price, cash_total+gap)
+    if not opening_payment_enough(price,cash_total+gap) and opening_exception is None:
         fail(f'Оплачено {cash_total+gap}, а для открытия абонемента нужно минимум {minimum_opening_payment(price)} ({OPENING_FRACTION} цены {price}). До этого предоплата оформляется сертификатом; новый абонемент не создан.')
     if any((row.get("type") or {}).get("id") == kind["id"] for row in loyalty["abonements"]):
         fail("У клиента уже есть такой абонемент. Повторно продавать его нельзя: уточните, нужна ли доплата за существующий.")
@@ -187,6 +203,8 @@ async def purchase_offer(alt, appt, spec, loyalty):
              "payments": payments, "loyalty": loyalty_stamp(loyalty), "type_state": digest(detail)}
     if override:
         offer['price_override'] = dict(override)
+    if opening_exception is not None:
+        offer['opening_payment_override'] = opening_exception
     bonus = spec.get('bonus_visits', 0)
     from business_policy import PARAMETERS
     if type(bonus) is not int or not 0 <= bonus <= PARAMETERS['automatic_bonus_visits']:
