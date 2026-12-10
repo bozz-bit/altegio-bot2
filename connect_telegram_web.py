@@ -37,6 +37,8 @@ class TelegramSetup:
         self.qr_svg=None
         self.qr_version=0
         self.notice=''
+        self.saved_api_id=os.environ.get('TELEGRAM_API_ID','').strip()
+        self.saved_api_hash=os.environ.get('TELEGRAM_API_HASH','').strip()
 
     def status(self):
         self.state_path.parent.mkdir(parents=True,exist_ok=True)
@@ -47,8 +49,9 @@ class TelegramSetup:
         if self.stage=='connected':
             content='<h1>Telegram подключён</h1><p>Сеанс сохранён на этом компьютере. Вернитесь в чат и напишите «готово».</p><p>Чтение групп включается отдельно в боте.</p>'
         else:
+            saved=bool(self.saved_api_id and self.saved_api_hash)
             fields={
-              'credentials':'<label>api_id<input name="api_id" inputmode="numeric" required></label><label>api_hash<input name="api_hash" type="password" required></label><p>Для QR-кода номер телефона не нужен.</p><label>Номер Telegram — только для входа по коду<input name="phone" type="tel" placeholder="+998…"></label>',
+              'credentials':'<p>Данные приложения Telegram (api_id и api_hash) уже сохранены в настройках бота. Для QR-кода больше ничего вводить не нужно.</p><label>Номер Telegram — только для входа по коду<input name="phone" type="tel" placeholder="+998…"></label>' if saved else '<label>api_id<input name="api_id" inputmode="numeric" required></label><label>api_hash<input name="api_hash" type="password" required></label><p>Для QR-кода номер телефона не нужен.</p><label>Номер Telegram — только для входа по коду<input name="phone" type="tel" placeholder="+998…"></label>',
               'code':'<label>Код входа из Telegram<input name="login_code" type="password" autocomplete="one-time-code" required></label><button name="method" value="qr" formnovalidate>Код не приходит — войти по QR</button>',
               'password':'<label>Пароль двухэтапной проверки Telegram<input name="password" type="password" required></label>',
               'qr':f'<p>На телефоне откройте Telegram → Настройки → Устройства → Подключить устройство. Отсканируйте QR-код ниже и подтвердите вход в аккаунт, из которого нужно читать папку «МЫ».</p>'+ (f'<img src="/qr.svg?session={secret}&amp;v={self.qr_version}" alt="QR-код входа в Telegram" width="280" height="280">' if self.qr_svg else '<p>Готовлю QR-код…</p>')+'<p>Код и страница обновляются автоматически. Сообщение с кодом входа не требуется.</p>',
@@ -146,8 +149,9 @@ class TelegramSetup:
     async def submit(self,data):
         from telethon import TelegramClient,errors
         if self.stage=='credentials':
-            api_id=data.get('api_id','').strip()
-            api_hash=data.get('api_hash','').strip()
+            # Данные приложения уже есть в .env: пользователь их не вводит повторно.
+            api_id=data.get('api_id','').strip() or self.saved_api_id
+            api_hash=data.get('api_hash','').strip() or self.saved_api_hash
             phone=data.get('phone','').strip()
             use_qr=data.get('method')=='qr'
             if not api_id.isascii() or not api_id.isdigit() or int(api_id)<=0 or not re.fullmatch('[a-fA-F0-9]{32}',api_hash) or (not use_qr and not re.fullmatch(r'\+\d{8,15}',phone)):
@@ -258,6 +262,9 @@ async def run(state_path):
     await runner.setup()
     await web.SockSite(runner,sock).start()
     setup.status()
+    print('Откройте в браузере на этом компьютере (ссылка работает 30 минут):',flush=True)
+    print(setup.url,flush=True)
+    print('Не закрывайте это окно, пока страница не покажет «Telegram подключён».',flush=True)
     try:
         while time.time()<setup.deadline:
             await asyncio.sleep(1)
