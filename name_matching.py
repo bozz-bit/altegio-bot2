@@ -6,9 +6,21 @@ from difflib import SequenceMatcher
 from price_book import identity
 
 
+_LATIN=[("o'",'у'),("oʻ",'у'),("g'",'г'),("gʻ",'г'),('sh','ш'),('ch','ч'),('yo','е'),('yu','ю'),('ya','я'),('ye','е'),('zh','ж'),('kh','х')]
+_LETTER=str.maketrans({'a':'а','b':'б','d':'д','e':'е','f':'ф','g':'г','h':'х','i':'и','j':'ж','k':'к','l':'л','m':'м',
+                       'n':'н','o':'о','p':'п','q':'к','r':'р','s':'с','t':'т','u':'у','v':'в','x':'х','y':'й','z':'з','w':'в','c':'с'})
+
+
+def cyrillic(value):
+    """«Durdonabonu» in Altegio and «Дурдонабону» in a report are one spelling."""
+    if not re.search(r'[a-z]',value):return value
+    for latin,cyr in _LATIN:value=value.replace(latin,cyr)
+    return value.translate(_LETTER)
+
+
 def normalized_name(value):
-    folded=unicodedata.normalize('NFKC',value).casefold().translate(str.maketrans({
-        'ё':'е','ë':'е','ә':'а','ғ':'г','қ':'к','ң':'н','ө':'о','ұ':'у','ү':'у','һ':'х','і':'и','ь':'','ъ':''}))
+    folded=cyrillic(unicodedata.normalize('NFKC',value).casefold()).translate(str.maketrans({
+        'ё':'е','ë':'е','э':'е','ә':'а','ғ':'г','қ':'к','ң':'н','ө':'о','ў':'у','ұ':'у','ү':'у','һ':'х','і':'и','ь':'','ъ':''}))
     folded=folded.replace('йо','е').replace('й','и')
     return ' '.join(re.findall(r'[^\W\d_]+',folded))
 

@@ -24,6 +24,7 @@ from rules import build_plan
 from visit_flow import bind_report, is_no_show_command, match_report
 from visit_addons import ensure_addons, missing, split_addons, with_addons
 from watch_menu import source_report
+from closing_policy import report_send_day
 from parser_cache import CachedParser
 from price_book import identity as service_identity
 from clarification_menu import QUESTION_STATES, back_keyboard, question_revision, report_card
@@ -137,7 +138,7 @@ class AutoQueue:
         tz=ZoneInfo(os.getenv('BUSINESS_TIMEZONE','Asia/Qyzylorda'))
         result={}
         for key,body,stamp in rows:
-            try:source=datetime.fromisoformat(stamp).astimezone(tz).date()
+            try:source=report_send_day(stamp,tz)
             except (TypeError,ValueError):continue
             try:source=self.report_day(body or '',source)
             except ValueError:pass
@@ -259,7 +260,7 @@ class AutoQueue:
                 continue  # Recheck old queued messages using the current local filter, before AI.
             with self.db:
                 self.add(f'group:{group}:{message}', owner, owner, location,
-                         source_report(body, stamp, tz), datetime.fromisoformat(stamp).astimezone(tz).date(), key)
+                         source_report(body, stamp, tz), report_send_day(stamp, tz), key)
                 self.db.execute("UPDATE watch_reports SET state='auto' WHERE id=? AND state='queued'", (key,))
 
     def active_scope(self, case):
@@ -538,7 +539,8 @@ class AutoCloser:
             await self.preparer(plan, alt)
             if appt:remember_bonuses(self.store,alt,appt.client_id,plan.execution_quote)
             for payment in (plan.execution_quote or {}).get('payments',[]):
-                if payment['kind'] != 'pay_membership' or plan.membership_purchase:
+                # With a new membership opened after the old one's last session, the report's name/sessions describe the new one.
+                if payment['kind'] != 'pay_membership' or plan.membership_purchase or (plan.membership_advance or {}).get('old_session'):
                     continue
                 total, before = payment['total'], payment['before']
                 if parsed.get('membership_total_visits') is not None and parsed['membership_total_visits'] not in (total,payment.get('nominal_total',total)):
@@ -579,9 +581,10 @@ class AutoCloser:
             # No execution has started: retain the exact question/answer history
             # and wait for the provider's reset, across process restarts.
             self.queue.update(case['id'],state='queued',retry_after=time.time()+exc.retry_after)
+            # Owner 12.12: no Telegram notice about AI outages; the case just waits in the queue.
             if self.ai_notice_until.get(owner,0)<=time.time():
                 self.ai_notice_until[owner]=time.time()+max(300,exc.retry_after)
-                await self.send(case['chat'],'ИИ временно недоступен из-за лимита или связи. Отчёты и ответы сохранены; продолжу автоматически. Повторно отправлять их не нужно.')
+                logging.info('AI unavailable; report %s waits in the queue', case['id'])
         except AltegioError as exc:
             self.question(case, messages, str(exc), blocked=writing)
         except Exception as exc:
@@ -649,9 +652,16 @@ class AutoCloser:
         rows = self.store.db.execute("SELECT id FROM auto_cases WHERE state IN ('done','blocked') AND notified=0 ORDER BY id").fetchall()
         for (key,) in rows:
             case = self.queue.case(key)
+            if case['location'] not in LOCATIONS:
+                # A branch outside the bot's catalog was closed by hand and reported there: never jam the queue.
+                self.queue.update(key, notified=1)
+                continue
             if not self.enabled(case['owner']):
                 continue
             text = case['result'] or case['question'] or 'Нужна проверка Altegio.'
+            if 'доделк' in (case['next_text'] or '').lower():
+                # Owner 15.12.2026: every visit with a touch-up (доделка) is shown to the owner as such.
+                text = '🔧 Визит с доделкой.\n' + text
             await self.send(case['chat'], f"{short_title(case['location'])} · {case['day']} · отчёт №{key}\n{text}")
             self.queue.update(key, notified=1)
         for owner in self.owners:
@@ -694,7 +704,7 @@ class AutoCloser:
                 await self.verify_processing_day(owner)
         scopes = self.store.db.execute('SELECT DISTINCT owner,location,day FROM auto_cases').fetchall()
         for owner, location, stamp in scopes:
-            if not self.queue.inbox.location_enabled(owner,location):continue
+            if location not in LOCATIONS or not self.queue.inbox.location_enabled(owner,location):continue
             if self.queue.days.is_manual(owner,stamp):continue
             if self.queue.days.blocking_day(owner,stamp):continue
             if not self.enabled(owner) or self.store.db.execute('SELECT 1 FROM auto_daily WHERE owner=? AND location=? AND day=? AND message IS NOT NULL', (owner, location, stamp)).fetchone():
@@ -714,7 +724,7 @@ class AutoCloser:
                     uncertain_day = True
                     break
                 if case_day is None:
-                    source_day = datetime.fromisoformat(source_date).astimezone(self.tz).date()
+                    source_day = report_send_day(source_date, self.tz)
                     rd = explicit_report_date([{'role':'user','content':body}])
                     if (rd and rd['day']==day.day and rd['month']==day.month
                             and (not rd.get('year') or rd['year']==day.year)) or (not rd and source_day==day):
@@ -757,7 +767,7 @@ class AutoCloser:
 
     async def progress(self):
         for owner,location,stamp in self.store.db.execute('SELECT DISTINCT owner,location,day FROM auto_cases').fetchall():
-            if not self.queue.inbox.location_enabled(owner,location):continue
+            if location not in LOCATIONS or not self.queue.inbox.location_enabled(owner,location):continue
             if self.queue.days.is_manual(owner,stamp):continue
             if not self.enabled(owner):
                 continue

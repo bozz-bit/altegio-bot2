@@ -1,0 +1,433 @@
+{
+ "comment": "Which Google Sheets block each Altegio master fills. column = 1-based first column of the master's block (row 1 label); new clients start there, repeat clients 10 columns later.",
+ "spreadsheets": [
+  {
+   "title": "Ташкент Малика Отчетность контролера",
+   "id": "1MXWoIimygO12-C56z1nKsIno-kW7vaxefUil6xdD1O0",
+   "sheets": [
+    {
+     "name": "Малика 2026 (Кристалл)",
+     "location": 1304220,
+     "masters": {
+      "2898854": {
+       "label": "Наг/нилюфар с 17.05",
+       "column": 2
+      },
+      "2898866": {
+       "label": "Ш",
+       "column": 62
+      },
+      "2987197": {
+       "label": "Сара",
+       "column": 82
+      }
+     }
+    },
+    {
+     "name": "Акай (Голд)",
+     "location": 1350398,
+     "masters": {
+      "3001647": {
+       "label": "Нилюфар",
+       "column": 2
+      },
+      "3009763": {
+       "label": "Шахзода",
+       "column": 42
+      },
+      "3001642": {
+       "label": "Фазилат",
+       "column": 62
+      }
+     }
+    },
+    {
+     "name": "Акай 2 (Меджик)",
+     "location": 1364297,
+     "masters": {
+      "3041412": {
+       "label": "Наргиза",
+       "column": 2
+      },
+      "3070552": {
+       "label": "Ниг",
+       "column": 22
+      },
+      "3081709": {
+       "label": "Хуснора",
+       "column": 62
+      }
+     }
+    }
+   ]
+  },
+  {
+   "title": "Фергана, Коканд, Андижан",
+   "id": "1DUbsU_Ec7Peb9Tsx31hwydmmcLWMbse3TZMJvHWcajU",
+   "sheets": [
+    {
+     "name": "Фергана 2026",
+     "location": 1302760,
+     "masters": {
+      "2871722": {
+       "label": "Сафия",
+       "column": 2
+      },
+      "2846371": {
+       "label": "Азиза",
+       "column": 22
+      }
+     }
+    },
+    {
+     "name": "Коканд 2026 ",
+     "location": 1323705,
+     "masters": {
+      "3133178": {
+       "label": "Мухаё",
+       "column": 2
+      },
+      "2896177": {
+       "label": "Феруза",
+       "column": 22
+      }
+     }
+    },
+    {
+     "name": "Андижан",
+     "location": 1345874,
+     "masters": {
+      "3118246": {
+       "label": "Марьям17.10",
+       "column": 2
+      },
+      "2981225": {
+       "label": "Сабина",
+       "column": 102
+      }
+     }
+    }
+   ]
+  },
+  {
+   "title": "Навои",
+   "id": "1WuT0ew5GaSgI5q33Aet3MrFmSdTOjIrha9lcA9FA2dQ",
+   "sheets": [
+    {
+     "name": "Навои 2026",
+     "location": 1328749,
+     "masters": {
+      "3094357": {
+       "label": "Мадина/Элнора 01.09",
+       "column": 42
+      },
+      "2908268": {
+       "label": "Мария",
+       "column": 64
+      }
+     }
+    }
+   ]
+  },
+  {
+   "title": "Самарканд",
+   "id": "1I3PGyGj3SGvBB8Tx-6bsVsYrIJmtwDyXG9zdACe6snU",
+   "sheets": [
+    {
+     "name": "Мастера 2026",
+     "location": 1270080,
+     "masters": {
+      "2810232": {
+       "label": "Саб",
+       "column": 42
+      },
+      "3144773": {
+       "label": "Нилю/Умид с 13.03/Камола/Мастона 20.11",
+       "column": 82
+      }
+     }
+    },
+    {
+     "name": "Мастера 2 2026 ",
+     "location": 1285969,
+     "masters": {
+      "3152866": {
+       "label": "Кам/Назокат с 16.06 /Хадича/Диера 02.10/Сангина 15.12",
+       "column": 2
+      }
+     }
+    },
+    {
+     "name": "Мастера 3 2026 ",
+     "location": 1313025,
+     "masters": {
+      "3144777": {
+       "label": "Мохинур 17.11",
+       "column": 122
+      },
+      "3144775": {
+       "label": "Наз/севара с 22.05/ Фарангис/Виктория 22.10",
+       "column": 42
+      },
+      "3152166": {
+       "label": "Наз/севара с 22.05/ Фарангис/Виктория 22.10",
+       "column": 42
+      }
+     }
+    }
+   ]
+  },
+  {
+   "title": "Акай Дильфуза",
+   "id": "1zv0RLDnGMHOH10teFFA_p0O1pBTJhOisbp966jEW6vg",
+   "sheets": [
+    {
+     "name": "Акай 3",
+     "location": 1350406,
+     "masters": {
+      "3027828": {
+       "label": "Севара с 13.05",
+       "column": 62
+      },
+      "3146054": {
+       "label": "Наг\\Гульназ с 30.11",
+       "column": 82
+      }
+     }
+    }
+   ]
+  },
+  {
+   "title": "Ташкент",
+   "id": "1xSMqu_E5QENbTN0iKHYIAx5Ran3V86lUdvKgTnTsVMs",
+   "sheets": [
+    {
+     "name": "т1 Мастера Фуркат 2026",
+     "location": 1095098,
+     "masters": {
+      "2776031": {
+       "label": "Альбин/Фатима",
+       "column": 22
+      },
+      "2560096": {
+       "label": "Вика",
+       "column": 42
+      }
+     }
+    },
+    {
+     "name": "т2 Мастера Айбек 2 2026",
+     "location": 1188295,
+     "masters": {
+      "2782649": {
+       "label": "Рамзия",
+       "column": 42
+      },
+      "3150960": {
+       "label": "Aйша/Рухсора 26.11",
+       "column": 62
+      }
+     }
+    },
+    {
+     "name": "т 3Ташкент Мирзо Улугбек 3 2026",
+     "location": 1285968,
+     "masters": {
+      "2845625": {
+       "label": "Mарго",
+       "column": 42
+      },
+      "3151010": {
+       "label": "Гав/Дильнура с 6.08.2026/Нилуфар 15.11",
+       "column": 62
+      }
+     }
+    },
+    {
+     "name": "т4 Ташкент Амира Темура 4 2026",
+     "location": 1313023,
+     "masters": {
+      "3120221": {
+       "label": "Гавхар/M c 07.05/Гав с 8.06/Насиба/Аграфена а.а 16.10",
+       "column": 42
+      },
+      "2868190": {
+       "label": "Раиса",
+       "column": 62
+      }
+     }
+    },
+    {
+     "name": "Ташкент Чиланзар 5",
+     "location": 1344725,
+     "masters": {
+      "3095273": {
+       "label": "Ай/Гул c 02.02/Шахз с 25.02/ НАСИБА",
+       "column": 62
+      },
+      "3045284": {
+       "label": "Рам/Альб с 01.03/Мал с 16.04/Гав с 14.06",
+       "column": 102
+      }
+     }
+    },
+    {
+     "name": "Ташкент 6 Серега",
+     "location": 1349845,
+     "masters": {
+      "2998364": {
+       "label": "Айнура",
+       "column": 62
+      },
+      "3100012": {
+       "label": "Di",
+       "column": 102
+      }
+     }
+    }
+   ]
+  },
+  {
+   "title": "Ташкент Сити",
+   "id": "1W8QVcawLt8O5EcQV_9sbwSO0AG_ZKEfmeQtR5CdwQxY",
+   "sheets": [
+    {
+     "name": "2026",
+     "location": 1357306,
+     "masters": {
+      "3137894": {
+       "label": "Di",
+       "column": 62
+      }
+     }
+    }
+   ]
+  },
+  {
+   "title": "Наманган",
+   "id": "1nvuZHOd7Rxv2sKm00_hOj61PZec9ptkQ7JEl95Mncsc",
+   "sheets": [
+    {
+     "name": "Наманган 2026",
+     "location": 1309806,
+     "masters": {
+      "3092690": {
+       "label": "Гузаля",
+       "column": 2
+      },
+      "3032345": {
+       "label": "Ойдина/зилола/Диля с 14.03/Барно с 16.05",
+       "column": 62
+      },
+      "2995989": {
+       "label": "Айша",
+       "column": 82
+      }
+     }
+    }
+   ]
+  },
+  {
+   "title": "Бухара",
+   "id": "1FDueQ6zDu8mD-utRJ9bfcB2MBJek3zLNWm-yvbznz4s",
+   "sheets": [
+    {
+     "name": "Бухара 2026",
+     "location": 1309808,
+     "masters": {
+      "2871076": {
+       "label": "3ебо",
+       "column": 42
+      },
+      "2861191": {
+       "label": "Екатерина",
+       "column": 82
+      }
+     }
+    },
+    {
+     "name": "Карши",
+     "location": 1345570,
+     "masters": {
+      "3004826": {
+       "label": "Тулкинова / Камила",
+       "column": 62
+      },
+      "3035808": {
+       "label": "Нарг/Настяи с 2.06",
+       "column": 82
+      }
+     }
+    }
+   ]
+  },
+  {
+   "title": "Нукус",
+   "id": "1aT4scfbbDHWs904PXkmnNt9SoaSIhNPT2omz88wS1Uc",
+   "sheets": [
+    {
+     "name": "Нукус2026",
+     "location": 1350399,
+     "masters": {
+      "3128771": {
+       "label": "Ширин",
+       "column": 2
+      },
+      "3142825": {
+       "label": "Гулсим/Зийуар",
+       "column": 66
+      },
+      "3142821": {
+       "label": "Фатима с 1.09.2026/Милана",
+       "column": 108
+      },
+      "3148870": {
+       "label": "Севара/Динара 28.09/Айгуль",
+       "column": 22
+      }
+     }
+    }
+   ]
+  },
+  {
+   "title": "Бухара 2",
+   "id": "1jj5oNDpBiAx74c4IgB-NSD-v_xHgXjhedCls8XzTVpU",
+   "sheets": [
+    {
+     "name": "2026",
+     "location": 1357307,
+     "masters": {
+      "3111040": {
+       "label": "Сабрина",
+       "column": 22
+      },
+      "3150933": {
+       "label": "Нигина/АМАЛИЯ/Дилдора",
+       "column": 62
+      }
+     }
+    }
+   ]
+  },
+  {
+   "title": "Джизак",
+   "id": "1mLIGAn_aloNRctrC9P86RpHJBzvfHc2GgDEpdEy4wQU",
+   "sheets": [
+    {
+     "name": "Джизак 2026",
+     "location": 1339453,
+     "masters": {
+      "2981069": {
+       "label": "Tata (Нигина)",
+       "column": 62
+      },
+      "3144661": {
+       "label": "Нигора",
+       "column": 102
+      }
+     }
+    }
+   ]
+  }
+ ]
+}

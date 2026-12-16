@@ -258,6 +258,21 @@ class VisitCheckoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all('/sale/60/payment' in path for path,_ in self.current.posts if path.endswith('/payment')))
         self.assertFalse(any('/storage_operations/' in path for path,_ in self.current.posts))
 
+    async def test_new_membership_paid_by_two_whole_certificates_and_no_money_today(self):
+        # Owner 16.12.2026 (Мафтуна, Чиланзар): 100 000 + 200 000 prepayment cards open the membership, nothing paid today.
+        self.f.cards.append(dict(self.f.cards[0],id=501,balance=200000,number='second-cert'))
+        plan=await self.prepared(payments=[],debt=400000,certificate_used=300000)
+        self.assertEqual(plan.execution_quote['purchase']['extra_certificates'][0]['id'],501)
+        result=await execute(plan,self.alt,self.store)
+        self.assertNotIn('❌',result,result)
+        self.assertEqual(self.current.remaining,400000)
+        self.assertEqual([c['balance'] for c in self.f.cards[:2]],[0,0])
+        self.assertEqual(self.current.member['united_balance'],8)
+        self.assertEqual(self.current.created['comment'],'ост 8/9 долг 400000')
+        certificate_posts=[body['payment']['method'].get('loyalty_certificate_id') for path,body in self.current.posts
+                           if path.endswith('/sale/60/payment') and body['payment']['method']['slug']=='loyalty_certificate']
+        self.assertEqual(certificate_posts,[500,501])
+
     async def test_old_membership_topup_records_cash_here_and_only_certificates_on_old_sale(self):
         plan=await self.prepared(topup=True)
         result=await execute(plan,self.alt,self.store)

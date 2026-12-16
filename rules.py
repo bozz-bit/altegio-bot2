@@ -7,7 +7,7 @@ from pydantic import ValidationError
 
 from schemas import Payment, Report
 from booking_policy import skip_reason,booking_only_question,debt_only_question
-from closing_policy import debt_suffix, meaningful_prepayment, minimum_opening_payment
+from closing_policy import debt_suffix, meaningful_prepayment, opening_payment_enough
 
 PROMO_MIN_PLEDGE = 200_000
 QUESTION_LANGUAGE_FALLBACK = "Не удалось однозначно разобрать часть отчёта. Уточните смысл сумм и условия оплаты текущего визита."
@@ -59,6 +59,7 @@ class Plan:
     selected_certificate_id: int | None = None
     selected_next_service_ids: list[int] | None = None
     approved_service_debt: dict | None = None
+    approved_gift_service: dict | None = None
     skip_next_reason: str | None = None
     service_description: str | None = None
     client_self_booking: bool = False
@@ -72,6 +73,19 @@ def money(n: int) -> str:
 
 def norm_time(t: str) -> str:
     return datetime.strptime(t, "%H:%M").strftime("%H:%M")
+
+
+def same_time(nv_raw: dict, nv: datetime, plan) -> datetime:
+    """Owner 14.12.2026: a later next date without a time is booked at the current visit's time.
+    A same-day date keeps the automatic slot search."""
+    if nv_raw.get("time") is None and getattr(plan, "time", None) and plan.visit_date and nv.date() > plan.visit_date:
+        hour, minute = map(int, norm_time(plan.time).split(":"))
+        return nv.replace(hour=hour, minute=minute)
+    return nv
+
+
+def auto_next_time(r, nv, plan) -> bool:
+    return r.next_visit.time is None and not (getattr(plan, "time", None) and plan.visit_date and nv.date() > plan.visit_date)
 
 
 def next_datetime(nv: dict, today: date) -> datetime:
@@ -201,7 +215,7 @@ def build_plan(p: dict, today: date, location_id: int = 1309808, *, skip_next=Fa
         q.append("Не указана дата следующей записи.")
     else:
         try:
-            nv = next_datetime(r.next_visit.model_dump(), today)
+            nv = same_time(r.next_visit.model_dump(), next_datetime(r.next_visit.model_dump(), today), plan)
             current = datetime.combine(plan.visit_date, datetime.strptime(plan.time, "%H:%M").time()) if plan.time else None
             if current and nv <= current and r.next_visit.time is not None:
                 q.append("Следующая запись должна быть позже закрываемого визита. Уточните дату и время.")
@@ -235,7 +249,7 @@ def build_plan(p: dict, today: date, location_id: int = 1309808, *, skip_next=Fa
             return plan
         parts.append(f"пред {r.prepayment_left or r.pledge}")
     comment = " ".join(parts)
-    auto_time = r.next_visit.time is None
+    auto_time = auto_next_time(r, nv, plan)
     when = f"{nv:%d.%m.%Y}: первое свободное окно с 09:00" if auto_time else f"{nv:%d.%m.%Y %H:%M}"
     args = {"dt": nv, "service": r.next_service, "comment_template": comment, "status": "waiting"}
     if auto_time:
@@ -252,8 +266,14 @@ def topup_plan(plan, r, today, *, skip_next=False):
         q.append('Уточните сценарий: доплата по существующему абонементу и списание сегодняшнего сеанса.')
     if not paid or any(p.amount<=0 for p in r.payments):
         q.append('Укажите сегодняшнюю доплату и её способ: наличные или перевод.')
-    if r.main_services or r.promo or r.pledge or r.deposit_used or r.certificate_used:
-        q.append('Доплата с дополнительными услугами, депозитом или списанием сертификата требует отдельной проверки.')
+    from visit_addons import addon_title, MAX_ADDON_PRICE
+    addons=[{'name':addon_title(s.name,s.price),'price':s.price} for s in r.main_services]
+    if (any(not s['name'] or not 0<s['price']<=MAX_ADDON_PRICE for s in addons)
+            or len({s['name'] for s in addons})!=len(addons)
+            or r.promo or r.pledge or r.deposit_used or r.certificate_used):
+        q.append('Доплата с нераспознанными услугами, депозитом или списанием сертификата требует отдельной проверки.')
+    if paid<=sum(s['price'] for s in addons):
+        q.append('После оплаты дополнительных услуг не остаётся доплаты за абонемент.')
     if r.total is not None and r.total != paid:
         q.append(f'«Итого» {money(r.total)}, а сегодняшняя доплата наличными и переводом = {money(paid)}.')
     # Reported debt is context; the selected historical sale provides the exact debt.
@@ -261,7 +281,7 @@ def topup_plan(plan, r, today, *, skip_next=False):
         return plan
     # Reuse the standard booking/comment/date checks without treating a top-up as service revenue.
     base = r.model_dump()
-    base.update(membership_topup=False,membership_purchase=False,payments=[],total=None)
+    base.update(membership_topup=False,membership_purchase=False,payments=[],total=None,main_services=[])
     normal = build_plan(base,today,plan.location_id,skip_next=plan.skip_next_reason=='unlinked_client',self_booking=plan.client_self_booking)
     if normal.questions:
         return normal
@@ -269,6 +289,7 @@ def topup_plan(plan, r, today, *, skip_next=False):
                                'session':r.membership_session,'price':r.membership_price,
                                'debt_before':r.debt_before,'debt':r.debt,
                                'payments':[p.model_dump() for p in r.payments]}
+    if addons:normal.membership_topup['addons']=addons
     visit_checkout_steps(normal,'topup')
     return normal
 
@@ -278,7 +299,8 @@ def purchase_plan(plan, report, today,*,skip_next=False):
     r, q = report, plan.questions
     if r.membership_session not in (None, 1):
         q.append("Продажа нового абонемента возможна с первым сеансом. Для существующего абонемента нужен сценарий доплаты.")
-    if not r.payments or any(p.amount <= 0 for p in r.payments):
+    # Owner 16.12.2026: a purchase paid only by the client's earlier prepayment certificates needs no money today.
+    if (not r.payments and not r.certificate_used) or any(p.amount <= 0 for p in r.payments):
         q.append("Укажите полученную сегодня оплату абонемента и способ: наличные или перевод.")
     if r.promo or r.pledge or r.deposit_used or r.main_services:
         q.append("Новый абонемент с акцией, залогом или дополнительными услугами требует отдельного отчёта.")
@@ -294,7 +316,7 @@ def purchase_plan(plan, report, today,*,skip_next=False):
         q.append("Не указана дата следующей записи.")
     else:
         try:
-            nv = next_datetime(r.next_visit.model_dump(), today)
+            nv = same_time(r.next_visit.model_dump(), next_datetime(r.next_visit.model_dump(), today), plan)
             if plan.time and r.next_visit.time and nv <= datetime.combine(plan.visit_date, datetime.strptime(plan.time, "%H:%M").time()):
                 q.append("Следующая запись должна быть позже текущего визита.")
         except ValueError as exc:
@@ -316,14 +338,25 @@ def purchase_plan(plan, report, today,*,skip_next=False):
     if r.prepayment_left:
         comment += f" пред {r.prepayment_left}"
     args = {"dt": nv, "service": r.next_service, "comment_template": comment, "status": "waiting"}
-    if r.next_visit.time is None:
+    if auto_next_time(r, nv, plan):
         args["auto_time"] = True
     plan.steps.append(Step("create_next", f"Следующая запись {nv:%d.%m.%Y %H:%M}, «ожидает»; комментарий: {comment}", args))
     visit_checkout_steps(plan,'purchase')
     return plan
 
 
+def opens_membership_now(r):
+    """Owner 15.12.2026: money from 1/3 of the named membership price opens it at once, never a pledge."""
+    return bool(r.pledge and r.membership_price and opening_payment_enough(r.membership_price, r.pledge))
+
+
+OPEN_NOW_QUESTION=('Оплачено от 1/3 цены абонемента: по правилу абонемент открывается сразу в этом визите '
+                   '(остаток в долг, сеанс со следующего визита), а не залогом. Автоматически бот это пока не проводит — нужна ручная проводка.')
+
+
 def advance_plan(plan,r,today):
+    if opens_membership_now(r):
+        return advance_purchase_plan(plan,r,today)
     if r.main_services or r.deposit_used or r.payments or r.promo or not r.pledge_method or r.total!=r.pledge:
         plan.questions.append('Для предоплаты будущего абонемента нужны точная сумма, способ оплаты и совпадающее «Итого», отдельно от сеанса старого абонемента.')
         return plan
@@ -336,8 +369,84 @@ def advance_plan(plan,r,today):
     return normal
 
 
+def advance_purchase_plan(plan,r,today):
+    """Owner 15.12.2026: last session of the old membership plus money from 1/3 of a new one.
+
+    The old session is used first, then the new membership is added to the visit and paid;
+    the rest is its debt and its sessions start next visit."""
+    if r.main_services or r.deposit_used or r.certificate_used or r.payments or r.promo or not r.pledge_method or r.total not in (None,r.pledge):
+        plan.questions.append('Для сеанса старого абонемента с открытием нового нужны сумма за новый абонемент, способ оплаты и «Итого» без других услуг.')
+        return plan
+    base=r.model_dump()
+    base.update(pledge=0,pledge_method=None,total=None,prepayment_left=None,debt=None,
+                membership_type_name=None,membership_total_visits=None,membership_price=None,membership_bonus_visits=0)
+    normal=build_plan(base,today,plan.location_id,skip_next=plan.skip_next_reason=='unlinked_client',self_booking=plan.client_self_booking)
+    if normal.questions:return normal
+    normal.reported_debt=normal.reported_prepayment=None
+    payments=[{'method':r.pledge_method,'amount':r.pledge}]
+    # The report's name/price describe the new membership; its number of sessions comes from the price book.
+    purchase={'title':r.membership_type_name,'total':None,'price':r.membership_price,'certificate':0,'debt':None,
+              'payments':payments,'reported_debt':r.debt,'no_session':True}
+    if r.membership_bonus_visits:purchase['bonus_visits']=r.membership_bonus_visits
+    normal.membership_advance={'amount':r.pledge,'payments':payments,'purchase':purchase,'old_session':True}
+    visit_checkout_steps(normal,'advance_purchase')
+    return normal
+
+
+def service_purchase_plan(plan,r,today):
+    """Owner 15.12.2026: a promo or a paid service plus money from 1/3 of a membership price.
+
+    The service is paid first, then the membership is added to the visit and paid with the
+    rest; the remainder stays as the membership debt. No session is used today."""
+    if r.certificate_used or r.deposit_used or not r.main_services or not r.payments:
+        plan.questions.append(OPEN_NOW_QUESTION)
+        return plan
+    method=r.pledge_method
+    if method is None and len({p.method for p in r.payments})==1:method=r.payments[0].method
+    paid=sum(p.amount for p in r.payments)
+    if method is None or r.total not in (None,paid+r.pledge,paid):
+        plan.questions.append('Укажите способ оплаты абонемента и точный итог: оплата услуги плюс сумма за абонемент.')
+        return plan
+    base=r.model_dump();base.update(pledge=0,pledge_method=None,total=paid,prepayment_left=None,debt=None)
+    normal=build_plan(base,today,plan.location_id,skip_next=plan.skip_next_reason=='unlinked_client',self_booking=plan.client_self_booking)
+    if normal.questions:return normal
+    normal.reported_debt=normal.reported_prepayment=None
+    membership=[{'method':method,'amount':r.pledge}]
+    purchase={'title':r.membership_type_name,'total':r.membership_total_visits,'price':r.membership_price,
+              'certificate':0,'debt':None,'payments':membership,'reported_debt':r.debt,'no_session':True}
+    if r.membership_bonus_visits:purchase['bonus_visits']=r.membership_bonus_visits
+    service_payments=[p.model_dump() for p in r.payments]
+    normal.membership_advance={'amount':r.pledge,'service_payment':paid,'deposit':0,'service_payments':service_payments,
+                               'payments':service_payments+membership,'purchase':purchase}
+    if r.promo:
+        from visit_addons import ADDONS
+        core=[x for x in r.main_services if not any(p.search(x.name or '') for p in ADDONS.values())]
+        if len(core)!=1 or not core[0].price:
+            plan.questions.append('Уточните одну акционную услугу и её ненулевую цену.')
+            return plan
+        normal.membership_advance['promo_price']=core[0].price
+    visit_checkout_steps(normal,'service_purchase')
+    return normal
+
+
 def visit_checkout_steps(plan,mode):
     """All new money is received on the current visit card."""
+    if mode=='advance_purchase':
+        spec=plan.membership_advance
+        ending=[step for step in plan.steps if step.kind in ('mark_attended','create_next')]
+        plan.steps=([Step('redeem_visit_membership','Списать сеанс со старого абонемента'),
+                     Step('add_visit_membership','Добавить новый абонемент в карточку текущего визита (его сеансы — со следующего визита)')]
+                    +[Step('pay_visit_account',f'Оплата нового абонемента в текущем визите: {"наличные" if p["method"]=="cash" else "перевод"} {money(p["amount"])}',p) for p in spec['payments']]
+                    +ending)
+        return
+    if mode=='service_purchase':
+        spec=plan.membership_advance
+        ending=[step for step in plan.steps if step.kind in ('mark_attended','create_next')]
+        pay=lambda p:Step('pay_visit_account',f'Оплата в текущем визите: {"наличные" if p["method"]=="cash" else "перевод"} {money(p["amount"])}',p)
+        plan.steps=([pay(p) for p in spec['service_payments']]
+                    +[Step('add_visit_membership','Добавить новый абонемент в карточку текущего визита (сеанс сегодня не списывается)')]
+                    +[pay(p) for p in spec['purchase']['payments']]+ending)
+        return
     ending=[step for step in plan.steps if step.kind in ('mark_attended','create_next')]
     spec=plan.membership_purchase if mode=='purchase' else plan.membership_advance if mode in ('advance','service_advance') else plan.membership_topup
     steps=[Step('add_visit_membership' if mode=='purchase' else 'add_visit_topup_certificates',
@@ -359,6 +468,8 @@ def visit_checkout_steps(plan,mode):
 
 
 def service_advance_plan(plan,r,today):
+    if opens_membership_now(r):
+        return service_purchase_plan(plan,r,today)
     if r.certificate_used or not r.main_services or not (r.payments or r.deposit_used):
         plan.questions.append('Оплата услуги с новой предоплатой требует отдельных сумм услуги и сертификата без списания прежнего депозита.')
         return plan

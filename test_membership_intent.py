@@ -40,9 +40,23 @@ class OwnerMembershipRuleTests(unittest.IsolatedAsyncioTestCase):
   with patch('financial_context.financial_context',new=AsyncMock(return_value={'debt':0})):
    result=await self.rule([{'id':9,'status':{'slug':'active'}}],membership_purchase=True)
   self.assertTrue(result['membership_purchase']);self.assertFalse(result.get('membership_topup'))
- async def test_new_purchase_needs_first_session_and_type(self):
-  self.assertFalse((await self.rule([],membership_session=3)).get('membership_purchase'))
+ async def test_new_purchase_needs_type_not_first_session(self):
+  # Owner 16.12.2026: nothing to redeem the session on -> open the reported membership as its first session.
+  result=await self.rule([],membership_session=3)
+  self.assertTrue(result['membership_purchase']);self.assertEqual(result['membership_session'],1)
   self.assertFalse((await self.rule([],membership_type_name=None)).get('membership_purchase'))
+ async def test_no_money_today_opens_with_all_prepayment_certificates(self):
+  from membership_intent import owner_membership_rule
+  card={'id':500,'balance':300000,'expiration_date':None,'status':{'slug':'active'},'type':{'item_type_id':4}}
+  cards=[card,dict(card,id=501,balance=800000)]
+  parsed=dict(self.base,payments=[],membership_type_name='Комплекс 1',membership_total_visits=5)
+  with patch('membership_intent.client_loyalty',new=AsyncMock(return_value={'abonements':[],'certificates':cards})):
+   result=await owner_membership_rule(parsed,NS(id=1,client_id=2),NS())
+  self.assertTrue(result['membership_purchase']);self.assertEqual(result['certificate_used'],1100000)
+  with patch('membership_intent.client_loyalty',new=AsyncMock(return_value={'abonements':[],'certificates':[]})):
+   self.assertIs(await owner_membership_rule(parsed,NS(id=1,client_id=2),NS()),parsed)
+  with patch('membership_intent.client_loyalty',new=AsyncMock(return_value={'abonements':[{'id':9,'status':{'slug':'active'}}],'certificates':cards})):
+   self.assertIs(await owner_membership_rule(parsed,NS(id=1,client_id=2),NS()),parsed)
  async def test_promo_or_services_are_left_alone(self):
   self.assertFalse((await self.rule([],promo=True)).get('membership_purchase'))
   self.assertFalse((await self.rule([],main_services=[{'name':'x','price':1}])).get('membership_purchase'))

@@ -16,6 +16,11 @@ class AddonTests(unittest.IsolatedAsyncioTestCase):
     def test_shaving_is_split_and_promo_still_bound(self):
         self.assertEqual(addon_title('Услуга бритвы'), 'Бритье')
         self.assertEqual(addon_title('бритьё'), 'Бритье')
+        self.assertEqual(addon_title('Станок'), 'Станок')
+        self.assertEqual(addon_title('бритва', 5000), 'Станок')
+        self.assertEqual(addon_title('Услуга бритвы', 40000), 'Бритье')
+        self.assertEqual(addon_title('бритье', 5000), 'Бритье')
+        self.assertIsNone(addon_title('Бритье + станок'))
         self.assertIsNone(addon_title('Бикини полностью'))
         parsed = {'client': 'Машрабова Мубина', 'time': '09:00', 'promo': True, 'questions': [],
                   'main_services': [{'name': 'По акции', 'price': 200000}, {'name': 'Услуга бритвы', 'price': 40000}]}

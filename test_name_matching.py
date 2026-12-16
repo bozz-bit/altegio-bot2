@@ -70,3 +70,13 @@ class NameMatchingTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(written=written),patch.object(Altegio,'list_confirmed_appointments',new=AsyncMock(return_value=[replace(self.row(),client_name=actual)])):
                 found=await match_report(dict(SYMBAT,client=written),Altegio(1309808),TODAY)
                 self.assertEqual(bind_report(dict(SYMBAT,client=written),found)['client'],actual)
+
+
+class SpellingVariantTests(unittest.TestCase):
+    def test_e_variants_and_latin_spelling_normalize_to_one_name(self):
+        from name_matching import normalized_name
+        self.assertEqual(normalized_name('Эзоз'),normalized_name('Езоз'))
+        self.assertEqual(normalized_name('Durdonabonu'),normalized_name('Дурдонабону'))
+        self.assertEqual(normalized_name('Shahzoda'),normalized_name('Шахзода'))
+        self.assertEqual(normalized_name("Go'zal"),normalized_name('Гузал'))
+        self.assertNotEqual(normalized_name('Алия'),normalized_name('Алина'))

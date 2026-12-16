@@ -230,10 +230,22 @@ class PurchaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('❌', result, result)
         self.assertEqual(self.f.created['comment'], 'ост 8/9 долг 400000')
 
-    async def test_unknown_debt_with_multiple_certificates_requires_clarification(self):
+    async def test_unknown_debt_spends_every_prepayment_certificate(self):
+        # Owner 16.12.2026: with no membership yet, all valid certificates are this purchase's prepayment.
+        self.cards.append(dict(self.cards[0], id=501, balance=200000, number='second-cert'))
+        plan = await self.prepared(debt=None)
+        offer = plan.execution_quote['purchase']
+        self.assertEqual(offer['certificate']['amount'], 100000)
+        self.assertEqual(offer['extra_certificates'], [{'id': 501, 'amount': 200000, 'before': 200000, 'number': 'second-cert', 'goods_transaction': None}])
+        self.assertEqual(offer['debt'], 200000)
+        self.assertFalse(self.f.posts)
+
+    async def test_several_certificates_with_existing_membership_still_require_clarification(self):
         self.cards.append(dict(self.cards[0], id=501, balance=200000))
-        with self.assertRaises(AltegioError):
-            await self.prepared(debt=None)
+        self.f.member['type'].update(id=777)
+        with patch('membership_purchase.client_loyalty', new=AsyncMock(return_value={'abonements': [self.f.member], 'certificates': self.cards})):
+            with self.assertRaises(AltegioError):
+                await self.prepared(debt=None)
         self.assertFalse(self.f.posts)
 
     async def test_new_membership_sale_always_uses_visit_date_and_verifies_it(self):

@@ -82,6 +82,25 @@ def approved_service_remainder(plan, current, items, amount_due):
     return {'item': integer(items[0]['id'], positive=True), 'amount': amount, 'approval': spec['approval']}
 
 
+def approved_free_service(plan, current, items, amount_due):
+    spec=plan.approved_gift_service
+    if spec is None:
+        return None
+    fields={'location','appointment','client','visit_date','service','approval'}
+    if (not isinstance(spec,dict) or set(spec)!=fields or not isinstance(spec['approval'],str)
+            or not 10<=len(spec['approval'])<=200
+            or (spec['location'],spec['appointment'],spec['client'],spec['visit_date']) !=
+               (current.location_id,current.id,current.client_id,current.dt.date().isoformat())
+            or not current.client_id or len(items)!=1 or len(current.services)!=1
+            or current.services[0]['id']!=spec['service'] or current.services[0]['price']!=0
+            or items[0].get('service_id')!=spec['service'] or amount_due!=0
+            or integer(items[0]['cost_to_pay_total'])!=0
+            or plan.membership_purchase or plan.membership_topup
+            or any(s.kind not in ('mark_attended','create_next') for s in plan.steps)):
+        fail('Не подтверждено отдельное разрешение бесплатной услуги этого визита.')
+    return dict(spec)
+
+
 def state_fingerprint(sale):
     state = sale["state"]
     return digest({key: sorted(state[key], key=lambda row: integer(row["id"], positive=True))
@@ -270,7 +289,8 @@ class VisitClosing:
         amount_due = due(sale)
         if sum(integer(item.get("cost_to_pay_total")) for item in items) != amount_due:
             fail("Итог позиций документа не совпадает с доступной суммой оплаты.")
-        if amount_due <= 0:
+        gift_service=approved_free_service(plan,current,items,amount_due)
+        if amount_due <= 0 and gift_service is None:
             fail("У визита нет неоплаченного остатка. Списание не выполнено.")
         if plan.reported_services:
             actual = sorted((normalized(s["name"]), s["price"]) for s in current.services)
@@ -359,7 +379,7 @@ class VisitClosing:
                 title = (option.get("account") or {}).get("title", label)
                 summary.append(f"{label.capitalize()}: {title}, сумма {amount:,}.".replace(",", " "))
             payments.append(payment)
-        if not _purchase_checks_only and (not payments or sum(p["amount"] for p in payments) + (service_debt["amount"] if service_debt else 0) != amount_due or (any(p["kind"] == "pay_membership" for p in payments) and len(payments) != 1)):
+        if not _purchase_checks_only and ((not payments and gift_service is None) or sum(p["amount"] for p in payments) + (service_debt["amount"] if service_debt else 0) != amount_due or (any(p["kind"] == "pay_membership" for p in payments) and len(payments) != 1)):
             fail("Оплаты отчёта не покрывают точный остаток документа Altegio.")
         from financial_context import financial_context
         memberships = [p["method"]["loyalty_abonement_id"] for p in payments if p["kind"] == "pay_membership"]
@@ -394,6 +414,8 @@ class VisitClosing:
                      "payments": [{k: v for k, v in p.items() if k != "number"} for p in payments],
                      "financial_context": finance, "next": None,
                      "skip_next_reason": reason, "missing_phone": missing_phone}
+            if gift_service:
+                quote['gift_service'] = gift_service
             if service_debt:
                 quote['service_debt'] = service_debt
             if not preview and quote != plan.execution_quote:
@@ -432,9 +454,11 @@ class VisitClosing:
                  "source": source_fingerprint(raw), "state": state_fingerprint(sale), "due": amount_due,
                  "payments": [{k: v for k, v in p.items() if k != "number"} for p in payments],
                  "financial_context": finance,
-                 "next": {"staff": prepared.team_member_id, "waiting": prepared.uses_waiting_list,
+                 "next": {"staff": prepared.team_member_id, "waiting": prepared.uses_waiting_list, "overbook": prepared.overbook,
                           "services": [{"id": s["id"], "price": s["price"]} for s in self._next_services], "duration": duration,
                           "technical_break": self._technical_break, "dt": prepared.dt.isoformat()}}
+        if gift_service:
+            quote['gift_service'] = gift_service
         if service_debt:
             quote['service_debt'] = service_debt
         if not preview and quote != plan.execution_quote:
@@ -552,6 +576,12 @@ class VisitClosing:
             dt += timedelta(minutes=(-dt.minute) % 5)
         if dt.date() != day:
             fail("На указанную дату не осталось будущего времени. Уточните дату следующего визита.")
+        if masters:
+            # Owner 11.12: never «Лист ожидания» while a master is on the schedule; book that master over the busy slot.
+            if not qualified:
+                fail("Мастер по расписанию не привязан к услуге следующей записи. Запись не создаю.")
+            master = appt.team_member_id if appt.team_member_id in qualified else qualified[0]
+            return Prepared(master, service, dt, overbook=True)
         waiting = [key for key, name in (await self.team_members()).items() if self.is_waiting_list(name)]
         if len(waiting) != 1:
             fail("В филиале не найден однозначный сотрудник «Лист ожидания».")
@@ -705,7 +735,7 @@ class VisitClosing:
             fields = ("membership", "debt", "prepayment", "purchase_document", "purchase_item", "certificates")
             if any(latest.get(field) != finance.get(field) for field in fields):
                 fail("Перед следующей записью изменились долг или сертификат. Проверьте выполненные шаги; повторное списание запрещено.")
-        if not prepared.uses_waiting_list and not await self.is_master_free(team_member_id, service, dt):
+        if not prepared.uses_waiting_list and not prepared.overbook and not await self.is_master_free(team_member_id, service, dt):
             fail("Окно следующего визита уже занято. Проверьте выполненные оплаты; повторное списание запрещено.")
         existing = await self.list_appointments(dt.date())
         if any(a.client_id == appt.client_id and a.dt == dt and a.attendance != -1 for a in existing):
@@ -714,7 +744,7 @@ class VisitClosing:
         body = {"staff_id": team_member_id, "services": [{"id": s["id"], "cost": s["price"], "first_cost": s["price"], "discount": 0} for s in self._next_services],
                 "client": client, "datetime": dt.isoformat(), "seance_length": context["duration"],
                 "technical_break_duration": self._technical_break,
-                "comment": comment, "attendance": 0, "save_if_busy": prepared.uses_waiting_list,
+                "comment": comment, "attendance": 0, "save_if_busy": prepared.uses_waiting_list or prepared.overbook,
                 "send_sms": False, "sms_remain_hours": 0, "email_remain_hours": 0,
                 "api_id": f"lalaser-next-{self.location_id}-{appt.id}"}
         result = (await self._request("POST", f"/locations/{self.location_id}/appointments", json=body))["data"]

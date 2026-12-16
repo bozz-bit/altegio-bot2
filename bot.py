@@ -127,6 +127,7 @@ async def configure_menu(bot):
             BotCommand(command='watch',description='Группы Telegram'),
             BotCommand(command='auto',description='Автозакрытие'),
             BotCommand(command='memory',description='Общие сохранённые правила'),
+            BotCommand(command='table',description='Заполнить таблицы контролера: /table 13.12 или 12.12-14.12'),
         ])
         await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
     except TelegramAPIError:
@@ -198,6 +199,29 @@ async def show_memory(message, owner):
         text = "Удалить отдельное правило:"
     keyboard = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"Удалить: {row['trigger']}"[:60], callback_data=f"forget:{key}:{row['id']}")] for row in records])
     await message.answer(text, reply_markup=keyboard)
+
+
+@dp.message(Command("table"))
+async def table_command(m: Message):
+    """Recount days from Altegio and rewrite them in the controller's Google Sheets."""
+    if not allowed(m.from_user):
+        return
+    from sheet_report import parse_days, fill_day
+    try:
+        days = parse_days(m.text.partition(' ')[2], datetime.now(LOCAL_TZ).date())
+    except ValueError as exc:
+        await m.answer(str(exc))
+        return
+    if not days:
+        await m.answer('Укажите дату: /table 13.12 или период /table 12.12-14.12')
+        return
+    await m.answer(f'Считаю по Altegio и заполняю таблицы: {days[0]:%d.%m}–{days[-1]:%d.%m}…')
+    for day in days:
+        try:
+            report = await fill_day(day)
+        except Exception as exc:
+            report = f'❌ {day:%d.%m.%Y}: {exc}'
+        await reply_chunks(m, report)
 
 
 @dp.message(Command("prices"))
@@ -692,12 +716,15 @@ async def main():
             auto_closer=AutoCloser(store,bot,ALLOWED & {WATCH_OWNER},LOCAL_TZ,photos=photos)
             watcher=asyncio.create_task(run_watcher(store,bot,ALLOWED & {WATCH_OWNER},photos=photos))
             automatic=asyncio.create_task(auto_closer.run())
+            from sheet_report import run_daily as run_sheet_report
+            sheets=asyncio.create_task(run_sheet_report(store,bot,ALLOWED & {WATCH_OWNER},LOCAL_TZ))
             try:
                 await dp.start_polling(bot)
             finally:
                 watcher.cancel()
                 automatic.cancel()
-                await asyncio.gather(watcher,automatic,return_exceptions=True)
+                sheets.cancel()
+                await asyncio.gather(watcher,automatic,sheets,return_exceptions=True)
     finally:
         store.close()
 

@@ -208,6 +208,43 @@ async def scan_once(client, inbox, folder_name='МЫ', allowed=None, entity_cach
             inbox.db.execute('UPDATE watch_scans SET checked=?,caught_up=? WHERE group_id=?', (time.time(),int(accepted and count<100),key))
 
 
+def auto_owners(db, allowed):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='auto_settings'").fetchone():
+        return set()
+    return {o for (o,) in db.execute('SELECT owner FROM auto_settings WHERE enabled=1') if o in allowed}
+
+
+async def night_pass(client, store, inbox, bot, allowed, last_night, *, interval=300):
+    """Owner 13.12.2026: heart on closed reports; after 23:00 «не пришёл» for visits without a report.
+    Only for owners with automatic closing on. Failures here never stop reading the groups."""
+    import os
+    from zoneinfo import ZoneInfo
+    from telethon import errors
+    from night_close import heart_closed, mark_unreported
+    owners = auto_owners(store.db, allowed)
+    if not owners:
+        return last_night
+    try:
+        await heart_closed(client, store.db, owners)
+    except errors.FloodWaitError:
+        raise
+    except Exception as exc:
+        logging.warning('Report hearts paused: %s', type(exc).__name__)
+    if time.time() - last_night < interval:
+        return last_night
+    def manual(owner, day):
+        return store.db.execute("SELECT 1 FROM sqlite_master WHERE name='manual_processing_days'").fetchone() and \
+            store.db.execute('SELECT 1 FROM manual_processing_days WHERE owner=? AND day=?', (owner, day)).fetchone()
+    try:
+        await mark_unreported(client, inbox, owners, ZoneInfo(os.getenv('BUSINESS_TIMEZONE', 'Asia/Qyzylorda')),
+                              lambda owner, text: bot.send_message(owner, text), manual=manual)
+    except errors.FloodWaitError:
+        raise
+    except Exception as exc:
+        logging.warning('Night no-show paused: %s', type(exc).__name__)
+    return time.time()
+
+
 async def run_watcher(store, bot, allowed, *, photos=None):
     import os
     from telethon import TelegramClient, errors
@@ -216,6 +253,7 @@ async def run_watcher(store, bot, allowed, *, photos=None):
     last_error = None
     counts = {}
     entity_cache={}
+    last_night = 0
     try:
         while True:
             active=[]
@@ -244,6 +282,7 @@ async def run_watcher(store, bot, allowed, *, photos=None):
                     if photos is not None: photos.client = client
                     await scan_once(client,inbox,os.getenv('TELEGRAM_REPORT_FOLDER','МЫ'),allowed,entity_cache)
                     last_error = None
+                    last_night = await night_pass(client,store,inbox,bot,allowed,last_night)
                     for owner in {g[1] for g in active}:
                         rows = inbox.queued(owner,100)
                         newest = max((r[0] for r in rows),default=0)

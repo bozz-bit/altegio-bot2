@@ -9,7 +9,7 @@ import os
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from financial_context import financial_context, item_debt
+from financial_context import financial_context, item_debt, membership_transaction
 from loyalty_data import client_loyalty
 from membership_purchase import matches_type
 from visit_closing import VisitClosing, digest, due, fail, integer, membership_balance, state_fingerprint
@@ -58,11 +58,38 @@ async def prepare_topup(alt, appt, plan, *, preview, via_visit=False):
     expected=['pay_membership_topup_account']*len(spec['payments'])+['pay_membership','mark_attended']+([] if plan.skip_next_reason else ['create_next'])
     if [s.kind for s in plan.steps]!=expected or [s.args for s in plan.steps[:len(spec['payments'])]]!=spec['payments']:
         fail('Нарушен порядок оплаты существующего абонемента и списания сеанса.')
-    prepared=await VisitClosing.prepare_execution(alt,appt,plan,preview=True,_purchase_checks_only=True)
+    addons=spec.get('addons') or []
+    checked_plan=copy.deepcopy(plan)
+    core=None;addon_items=[];addon_amount=0
+    if addons:
+        from visit_addons import addon_title, MAX_ADDON_PRICE
+        if not via_visit:fail('Дополнительные услуги оплачиваются только в текущем визите.')
+        fresh=await alt.get_appointment(appt.id)
+        expected=sorted((a['name'],integer(a['price'],positive=True)) for a in addons)
+        actual=sorted((addon_title(s['name']),s['price']) for s in fresh.services if addon_title(s['name']))
+        cores=[s for s in fresh.services if not addon_title(s['name'])]
+        if (actual!=expected or len(cores)!=1 or len(set(n for n,p in expected))!=len(expected)
+                or any(not n or p>MAX_ADDON_PRICE for n,p in expected)):
+            fail('Состав или цены дополнительных услуг отличаются от отчёта.')
+        core=cores[0]
+        if not checked_plan.selected_next_service_ids:
+            nxt=next((s for s in checked_plan.steps if s.kind=='create_next'),None)
+            if nxt and not nxt.args['service']:checked_plan.selected_next_service_ids=[core['id']]
+        checked_plan.reported_services=[]
+        addon_amount=sum(p for n,p in expected)
+    prepared=await VisitClosing.prepare_execution(alt,appt,checked_plan,preview=True,_purchase_checks_only=True)
     base=copy.deepcopy(alt._closing)
+    core_amount=base['prepared'].quote['due']-addon_amount
+    if core:
+        matched=[i for i in base['sale']['state']['items'] if i.get('service_id')==core['id']]
+        addon_items=[i['id'] for i in base['sale']['state']['items'] if i.get('service_id')!=core['id']]
+        if len(matched)!=1 or integer(matched[0].get('cost_to_pay_total'))!=core_amount or core_amount<=0:
+            fail('Не подтверждена отдельная услуга, покрываемая абонементом.')
+        core=matched[0]
+
     options=[p for p in base['sale']['payment_methods'] if p.get('slug')=='loyalty_abonement'
              and p.get('is_applicable') is True and p.get('applicable_count')==1
-             and integer(p.get('applicable_amount'))>=base['prepared'].quote['due']]
+             and (integer(p.get('applicable_amount'))==core_amount if addons else integer(p.get('applicable_amount'))>=core_amount)]
     if plan.selected_membership_id is not None:
         options=[p for p in options if p.get('loyalty_abonement_id')==plan.selected_membership_id]
     if spec['title']:
@@ -87,14 +114,15 @@ async def prepare_topup(alt, appt, plan, *, preview, via_visit=False):
     if len(members)!=1 or not members[0].get('goods_transaction_id'):
         fail('Не найдена покупка выбранного абонемента в карточке клиента.')
     item=integer(members[0]['goods_transaction_id'],positive=True)
-    transaction=(await alt._request('GET',f'/storage_operations/goods_transactions/{alt.location_id}/{item}'))['data']
+    transaction=await membership_transaction(alt,item)
     document=integer(transaction.get('document_id'),positive=True)
     if document==base['document']:
         fail('Покупка абонемента и текущая услуга находятся в одном документе. Нужна отдельная проверка распределения оплат.')
     member,tx,sale,debt=await snapshot(alt,appt,mid,item,document)
     if integer(member.get('united_balance',member.get('united_balance_services_count')))!=before:
         fail('Остаток сеансов в лояльности не совпал с доступным способом оплаты визита.')
-    paid=sum(integer(p['amount'],positive=True) for p in spec['payments'])
+    paid=sum(integer(p['amount'],positive=True) for p in spec['payments'])-addon_amount
+    if paid<=0:fail('После оплаты дополнительных услуг не осталось доплаты по абонементу.')
     excess=max(0,paid-debt)
     after=max(0,debt-paid)
     errors=[]
@@ -136,6 +164,7 @@ async def prepare_topup(alt, appt, plan, *, preview, via_visit=False):
            'before':before,'total':total,'document':document,'item':item,
            'debt_before':debt,'debt':after,'payments':payments,'state':state_fingerprint(sale),
            'member':member_stamp(member),'transaction':transaction_stamp(tx),'financial_before':finance}
+    if addons:offer.update(addon_amount=addon_amount,addon_items=addon_items,core_item=core['id'],core_amount=core_amount,topup_amount=paid)
     if excess:offer.update(excess=excess,prepayment_after=prepayment_after)
     quote=dict(prepared.quote,version=4,topup=offer)
     if not preview and quote!=plan.execution_quote:

@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 from report_watch import report_candidate
 from locations import LOCATIONS
+from closing_policy import report_send_day
 
 
 class ProcessingDays:
@@ -48,7 +49,7 @@ class ProcessingDays:
         result=set();tz=ZoneInfo(os.getenv('BUSINESS_TIMEZONE','Asia/Qyzylorda'))
         for group,location,body,stamp in rows:
             if location not in LOCATIONS or not self.queue.inbox.in_scope(owner,group,location) or not report_candidate(body):continue
-            source=datetime.fromisoformat(stamp).astimezone(tz).date()
+            source=report_send_day(stamp,tz)
             try:source=self.queue.report_day(body,source)
             except ValueError:pass  # An invalid report still blocks its receive day until clarified.
             result.add(source.isoformat())
@@ -84,7 +85,9 @@ class ProcessingDays:
         return None
 
     def allowed(self,case):
-        return self.in_scope(case) and not self.is_manual(case['owner'],case['day']) and self.blocking_day(case['owner'],case['day']) is None
+        # Owner rule 11.12: reports close automatically as they arrive; an unresolved earlier day
+        # (questions to admins) no longer holds back later days. Handed-over days stay skipped.
+        return self.in_scope(case) and not self.is_manual(case['owner'],case['day'])
 
     def current(self,owner):
         for day in sorted({c['day'] for c in self.cases(owner)}|self.unimported_days(owner)):

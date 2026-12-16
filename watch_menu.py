@@ -28,7 +28,8 @@ def source_report(body,source_date,tz):
     from report_parser import explicit_report_date
     if explicit_report_date([{'role':'user','content':body}]) is not None:
         return body
-    day=datetime.fromisoformat(source_date).astimezone(tz).date()
+    from closing_policy import report_send_day
+    day=report_send_day(source_date,tz)
     return body+f'\nДата визита: {day:%d.%m.%Y}'
 
 

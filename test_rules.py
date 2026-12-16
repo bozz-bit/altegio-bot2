@@ -18,8 +18,9 @@ OYGUL = {"client": "Ойгуль", "time": "12:00", "report_date": None,
          "deposit_used": 0, "payments": [{"method": "cash", "amount": 550000}],
          "membership_visit": False, "pledge": 200000, "next_service": "ЛЭ Комплекс 1",
          "next_visit": {"day": 26, "month": 11, "time": "14:00"}, "total": 750000, "questions": [],
-         # Pledge 200 000 is the 1/3 of this future membership: the promo-prepayment scenario, not a plain certificate.
-         "membership_price": 600000}
+         # Pledge 200 000 is below 1/3 of this future membership: the promo-prepayment (pledge) scenario.
+         # From 1/3 the membership is opened at once (owner 15.12.2026), see the 1/3 tests below.
+         "membership_price": 2662000}
 
 SYMBAT = {"client": "Сымбат", "time": "9:00", "report_date": None, "main_services": [],
           "promo": False, "deposit_used": 0, "payments": [], "membership_visit": True,
@@ -69,6 +70,25 @@ class RuleTests(unittest.TestCase):
                          pledge=299000, total=670000, membership_price=3088800)
         self.assertFalse(plan.questions, plan.questions)
         self.assertEqual(plan.membership_advance["promo_price"], 371000)
+
+    def test_promo_with_third_of_membership_opens_it_instead_of_pledge(self):
+        # Owner 15.12.2026: from 1/3 the membership is opened at once, also after a promo; never a pledge.
+        plan = self.plan(OYGUL, main_services=[{"name": "Акция", "price": 371000}], payments=[{"method": "cash", "amount": 1400600}],
+                         pledge=1029600, total=1400600, membership_price=3088800)
+        self.assertFalse(plan.questions, plan.questions)
+        spec = plan.membership_advance
+        self.assertEqual(spec["promo_price"], 371000)
+        self.assertEqual(spec["purchase"]["payments"], [{"method": "cash", "amount": 1029600}])
+        self.assertTrue(spec["purchase"]["no_session"])
+        self.assertEqual([s.kind for s in plan.steps],
+                         ["pay_visit_account", "add_visit_membership", "pay_visit_account", "mark_attended", "create_next"])
+        self.assertEqual(plan.steps[0].args, {"method": "cash", "amount": 371000})
+
+    def test_promo_just_below_third_is_still_a_pledge(self):
+        plan = self.plan(OYGUL, main_services=[{"name": "Акция", "price": 371000}], payments=[{"method": "cash", "amount": 1400599}],
+                         pledge=1029599, total=1400599, membership_price=3088800)
+        self.assertFalse(plan.questions, plan.questions)
+        self.assertEqual(plan.membership_advance["amount"], 1029599)
 
     def test_membership_next_year(self):
         steps = self.plan(SYMBAT).steps
@@ -138,12 +158,19 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(plan.skip_next_reason,'no_next_date')
         self.assertNotIn('create_next',[s.kind for s in plan.steps])
 
-    def test_next_date_without_time_enables_automatic_slot_search(self):
+    def test_next_date_without_time_uses_visit_time_not_slot_search(self):
         for next_visit in ({"day": 27, "month": 12, "time": None}, {"day": 27, "month": 12}):
             plan = self.plan(SYMBAT, next_visit=next_visit)
             self.assertFalse(plan.questions)
-            self.assertTrue(plan.steps[-1].args["auto_time"])
+            self.assertNotIn("auto_time", plan.steps[-1].args)
             self.assertEqual(plan.steps[-1].args["dt"], datetime(2026, 12, 27, 9))
+
+    def test_next_date_without_time_takes_current_visit_time(self):
+        # Owner 14.12.2026: no time in the report -> same time as today's visit.
+        plan = self.plan(SYMBAT, time="15:30", next_visit={"day": 27, "month": 12})
+        self.assertFalse(plan.questions)
+        self.assertNotIn("auto_time", plan.steps[-1].args)
+        self.assertEqual(plan.steps[-1].args["dt"], datetime(2026, 12, 27, 15, 30))
 
     def test_date_only_today_is_not_rejected_for_placeholder_morning_time(self):
         plan = self.plan(SYMBAT, time="15:00", next_visit={"day": 2, "month": 11})

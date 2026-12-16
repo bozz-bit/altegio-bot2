@@ -86,8 +86,10 @@ class InboxTests(unittest.TestCase):
         self.assertFalse(self.inbox.queued(1))
 
     def test_date_is_original_message_local_day_not_processing_day(self):
-        result=source_report(TEXT,'2026-11-29T21:00:00+00:00',ZoneInfo('Asia/Qyzylorda'))
+        result=source_report(TEXT,'2026-11-30T04:00:00+00:00',ZoneInfo('Asia/Qyzylorda'))
         self.assertIn('Дата визита: 30.11.2026',result)
+        # 02:00 local: an evening report sent after midnight belongs to the previous working day.
+        self.assertIn('Дата визита: 29.11.2026',source_report(TEXT,'2026-11-29T21:00:00+00:00',ZoneInfo('Asia/Qyzylorda')))
         explicit=TEXT+'\nДата 21.11'
         self.assertEqual(source_report(explicit,'2026-11-29T21:00:00+00:00',ZoneInfo('Asia/Qyzylorda')),explicit)
 

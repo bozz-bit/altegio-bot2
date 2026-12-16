@@ -214,6 +214,8 @@ async def recover_purchased_booking(store, alt, key, owner, chat, *, apply=False
         purchase = await validate_purchase_sale(alt, {"document": document_id, "item": item_id, "offer": offer})
         transactions = purchase["state"]["loyalty_transactions"]
         certificate = offer["certificate"]
+        if offer.get("extra_certificates"):
+            fail("Покупка оплачена несколькими сертификатами: восстановление только вручную.")
         if certificate:
             ids = results.get(3, {}).get("transaction_ids", [])
             if not ids or {r["id"] for r in transactions} != set(ids) or any(r.get("type_id") != 8 or r.get("loyalty_certificate_id") != certificate["id"] or r.get("document_id") != document_id for r in transactions) or sum(integer(r["amount"], positive=True) for r in transactions) != certificate["amount"]:

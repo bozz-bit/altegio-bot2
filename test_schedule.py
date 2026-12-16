@@ -122,11 +122,17 @@ class NextMasterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.team_member_id, 20)
             self.assertEqual(checks, expected_checks)
 
-    async def test_no_masters_or_all_busy_goes_to_branch_waiting_list(self):
-        for masters, availability in [({}, []), ({30: "Анастасия"}, [False])]:
-            result, _ = await self.choose(masters, availability)
-            self.assertEqual(result.team_member_id, 99)
-            self.assertTrue(result.uses_waiting_list)
+    async def test_no_masters_goes_to_branch_waiting_list(self):
+        result, _ = await self.choose({}, [])
+        self.assertEqual(result.team_member_id, 99)
+        self.assertTrue(result.uses_waiting_list)
+
+    async def test_all_busy_books_scheduled_master_over_busy_slot(self):
+        # Owner 11.12: never «Лист ожидания» while a master is on the schedule.
+        result, _ = await self.choose({20: "Другой", 30: "Анастасия"}, [False, False])
+        self.assertEqual(result.team_member_id, 30)
+        self.assertFalse(result.uses_waiting_list)
+        self.assertTrue(result.overbook)
 
     async def test_unknown_availability_and_ambiguous_waiting_list_stop(self):
         for availability in [[AltegioError("Недоступно")], [None]]:

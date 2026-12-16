@@ -62,6 +62,8 @@ class Prepared:
     service: str | None
     dt: object
     uses_waiting_list: bool = False
+    # Owner 11.12: a master on the schedule gets the booking even when busy (save_if_busy), never «Лист ожидания».
+    overbook: bool = False
     quote: dict | None = None
     summary: list[str] = field(default_factory=list)
 
@@ -235,20 +237,20 @@ class Altegio(VisitClosing):
         return [a for a in appointments
                 if a.attendance == 2 and (not masters or a.team_member_id in masters)]
 
-    async def validate_actionable(self, expected: Appointment) -> Appointment:
+    async def validate_actionable(self, expected: Appointment, statuses=(2,)) -> Appointment:
         """Перечитать статус и расписание; старые кнопки не обходят фильтр."""
         current = await self.get_appointment(expected.id)
         if expected.location_id != self.location_id or (current.client_id, current.dt, current.team_member_id) != (expected.client_id, expected.dt, expected.team_member_id):
             raise AltegioError("Запись изменилась. Обновите список клиентов и выберите её заново.")
-        if current.deleted or current.attendance != 2:
+        if current.deleted or current.attendance not in statuses:
             raise AltegioError("Запись больше не имеет статуса «подтвердили». Обновите список клиентов.")
         masters = await self.working_masters(current.dt.date())
         if masters and current.team_member_id not in masters:
             raise AltegioError("Эта запись вне рабочих колонок мастеров. Обновите список клиентов.")
         return current
 
-    async def prepare_no_show(self, expected: Appointment) -> Appointment:
-        current = await self.validate_actionable(expected)
+    async def prepare_no_show(self, expected: Appointment, statuses=(2,)) -> Appointment:
+        current = await self.validate_actionable(expected, statuses)
         now = datetime.now(ZoneInfo(os.getenv("BUSINESS_TIMEZONE", "Asia/Qyzylorda"))).replace(tzinfo=None)
         if current.dt > now:
             raise AltegioError("Время визита ещё не наступило. Неявка не отмечена.")
@@ -260,8 +262,8 @@ class Altegio(VisitClosing):
             raise AltegioError("Статус затрагивает несколько связанных записей. Проверьте такой визит вручную в Altegio.")
         return current
 
-    async def mark_no_show(self, expected: Appointment) -> None:
-        current = await self.prepare_no_show(expected)
+    async def mark_no_show(self, expected: Appointment, statuses=(2,)) -> None:
+        current = await self.prepare_no_show(expected, statuses)
         result = await self._request("POST", f"/locations/{self.location_id}/appointments/{current.id}/attendance", json={"attendance": -1})
         if not isinstance(result["data"], dict) or result["data"].get("attendance") != -1:
             raise AltegioError("Altegio не подтвердил статус «не пришёл». Проверьте результат вручную.")
@@ -328,6 +330,12 @@ class Altegio(VisitClosing):
                 raise AltegioError("Не удалось проверить свободное время мастера.")
             if available:
                 return Prepared(key, service, dt)
+        if candidates:
+            # Owner 11.12: never «Лист ожидания» while a master is on the schedule; book that master over the busy slot.
+            linked = [key for key in candidates if all(key in s["staff"] for s in getattr(self, "_next_services", []))]
+            if not linked:
+                raise AltegioError("Мастер по расписанию не привязан к услуге следующей записи. Запись не создаю.")
+            return Prepared(linked[0], service, dt, overbook=True)
         waiting = [key for key, name in (await self.team_members()).items() if self.is_waiting_list(name)]
         if len(waiting) != 1:
             raise AltegioError("В филиале не найден однозначный сотрудник «Лист ожидания».")

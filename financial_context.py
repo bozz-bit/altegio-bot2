@@ -8,6 +8,55 @@ from visit_closing import digest, due, fail, integer
 from loyalty_data import client_loyalty
 
 
+# Branches the bot serves that are not in locations.json (unconnected report chats).
+OTHER_BRANCHES = {1095098: 'Фуркат', 1188295: 'Айбек-Шахрисабз', 1270080: 'Самарканд 1', 1285968: 'Мирзо',
+                  1285969: '1285969', 1313023: 'Минор', 1313025: 'Самарканд 3', 1344725: 'Чиланзар', 1349845: 'Сергели'}
+
+
+def branch_title(location_id):
+    from locations import LOCATIONS, short_title
+    return short_title(location_id) if location_id in LOCATIONS else OTHER_BRANCHES.get(location_id, str(location_id))
+
+
+async def selling_branch(alt, transaction_id):
+    """Find the branch whose goods document holds this membership sale (read-only)."""
+    from locations import LOCATIONS
+    from altegio import AltegioError
+    for location in sorted(set(LOCATIONS) | set(OTHER_BRANCHES)):
+        if location == alt.location_id:
+            continue
+        try:
+            data = (await type(alt)(location_id=location)._request(
+                "GET", f"/storage_operations/goods_transactions/{location}/{transaction_id}"))["data"]
+        except AltegioError:
+            continue
+        if isinstance(data, dict) and data.get("id") == transaction_id:
+            return location
+    return None
+
+
+async def membership_transaction(alt, transaction_id):
+    """Goods transaction of a membership sale in this branch.
+
+    Altegio answers 403 when the membership was sold in another branch (14.12:
+    Нигина, Рихси, Альбина, Александра). Instead of «проверьте ключи» say where it
+    was sold: its debt is paid in that branch's purchase document.
+    """
+    from altegio import AltegioError
+    try:
+        return (await alt._request("GET", f"/storage_operations/goods_transactions/{alt.location_id}/{transaction_id}"))["data"]
+    except AltegioError as exc:
+        if "не разрешил доступ" not in str(exc):
+            raise
+    try:
+        home = await selling_branch(alt, transaction_id)
+    except Exception:
+        home = None
+    where = f"в филиале «{branch_title(home)}»" if home else "в другом филиале"
+    fail(f"Абонемент клиента продан {where}. Долг по нему гасится в документе покупки того филиала; "
+         "автоматически бот это не проводит. Ничего не изменено.")
+
+
 def amount(value):
     try:
         number = Decimal(str(value))
@@ -82,7 +131,7 @@ async def financial_context(alt, raw, membership_id, reported_debt, reported_pre
         if not selected[0].get("goods_transaction_id"):
             fail("У выбранного абонемента нет связанного документа покупки. Долг нужно проверить вручную.")
         transaction_id = integer(selected[0]["goods_transaction_id"], positive=True)
-        transaction = (await alt._request("GET", f"/storage_operations/goods_transactions/{alt.location_id}/{transaction_id}"))["data"]
+        transaction = await membership_transaction(alt, transaction_id)
         if transaction.get("id") != transaction_id or transaction.get("deleted") or transaction.get("company_id", transaction.get("location_id")) != alt.location_id or transaction.get("client_id") != raw["client"]["id"]:
             fail("Не удалось проверить принадлежность покупки абонемента клиенту и филиалу.")
         document_id = integer(transaction.get("document_id"), positive=True)

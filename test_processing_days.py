@@ -30,15 +30,14 @@ class ProcessingDayTests(unittest.IsolatedAsyncioTestCase):
     def add_later(self):
         return self.q.add('later',OWNER,OWNER,FIRST,'Клиентка\nДата 03.11.2026',TODAY+timedelta(days=1))
 
-    async def test_unresolved_previous_day_blocks_next_day_before_ai_and_execution(self):
+    async def test_unresolved_previous_day_does_not_hold_back_next_day(self):
         old=self.f.add()
         later=self.add_later()
         for state in ('needs_answer','waiting','blocked','queued','executing'):
             with self.subTest(state=state):
                 self.q.update(old,state=state,retry_after=time.time()+3600)
-                await self.engine.process(self.q.case(later))
-                self.f.parser.assert_not_awaited()
-                self.f.execute.assert_not_awaited()
+                self.assertTrue(self.q.days.allowed(self.q.case(later)))
+                # The unfinished day is still reported (no «всё закрыто» summary for later days).
                 self.assertEqual(self.q.days.blocking_day(OWNER,self.q.case(later)['day']),TODAY.isoformat())
 
     async def test_owner_manual_day_handoff_skips_old_day_without_verifying_or_claiming_completion(self):
@@ -58,19 +57,20 @@ class ProcessingDayTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_last_report_done_still_requires_live_day_verification(self):
         old=self.f.add();later=self.add_later();self.q.update(old,state='done')
-        self.assertFalse(self.q.days.allowed(self.q.case(later)))
+        self.assertTrue(self.q.days.allowed(self.q.case(later)))  # Later days no longer wait (owner rule 11.12).
         self.f.alt.list_appointments.return_value=[self.f.appt]  # Unreported confirmed client remains.
         await self.engine.verify_processing_day(OWNER)
-        self.assertFalse(self.q.days.allowed(self.q.case(later)))
+        self.assertFalse(self.q.days.finished(OWNER,TODAY.isoformat()))
         self.f.alt.list_appointments.return_value=[]
         await self.engine.verify_processing_day(OWNER)
-        self.assertTrue(self.q.days.allowed(self.q.case(later)))
+        self.assertTrue(self.q.days.finished(OWNER,TODAY.isoformat()))
         self.assertTrue(AutoQueue(self.f.store.db).days.allowed(self.q.case(later)))
-        # A late report reopens its old day and blocks the newer one again.
+        # A late report reopens its old day without holding back the newer one.
         self.f.add(key='late-old-report')
-        self.assertFalse(self.q.days.allowed(self.q.case(later)))
+        self.assertFalse(self.q.days.finished(OWNER,TODAY.isoformat()))
+        self.assertTrue(self.q.days.allowed(self.q.case(later)))
 
-    async def test_old_report_arriving_during_preflight_blocks_all_writes(self):
+    async def test_old_report_arriving_during_preflight_does_not_stop_later_day(self):
         later=self.add_later()
         day=TODAY+timedelta(days=1)
         self.f.appt=replace(self.f.appt,starts_at=f'{day}T09:00:00')
@@ -80,9 +80,7 @@ class ProcessingDayTests(unittest.IsolatedAsyncioTestCase):
         self.f.prepare.side_effect=prepare
         await self.engine.process(self.q.case(later))
         self.f.parser.assert_awaited_once()
-        self.f.execute.assert_not_awaited()
-        self.assertEqual(self.q.case(later)['state'],'queued')
-        self.assertIsNone(self.q.journal(FIRST,self.f.appt.id))
+        self.f.execute.assert_awaited_once()
 
     async def test_date_correction_can_move_a_saved_report_back_to_the_open_day(self):
         self.f.add();later=self.add_later()
@@ -93,14 +91,14 @@ class ProcessingDayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.q.case(later)['day'],TODAY.isoformat())
         self.f.parser.assert_awaited_once()
 
-    async def test_future_questions_are_saved_without_asking_them_yet(self):
+    async def test_later_day_questions_are_asked_while_earlier_day_is_open(self):
         old=self.f.add();later=self.add_later()
         self.q.update(old,state='queued',retry_after=time.time()+3600)
         self.q.update(later,state='needs_answer',question='Как оплатили?')
         await self.engine.notify()
-        self.f.bot.send_message.assert_not_awaited()
+        self.f.bot.send_message.assert_awaited()
 
-    async def test_unimported_report_in_another_paused_branch_still_blocks_next_day(self):
+    async def test_unimported_report_in_another_paused_branch_does_not_block_next_day(self):
         later=self.add_later();inbox=self.q.inbox
         inbox.bind(OWNER,-10,'Старый день',SECOND)
         inbox.enable(OWNER,True)
@@ -109,17 +107,14 @@ class ProcessingDayTests(unittest.IsolatedAsyncioTestCase):
             self.q.db.execute('INSERT INTO watch_reports(group_id,message_id,owner,location,body,source_date) VALUES(?,?,?,?,?,?)',
                               (-10,1,OWNER,SECOND,'Сымбат\nПо абонементу\nПолностью оплачен\nДата 02.11.2026','2026-11-03T05:00:00+00:00'))
             self.q.db.execute('UPDATE watch_groups SET enabled=0 WHERE group_id=-10')
-        self.assertFalse(self.q.days.allowed(self.q.case(later)))
-        await self.engine.process(self.q.case(later))
-        self.f.parser.assert_not_awaited()
-        self.f.execute.assert_not_awaited()
+        self.assertTrue(self.q.days.allowed(self.q.case(later)))
 
     async def test_clearing_inbox_is_reversible_and_does_not_finish_the_old_day(self):
         old=self.f.add();later=self.add_later()
         self.q.update(old,state='needs_answer',question='Как оплатили?')
         self.assertEqual(self.q.archive_inbox(OWNER)[0],2)
         self.assertEqual(self.q.case(old)['state'],'archived')
-        self.assertFalse(self.q.days.allowed(self.q.case(later)))
+        self.assertFalse(self.q.days.finished(OWNER,TODAY.isoformat()))
         from clarification_menu import pending_page
         self.assertIn('Ожидают уточнения: 0',pending_page(self.q,OWNER)[0])
         self.q.restore_inbox(OWNER)
@@ -134,7 +129,7 @@ class ProcessingDayTests(unittest.IsolatedAsyncioTestCase):
             self.q.db.execute('INSERT INTO auto_question_messages VALUES(?,?,?,?,?)',(OWNER,OWNER,77,old,'r'))
             self.q.db.execute('INSERT INTO auto_daily VALUES(?,?,?,?)',(OWNER,FIRST,TODAY.isoformat(),1))
             self.q.db.execute('INSERT INTO auto_progress VALUES(?,?,?,?)',(OWNER,FIRST,TODAY.isoformat(),'x'))
-        self.assertFalse(self.q.days.allowed(self.q.case(later)))
+        self.assertTrue(self.q.days.allowed(self.q.case(later)))
         self.assertEqual(self.q.day_summary(OWNER,[TODAY.isoformat()])[0],1)
         self.assertEqual(self.q.delete_days(OWNER,[TODAY.isoformat()])[0],1)
         self.assertIsNone(self.q.case(old))

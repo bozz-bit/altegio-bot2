@@ -21,3 +21,14 @@ def debt_suffix(amount):
 
 def meaningful_prepayment(amount):
     return amount if amount is not None and amount >= COMMENT_MINIMUM else None
+
+
+# Masters send the evening report after midnight (00:36 for a 16:00 visit). Without a written
+# date such a message belongs to the previous working day, not to the day it arrived. Owner rule: until 08:00 local.
+NIGHT_REPORT_HOUR = 8
+
+
+def report_send_day(stamp, tz):
+    from datetime import datetime, timedelta
+    local = datetime.fromisoformat(stamp).astimezone(tz)
+    return (local - timedelta(hours=NIGHT_REPORT_HOUR)).date()

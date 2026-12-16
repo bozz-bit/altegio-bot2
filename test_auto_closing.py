@@ -31,6 +31,24 @@ class AutomaticClosingTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.engine.queue.days.allowed(self.engine.queue.case(old)))
         self.assertIsNone(self.engine.queue.days.current(OWNER))
 
+    async def test_case_of_branch_outside_catalog_does_not_jam_notifications(self):
+        # 14.12.2026: hand-closed cases of unconnected branches raised KeyError in notify on every tick.
+        outside=self.engine.queue.add('x',OWNER,OWNER,1188295,'Наргиза',TODAY)
+        inside=self.add()
+        self.engine.queue.update(outside,state='done',result='✅ вручную',notified=0)
+        self.engine.queue.update(inside,state='done',result='✅ Закрыт',notified=0)
+        await self.engine.notify()
+        self.assertEqual(self.bot.send_message.await_count,1)
+        self.assertIn('отчёт №%d'%inside,self.bot.send_message.await_args.args[1])
+        self.assertEqual(self.engine.queue.case(outside)['notified'],1)
+
+    async def test_touch_up_visit_is_flagged_to_the_owner(self):
+        # Owner 15.12.2026: every visit with a доделка is shown as such.
+        key=self.engine.queue.add('dod',OWNER,OWNER,FIRST,'Умида 19:40\nДоделка лица',TODAY)
+        self.engine.queue.update(key,state='done',result='✅ Закрыт',notified=0)
+        await self.engine.notify()
+        self.assertIn('🔧 Визит с доделкой.',self.bot.send_message.await_args.args[1])
+
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.path = str(Path(self.tmp.name) / 'db')

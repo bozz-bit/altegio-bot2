@@ -24,7 +24,7 @@ class WatchMenuTests(unittest.IsolatedAsyncioTestCase):
         self.inbox.bind(OWNER,-10,'Группа',FIRST)
         self.inbox.enable(OWNER,True)
         self.inbox.cursor(-10,1,OWNER,FIRST)
-        self.inbox.accept(self.inbox.groups()[0],SimpleNamespace(id=2,raw_text='Клиентка\nПо аб 1/5\nСлед визит 12.12',date=datetime(2026,11,29,21,tzinfo=timezone.utc)))
+        self.inbox.accept(self.inbox.groups()[0],SimpleNamespace(id=2,raw_text='Клиентка\nПо аб 1/5\nСлед визит 12.12',date=datetime(2026,11,30,4,tzinfo=timezone.utc)))
         self.key=self.inbox.queued(OWNER)[0][0]
         self.parse=AsyncMock()
         self.handlers=register_watch(Dispatcher(),lambda:self.store,lambda user:user.id==OWNER,

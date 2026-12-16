@@ -377,13 +377,15 @@ class ClosingTests(unittest.IsolatedAsyncioTestCase):
             await prepare_plan(self.plan(), self.alt)
         self.assertFalse(self.posts)
 
-    async def test_waiting_list_is_explicit_and_preserves_zero_status(self):
+    async def test_busy_scheduled_master_is_booked_over_slot_not_waiting_list(self):
+        # Owner 11.12: never «Лист ожидания» while a master is on the schedule.
         self.mode = "busy"
         plan = await self.prepared()
-        self.assertTrue(plan.execution_quote["next"]["waiting"])
+        self.assertFalse(plan.execution_quote["next"]["waiting"])
+        self.assertTrue(plan.execution_quote["next"]["overbook"])
         result = await execute(plan, self.alt, self.store)
         self.assertNotIn("❌", result)
-        self.assertEqual(self.posts[-1][1]["staff_id"], 99)
+        self.assertNotEqual(self.posts[-1][1]["staff_id"], 99)
         self.assertTrue(self.posts[-1][1]["save_if_busy"])
         self.assertEqual(self.created["attendance"], 0)
 

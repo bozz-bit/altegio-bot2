@@ -1,4 +1,4 @@
-"""Reported add-on services (shaving) missing from the Altegio visit are added before payment.
+"""Reported add-on services (shaving, razor) missing from the Altegio visit are added before payment.
 
 Only services from ADDONS are ever added: the master performed them during the visit
 and the report states their price. Everything else still has to match the record.
@@ -10,13 +10,21 @@ from visit_closing import digest, fail, integer, normalized
 from visit_goods import read, save_attendance
 
 # Catalog title -> how masters write it in reports.
-ADDONS = {'Бритье': re.compile(r'\bбри[тд]', re.I)}
+# Owner 14.12.2026: «Станок» (razor, 5 000) is sold in the visit like shaving (Бухара, Мухаббат/Камола 13.12).
+ADDONS = {'Бритье': re.compile(r'\bбри[тд]', re.I), 'Станок': re.compile(r'\bстанок', re.I)}
 MAX_ADDON_PRICE = 200_000
 
 
-def addon_title(name):
+RAZOR_WORD = re.compile(r'\bбритв', re.I)
+RAZOR_MAX_PRICE = 10_000
+
+
+def addon_title(name, price=None):
     text = (name or '').casefold().replace('ё', 'е')
     found = [title for title, pattern in ADDONS.items() if pattern.search(text)]
+    if found == ['Бритье'] and type(price) is int and 0 < price <= RAZOR_MAX_PRICE and RAZOR_WORD.search(text):
+        # Owner 14.12.2026: «бритва 5 000» in a report is the razor sold («Станок»), not shaving (30 000).
+        return 'Станок'
     return found[0] if len(found) == 1 else None
 
 
@@ -25,7 +33,7 @@ def split_addons(parsed):
     result = copy.deepcopy(parsed)
     addons, rest = [], []
     for service in result.get('main_services') or []:
-        title = addon_title(service.get('name'))
+        title = addon_title(service.get('name'), service.get('price'))
         if title and isinstance(service.get('price'), int) and 0 < service['price'] <= MAX_ADDON_PRICE:
             addons.append({'name': title, 'price': service['price']})
         else:

@@ -141,9 +141,10 @@ async def purchase_offer(alt, appt, spec, loyalty):
                  and not row.get("deleted") and not row.get("is_archived") and integer(row.get("cost")) == catalog_price]
         if len(goods) != 1:
             continue
+        whole = sum(integer(card["balance"]) for card in valid_cards)
         if spec["debt"] is not None:
             gap = price - cash_total - spec["debt"]
-            if not any(integer(card["balance"]) == gap for card in valid_cards):
+            if not any(integer(card["balance"]) == gap for card in valid_cards) and not (len(valid_cards) > 1 and whole == gap and not loyalty["abonements"]):
                 # The reported debt was computed from a rounded price: snap to the one certificate within rounding.
                 near = [card for card in valid_cards if abs(integer(card["balance"]) - gap) < PRICE_ROUNDING]
                 if len(near) == 1:
@@ -158,6 +159,9 @@ async def purchase_offer(alt, appt, spec, loyalty):
             gap = integer(valid_cards[0]["balance"])
             if spec.get("prepayment_left") is not None:
                 gap -= spec["prepayment_left"]
+        elif not loyalty["abonements"] and spec.get("prepayment_left") is None:
+            # Owner 16.12.2026: no membership yet, every valid certificate is this client's prepayment for it.
+            gap = whole
         else:
             continue  # Нельзя распределять чужой сертификат/общий долг между абонементами.
         debt = price - cash_total - gap
@@ -166,16 +170,22 @@ async def purchase_offer(alt, appt, spec, loyalty):
         explicit_partial = spec["certificate"] is not None or spec.get("prepayment_left") is not None
         cards = [None] if gap == 0 else [card for card in valid_cards if integer(card["balance"]) == gap or
                     (explicit_partial and integer(card["balance"]) >= gap and (card.get("type") or {}).get("is_multi") is True)]
+        if not cards and len(valid_cards) > 1 and whole == gap and not loyalty["abonements"]:
+            # Several whole prepayment certificates together: each is spent in full.
+            ordered = sorted(valid_cards, key=lambda card: card["id"])
+            offers.append((kind, goods[0], price, ordered[0], integer(ordered[0]["balance"]), debt, ordered[1:]))
         for card in cards:
-            offers.append((kind, goods[0], price, card, gap, debt))
+            offers.append((kind, goods[0], price, card, gap, debt, []))
     if len(offers) != 1:
         fail("Не найден единственный абонемент из прайса, для которого цена = сегодняшняя оплата + сертификат + долг. Уточните название/число сеансов, цену или сумму сертификата; ничего не изменено.")
-    kind, product, price, card, gap, debt = offers[0]
+    kind, product, price, card, gap, debt, extra_cards = offers[0]
+    paid_by_cards = gap + sum(integer(c["balance"]) for c in extra_cards)
     from closing_policy import opening_payment_enough,minimum_opening_payment,OPENING_FRACTION
-    opening_exception = verified_opening_exception(spec, appt, kind, price, cash_total+gap)
-    if not opening_payment_enough(price,cash_total+gap) and opening_exception is None:
-        fail(f'Оплачено {cash_total+gap}, а для открытия абонемента нужно минимум {minimum_opening_payment(price)} ({OPENING_FRACTION} цены {price}). До этого предоплата оформляется сертификатом; новый абонемент не создан.')
-    if any((row.get("type") or {}).get("id") == kind["id"] for row in loyalty["abonements"]):
+    opening_exception = verified_opening_exception(spec, appt, kind, price, cash_total+paid_by_cards)
+    if not opening_payment_enough(price,cash_total+paid_by_cards) and opening_exception is None:
+        fail(f'Оплачено {cash_total+paid_by_cards}, а для открытия абонемента нужно минимум {minimum_opening_payment(price)} ({OPENING_FRACTION} цены {price}). До этого предоплата оформляется сертификатом; новый абонемент не создан.')
+    # The old membership whose last session is used in this visit is being replaced, not duplicated.
+    if any((row.get("type") or {}).get("id") == kind["id"] and row.get("id") != spec.get("replaces") for row in loyalty["abonements"]):
         fail("У клиента уже есть такой абонемент. Повторно продавать его нельзя: уточните, нужна ли доплата за существующий.")
     detail = (await alt._request("GET", f"/chains/{integer(kind['salon_group_id'], positive=True)}/loyalty/membership_types/{kind['id']}"))["data"]
     if not isinstance(detail, dict) or any(detail.get(key) != kind.get(key) for key in ("id", "cost", "is_united_balance", "is_united_balance_unlimited", "united_balance_services_count")) or detail.get("is_archived"):
@@ -184,7 +194,8 @@ async def purchase_offer(alt, appt, spec, loyalty):
         fail("Абонемент не привязан к выбранному филиалу.")
     links = (detail.get("balance_container") or {}).get("links", [])
     services = {integer(row["service"]["id"], positive=True) for row in links if isinstance(row.get("service"), dict) and row["service"].get("is_category") is False}
-    if len(appt.services) != 1 or appt.services[0]["id"] not in services:
+    # Opened without a session today (owner 15.12.2026): the visit's own service is not paid by it.
+    if not spec.get("no_session") and (len(appt.services) != 1 or appt.services[0]["id"] not in services):
         fail("Прайс не подтверждает покрытие текущей услуги новым абонементом. Нужна проверка услуги.")
     payments = []
     for payment in spec["payments"]:
@@ -193,14 +204,18 @@ async def purchase_offer(alt, appt, spec, loyalty):
         if len(choices) != 1:
             fail("Не найдена единственная касса для оплаты покупки абонемента.")
         payments.append({"amount": payment["amount"], "method": {"slug": "account", "account_id": integer(choices[0]["id"], positive=True)}, "cash": slug == "cash"})
-    if card and not str(card.get("number") or "").strip():
+    if any(c and not str(c.get("number") or "").strip() for c in [card, *extra_cards]):
         fail("Altegio не вернул код сертификата для детализированной оплаты.")
     offer = {"type": kind["id"], "title": kind["title"], "product": integer(product.get("good_id"), positive=True),
              "price": price, "total": integer(kind.get("united_balance_services_count"), positive=True), "unit": integer(product.get("unit_id"), positive=True),
              "storage": integer(stores[0]["id"], positive=True), "debt": debt,
              "sale_date": appt.dt.strftime("%Y-%m-%d %H:%M:%S"),
-             "certificate": None if card is None else {"id": card["id"], "amount": gap, "before": integer(card["balance"])},
+             "certificate": None if card is None else {"id": card["id"], "amount": gap, "before": integer(card["balance"]),
+                                                     "goods_transaction": card.get("goods_transaction_id")},
              "payments": payments, "loyalty": loyalty_stamp(loyalty), "type_state": digest(detail)}
+    if extra_cards:
+        offer["extra_certificates"] = [{"id": c["id"], "amount": integer(c["balance"]), "before": integer(c["balance"]),
+                                        "number": str(c.get("number") or ""), "goods_transaction": c.get("goods_transaction_id")} for c in extra_cards]
     if override:
         offer['price_override'] = dict(override)
     if opening_exception is not None:
@@ -224,8 +239,8 @@ async def prepare_purchase(alt, appt, plan, *, preview):
     offer, card = await purchase_offer(alt, appt, plan.membership_purchase, loyalty)
     if plan.reported_prepayment is not None:
         from closing_policy import meaningful_prepayment
-        used=offer['certificate'] or {}
-        after_balance=sum(meaningful_prepayment(integer(c['balance'])-(used.get('amount',0) if c['id']==used.get('id') else 0)) or 0
+        spent={u['id']:u['amount'] for u in [offer['certificate'] or {}, *offer.get('extra_certificates',[])] if u}
+        after_balance=sum(meaningful_prepayment(integer(c['balance'])-spent.get(c['id'],0)) or 0
                           for c in loyalty['certificates'] if certificate_valid(c))
         if after_balance != plan.reported_prepayment:
             fail("Остаток сертификатов после покупки не совпадёт с предоплатой из отчёта.")
@@ -245,7 +260,7 @@ async def prepare_purchase(alt, appt, plan, *, preview):
         fail("Комментарий следующей записи отличается от проверенных остатков и долга.")
     prepared.summary = [f"Дата продажи абонемента: {appt.dt:%d.%m.%Y} — дата визита.",
                         f"Новый абонемент из прайса Altegio: {offer['title']}. Цена: {offer['price']:,}.".replace(",", " "),
-                        f"Сертификат в оплату покупки: {(offer['certificate'] or {}).get('amount', 0):,}.".replace(",", " "),
+                        f"Сертификат в оплату покупки: {(offer['certificate'] or {}).get('amount', 0)+sum(c['amount'] for c in offer.get('extra_certificates',[])):,}.".replace(",", " "),
                         f"Сегодня получено: {sum(p['amount'] for p in offer['payments']):,}. Долг после оплаты: {offer['debt']:,}.".replace(",", " "),
                         f"После первого сеанса: ост {offer['total'] - 1}/{offer['total']}.", *prepared.summary]
     alt._purchase = {"plan": plan, "appt": appt, "offer": offer, "card_number": str((card or {}).get("number") or ""),
@@ -362,6 +377,8 @@ async def verify_created_membership(alt, appt, ctx, *, certificate_transactions=
 
 async def pay(alt, appt, *, certificate=False, args=None):
     ctx = context(alt, appt)
+    if ctx["offer"].get("extra_certificates"):
+        fail("Покупка с несколькими сертификатами проводится только в карточке визита.")
     if not ctx["member"]:
         fail("Новый абонемент ещё не подтверждён.")
     offer = ctx["offer"]

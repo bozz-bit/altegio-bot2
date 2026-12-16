@@ -166,7 +166,9 @@ async def execute_prepared_steps(plan, alt, store, appt, prepared, *, start_numb
                 comment = args["comment_template"].replace("{balance}", balance).strip()
                 await alt.create_appointment(appt, prepared.team_member_id, prepared.service, prepared.dt, comment, "waiting")
                 if prepared.uses_waiting_list:
-                    text += " (нет подходящего свободного мастера: Лист ожидания)"
+                    text += " (нет мастера в расписании: Лист ожидания)"
+                elif prepared.overbook:
+                    text += " (свободного окна нет: записано к мастеру по расписанию поверх занятого времени)"
                 text=text.replace('{balance}',balance)
             store.event(alt.location_id, appt.id, number, step.kind, "done")
             if alt.last_result:
