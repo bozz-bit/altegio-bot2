@@ -8,3 +8,6 @@ data/
 *.log
 .pytest_cache/
 .ruff_cache/
+
+# Secrets files dropped into the folder by hand
+doc_*.env
