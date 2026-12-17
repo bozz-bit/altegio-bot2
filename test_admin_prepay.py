@@ -14,6 +14,17 @@ DAY = date(2026, 12, 17)
 
 
 class ParseTest(unittest.TestCase):
+    def test_messages_of_17_12(self):
+        cases = {
+            'Диера Назарова 20.12 10:00\n97.9821006 \nЗона L за 332.000\nПредоплата 100.000\n\n5.12 была предоплата 232.000 по номеру 93.4907071': ('998979821006', 100000),
+            'Санамхон 50.000\n992110999\nДата: 20.12': ('998992110999', 50000),
+            'Лола\n+998 93 636-91-33\n\n20.12 12:00\n\nАкция 250тыс\nПредоплата 350р (45тыс)': ('998936369133', 45000),
+        }
+        for text, (phone, amount) in cases.items():
+            facts = parse_message(text)
+            self.assertEqual((facts['kind'], facts['phone'], facts['amount']), ('payment', phone, amount), text)
+        self.assertEqual(parse_message('Лола\n+998 93 636-91-33\nПредоплата 350р')['kind'], 'unclear')
+
     def check(self, text, kind, phone=None, amount=None):
         r = parse_message(text)
         self.assertEqual((r['kind'], r['phone'], r['amount']), (kind, phone, amount), (text, r))

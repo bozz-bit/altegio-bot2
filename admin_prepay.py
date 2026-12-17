@@ -46,6 +46,8 @@ KEYWORD = re.compile(r'предоплат\w*|пред(?![а-я])|залог\w*|�
 SHORT_KEYS = re.compile(r'^(?:предоплат|пред|залог|по)', re.I)
 SKIP_LINE = re.compile(r'^\s*(?:остаток|акц|ранее|стоимост|к\s*оплате|след|цена)|оплатит|к\s*оплате|стоимост|ранее|была\s+пред|без\s+пред', re.I)
 REFUND = re.compile(r'возврат|верн(?:ул|ут)', re.I)
+RUBLES = re.compile(r'^\s*(?:р|руб\w*|rub)(?![а-яa-z])', re.I)
+PAREN_SUM = re.compile(r'\(\s*(\d{1,3}(?:[ .,]\d{3})+|\d+)\s*(тысяч\w*|тыс\.?|т(?![а-я])|к(?![а-я])|k(?![a-z]))?\s*(?:сум)?\s*\)', re.I)
 
 
 def phones(text):
@@ -80,7 +82,8 @@ def parse_message(text):
     """{'kind': 'payment'|'refund'|'unclear', 'phone', 'amount', 'name', 'reason'} from an admin message."""
     body = clean(text)
     result = {'kind': 'unclear', 'phone': None, 'amount': None, 'name': client_name(body), 'reason': ''}
-    found = phones(body)
+    # Owner 18.12.2026 (Диера): a phone on a «была предоплата … по номеру …» line is history, not the client.
+    found = phones('\n'.join(line for line in body.splitlines() if not SKIP_LINE.search(line))) or phones(body)
     stripped = PHONE.sub(' ', body)
     if REFUND.search(body):
         result.update(kind='refund', reason='возврат', phone=found[0] if len(found) == 1 else None)
@@ -105,6 +108,14 @@ def parse_message(text):
         short_ok = bool(SHORT_KEYS.match(key.group(0)))
         value = None
         for m in NUMBER.finditer(line, key.end()):
+            if not m.group(2) and RUBLES.match(line[m.end():]):
+                # «Предоплата 350р (45тыс)» (Лола 17.12): rubles; the sum in sums is in brackets.
+                paren = PAREN_SUM.search(line, m.end())
+                value = _value(paren.group(1), paren.group(2), False) if paren else None
+                if value is None:
+                    result['reason'] = 'сумма в рублях, в сумах не указана'
+                    return result
+                break
             if line[m.start() - 1:m.start()] == '(' or line[m.end(1):m.end(1) + 1] == '(':
                 continue  # «6(5)», «( 428 )»: a package or a price note, not the paid sum
             if not m.group(2) and not re.search(r'[ .,]', m.group(1)) and int(m.group(1)) < 10:
@@ -130,6 +141,11 @@ def parse_message(text):
         alone = [NUMBER.fullmatch(re.sub(r'\s*(?:сум|so.?m|uzs)\.?$', '', line.strip(), flags=re.I)) for line in stripped.splitlines()]
         alone = [_value(m.group(1), m.group(2), False) for m in alone if m and (m.group(2) or re.search(r'[ .,]', m.group(1)))]
         amounts = [a for a in alone if a]
+    if not amounts:
+        # «Санамхон 50.000» (Наманган 17.12): a name and the sum alone on one line.
+        named = [re.fullmatch(r'[А-Яа-яA-Za-zЎўҚқҒғҲҳʻʼ\' ]{2,}\s(\d{1,3}(?:[ .,]\d{3})+)(?:\s*(?:сум|so.?m|uzs)\.?)?', line.strip(), re.I)
+                 for line in stripped.splitlines() if not SKIP_LINE.search(line)]
+        amounts = [v for v in (_value(m.group(1), None, False) for m in named if m) if v and v >= 10_000]
     distinct = sorted(set(amounts))
     if not distinct:
         result['reason'] = 'сумма не указана в тексте (только на чеке)'
