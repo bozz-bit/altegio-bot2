@@ -241,6 +241,25 @@ async def find_client(alt, phone):
     return rows
 
 
+async def near_client(alt, phone, name, day):
+    """Owner 18.12.2026 (Нилюфар, Бухара 2): the admin mistyped one digit. The one client booked in the
+    branch from 3 days before to 30 days after the payment whose phone differs in exactly one digit and
+    whose name starts like the name in the message; None otherwise."""
+    first = (name or '').split()[0].lower() if name else ''
+    if len(first) < 3:
+        return None
+    records = (await alt._request('GET', f'/records/{alt.location_id}', params={
+        'start_date': (day - timedelta(days=3)).isoformat(), 'end_date': (day + timedelta(days=30)).isoformat(), 'count': 1000}))['data']
+    found = {}
+    for record in records:
+        client = record.get('client') or {}
+        other = re.sub(r'\D', '', str(client.get('phone') or ''))
+        if client.get('id') and len(other) == len(phone) and sum(a != b for a, b in zip(other, phone)) == 1 \
+                and (client.get('name') or '').lower().replace('ё', 'е').startswith(first[:4]):
+            found[client['id']] = {'id': client['id'], 'name': client.get('name'), 'phone': other}
+    return next(iter(found.values())) if len(found) == 1 else None
+
+
 async def seller(alt):
     found = [k for k, name in (await alt.team_members()).items() if name.strip() == SELLER]
     if len(found) != 1:
@@ -439,6 +458,9 @@ async def process_day(client, db, day, tz, *, alt_factory=None, groups=None):
         client_id = None
         try:
             clients = await find_client(alt, phone)
+            if not clients and (near := await near_client(alt, phone, rows[0]['name'], day)):
+                clients = [near]
+                label += f" (в чате опечатка в номере, в Altegio {near['phone'][3:]})"
             if len(clients) != 1:
                 raise AltegioError('клиент с этим телефоном не найден в филиале' if not clients else 'по телефону найдено несколько клиентов')
             client_id = clients[0]['id']

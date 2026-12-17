@@ -99,6 +99,7 @@ class DayTest(unittest.TestCase):
             mock.patch.object(admin_prepay, 'membership_sales', self.members),
             mock.patch.object(admin_prepay, 'quick_sale', self.sell),
             mock.patch.object(admin_prepay, 'ocr_receipt', self.no_receipt),
+            mock.patch.object(admin_prepay, 'near_client', self.no_near),
         ]
         for p in self.patches:
             p.start()
@@ -110,6 +111,9 @@ class DayTest(unittest.TestCase):
 
     async def no_receipt(self, client, message):
         return ''
+
+    async def no_near(self, alt, phone, name, day):
+        return None
 
     async def find_client(self, alt, phone):
         return self.clients.get(phone, [])
@@ -152,6 +156,25 @@ class DayTest(unittest.TestCase):
             lines = self.run_day([(1, at(9), 'Нилюфар 93 423 06 96\nАкц бикини', True)])
         self.assertEqual(self.sales, [])
         self.assertIn('ни в тексте, ни на чеке', '\n'.join(lines))
+
+    def test_one_digit_typo_matches_the_booked_client(self):
+        async def near(alt, phone, name, day):
+            return {'id': 9, 'name': 'Нилюфар', 'phone': '998507925957'} if phone == '998507025957' and name == 'Нилюфар' else None
+        with mock.patch.object(admin_prepay, 'near_client', near):
+            lines = self.run_day([(1, at(12, 26), 'Нилюфар 507025957\nПред 50.000', True)])
+        self.assertEqual([s[:2] for s in self.sales], [(9, 50000)])
+        self.assertIn('опечатка в номере', '\n'.join(lines))
+
+    def test_near_client_needs_one_digit_and_same_name(self):
+        class Alt:
+            location_id = LOC
+            async def _request(self, method, path, params=None):
+                return {'data': [{'client': {'id': 9, 'name': 'Нилюфар', 'phone': '+998507925957'}},
+                                 {'client': {'id': 10, 'name': 'Зарина', 'phone': '998507025958'}},
+                                 {'client': {'id': 11, 'name': 'Нилюфар Б', 'phone': '998507111957'}}]}
+        real = self.patches[-1].temp_original  # setUp replaces near_client for the other tests
+        self.assertEqual(asyncio.run(real(Alt(), '998507025957', 'Нилюфар', DAY))['id'], 9)
+        self.assertIsNone(asyncio.run(real(Alt(), '998507025957', 'Мадина', DAY)))
 
     def test_text_message_with_phone_and_sum_is_a_payment(self):
         self.run_day([(1, at(11), 'Санамхон 50.000\n934230696\nДата: 20.12', False)])
