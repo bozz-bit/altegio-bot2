@@ -242,6 +242,17 @@ async def night_pass(client, store, inbox, bot, allowed, last_night, *, interval
         raise
     except Exception as exc:
         logging.warning('Night no-show paused: %s', type(exc).__name__)
+    try:
+        # Owner 17.12.2026: admin prepayments from the «Предоплаты» groups → quick sales on «Мика».
+        from admin_prepay import run_pass
+        async def notify_all(text):
+            for owner in owners:
+                await bot.send_message(owner, text[:4000])
+        await run_pass(client, store.db, ZoneInfo(os.getenv('BUSINESS_TIMEZONE', 'Asia/Qyzylorda')), notify_all)
+    except errors.FloodWaitError:
+        raise
+    except Exception as exc:
+        logging.warning('Admin prepayments paused: %s', type(exc).__name__)
     return time.time()
 
 

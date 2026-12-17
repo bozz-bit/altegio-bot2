@@ -13,7 +13,10 @@ script refuses cells that hold formulas. Rules (owner, 14–15.12.2026):
   certificate bought that day and spent on the membership is membership money; for repeat clients only those not paid by an older
   prepayment certificate are counted, but today's money for any membership is revenue
   «с абонементов»;
-- rebooked = the client has a later appointment in this branch.
+- rebooked = the client has a later appointment in this branch;
+- «Админы» (owner 17.12.2026) = money paid that day in certificate-only sales sold on «Мика»
+  (admin prepayments entered from the «Предоплаты» groups). Once that column is written, this
+  money is no longer added to a master's new-client revenue.
 """
 import asyncio
 import json
@@ -29,6 +32,7 @@ PREPAYMENT_COUNTED = 200_000
 REPEAT_OFFSET = 10  # repeat-client block starts 10 columns after the new-client block
 DAILY_TIME = (23, 30)  # owner 15.12.2026: fill at 23:30 local time
 RECHECK_DAYS = 2  # earlier days re-read from Altegio: visits closed late change them
+ADMIN_SELLER = 'Мика'  # admin prepayments are sold on her (admin_prepay.py)
 
 
 def load_map(path=MAP_PATH):
@@ -107,7 +111,23 @@ async def day_goods_sales(alt, loc, day):
     raise RuntimeError('Продажи товаров за день загружены не полностью.')
 
 
-async def client_rows(alt, loc, day):
+def admin_sale(good):
+    return ((good.get('master') or {}).get('title') or '').strip() == ADMIN_SELLER
+
+
+async def admin_money(alt, goods):
+    """Money paid in the day's certificate-only sales sold on «Мика» (admin prepayments)."""
+    total = 0
+    for document in sorted({g['document_id'] for g in goods if admin_sale(g) and g.get('loyalty_certificate_id') and g.get('document_id')}):
+        sale = await _retry(lambda: alt._sale(document))
+        state = sale['state']
+        if any(i.get('good_id') is None or kind(i.get('title')) != 'cert' for i in state['items']):
+            continue
+        total += sum(p['amount'] for p in state['payment_transactions'])
+    return round(total)
+
+
+async def client_rows(alt, loc, day, *, admins_written=False):
     """One row per arrived client of the day: master, new/repeat and the money facts."""
     from loyalty_data import client_loyalty
     goods = await day_goods_sales(alt, loc, day)
@@ -195,7 +215,7 @@ async def client_rows(alt, loc, day):
         rows.append({'client': cid, 'name': rs[0]['client'].get('name'), 'time': (rs[0].get('datetime') or '')[11:16],
                      'staff': staff.get('id'), 'staff_name': staff.get('name'), 'new': new, 'money': round(money),
                      'prep': prep, 'ab_n': ab_n, 'ab_money': round(ab_money), 'ab_cert': ab_cert, 'rebooked': rebooked})
-    rows += await prepayment_only_rows(alt, loc, day, goods, set(by_client))
+    rows += await prepayment_only_rows(alt, loc, day, [g for g in goods if not (admins_written and admin_sale(g))], set(by_client))
     return rows
 
 
@@ -265,7 +285,29 @@ def entries_for(sheet_map, location, day, rows):
     return entries, unmapped
 
 
-async def collect(day, sheet_map=None):
+def admin_targets(sheet_map, location):
+    return [(book['id'], sheet['name']) for book in sheet_map['spreadsheets'] for sheet in book['sheets'] if sheet['location'] == location]
+
+
+async def admin_entries(day, sheet_map=None):
+    """One «Админы» cell per branch sheet; errors per branch."""
+    from altegio import Altegio
+    sheet_map = sheet_map or load_map()
+    entries, errors = [], []
+    for loc in sorted({s['location'] for book in sheet_map['spreadsheets'] for s in book['sheets']}):
+        try:
+            alt = Altegio(location_id=loc)
+            value = await admin_money(alt, await day_goods_sales(alt, loc, day))
+        except Exception as exc:
+            errors.append(f'{branch_name(loc, sheet_map)}: {str(exc)[:120]}')
+            continue
+        for spreadsheet, sheet in admin_targets(sheet_map, loc):
+            entries.append({'kind': 'admins', 'spreadsheet': spreadsheet, 'sheet': sheet, 'date': day.strftime('%d.%m.%Y'),
+                            'value': value, 'location': loc})
+    return entries, errors
+
+
+async def collect(day, sheet_map=None, admins_written=frozenset()):
     from altegio import Altegio
     sheet_map = sheet_map or load_map()
     locations = sorted({s['location'] for book in sheet_map['spreadsheets'] for s in book['sheets']})
@@ -274,7 +316,7 @@ async def collect(day, sheet_map=None):
     for loc in locations:
         try:
             alt = Altegio(location_id=loc)
-            rows = await client_rows(alt, loc, day)
+            rows = await client_rows(alt, loc, day, admins_written=loc in admins_written)
         except Exception as exc:
             errors.append(f'{branch_name(loc, sheet_map)}: {str(exc)[:120]}')
             continue
@@ -336,10 +378,32 @@ def branch_name(location, sheet_map=None):
 async def fill_day(day, *, recheck=False):
     """Count one day from Altegio and write it; returns a short Russian report for the owner.
     On a recheck only blocks whose numbers changed in Altegio are reported."""
-    entries, unmapped, errors = await collect(day)
-    unclosed = getattr(collect, 'unclosed', {})
     lines = [f"{'Сверка' if recheck else 'Таблицы контролера'} за {day:%d.%m.%Y}:"]
     changed = 0
+    admins, admin_errors = await admin_entries(day)
+    written_admins = set()
+    if admins:
+        results = await send(admins)
+        refused = {}
+        for entry, result in zip(admins, results):
+            if result.get('ok'):
+                written_admins.add(entry['location'])
+                before = _number((result.get('before') or [''])[0]) or 0
+                if entry['value'] and before != entry['value'] and (recheck or before):
+                    changed += 1
+                    lines.append(f"✏️ {entry['sheet']}, Админы: было {before}, стало {entry['value']}")
+            else:
+                refused.setdefault(result.get('error'), []).append(entry['sheet'])
+        for error, sheets in refused.items():
+            if len(sheets) == len(admins):
+                lines.append(f'⚠️ Графа «Админы» не записана ({error}): обновите скрипт таблиц sheets/Code.gs. '
+                             'Пока деньги админов остаются в выручке мастеров.')
+            else:
+                lines.append(f"⚠️ «Админы» не записаны ({error}): {', '.join(sheets)}")
+    for item in admin_errors:
+        lines.append(f'⚠️ «Админы»: Altegio не ответил по филиалу {item}')
+    entries, unmapped, errors = await collect(day, admins_written=frozenset(written_admins))
+    unclosed = getattr(collect, 'unclosed', {})
     if entries:
         results = await send(entries)
         written = sum(1 for r in results if r.get('ok'))
