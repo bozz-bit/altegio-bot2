@@ -21,6 +21,7 @@ class ParseTest(unittest.TestCase):
         self.assertIsNone(receipt_amount('Списано 350 ₽ Зачислено получателю 45 426,83 UZS'))
         self.assertIsNone(receipt_amount("100 000 so'm и 200 000 so'm"))
         self.assertEqual(receipt_amount('Перевод выполнен 17 дек 19:22 50 000 cyM Комиссия:990 cyM click'), 50000)
+        self.assertEqual(receipt_amount('paynet Otkeriwler komissiyasiz Ayina 3 000 000 sum Operatsiya atqarildi 100 000 swm 17.Jeddi'), 100000)
         self.assertEqual(receipt_amount("ötkazildi 50 000 UZS **Komissiya:** 250 so'm **Hisobdan yeçildi:** 50 250 so'm"), 50000)
 
     def test_messages_of_17_12(self):

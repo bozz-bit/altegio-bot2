@@ -221,9 +221,9 @@ def parse_message(text):
 # ---------------------------------------------------------------- receipt photo → sum
 
 OCR_MODEL = 'alem/deepseek-ocr'  # owner 18.12.2026: a sum only on the receipt is read from the photo (free alem OCR)
-RECEIPT_SUM = re.compile(r'(\d{1,3}(?:[ .,\u00a0]\d{3})+|\d{4,})(?:[.,]\d{2})?\s*(?:so.?m|сум|sum|uzs|cym|сyм|cум)(?![a-zа-я])', re.I)  # «cyM»: Click's «сум» read as Latin
+RECEIPT_SUM = re.compile(r'(\d{1,3}(?:[ .,\u00a0]\d{3})+|\d{4,})(?:[.,]\d{2})?\s*(?:so.?m|сум|sum|swm|uzs|cym|сyм|cум)(?![a-zа-я])', re.I)  # «cyM»: Click's «сум» read as Latin
 RECEIPT_NOT_PAID = re.compile(r'komissiya|комисси|commission|jami|итого|всего|balans|баланс|остаток|qoldiq|keshbek|кешбэк|cashback'
-                              r'|ye.?childi|yechildi|списано|hisobdan', re.I)  # sum with commission taken from the card
+                              r'|ye.?childi|yechildi|списано|hisobdan|ayina|лимит|limit', re.I)  # sum with commission taken from the card
 RECEIPT_MAIN = re.compile(r'summa|сумма|amount|зачислено|o.?tkazma|перевод', re.I)
 
 
