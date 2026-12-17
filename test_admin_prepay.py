@@ -209,6 +209,24 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(calls, [DAY, DAY])
         self.assertEqual(len(notes), 2)
 
+    def test_hearts_on_entered_and_existing_once(self):
+        db = sqlite3.connect(':memory:')
+        admin_prepay.ensure_tables(db)
+        for sale, state in ((1, 'done'), (2, 'already'), (3, 'owner'), (4, 'unknown')):
+            db.execute('INSERT INTO admin_prepay_sales(id,state) VALUES (?,?)', (sale, state))
+            db.execute('INSERT INTO admin_prepay_messages(group_id,message_id,state,at) VALUES (?,?,?,?)', (-5, sale, f'sale:{sale}', sale))
+        db.execute("INSERT INTO admin_prepay_messages(group_id,message_id,state,at) VALUES (-5,9,'owner',9)")
+        sent = []
+
+        async def client(request):
+            sent.append(request.msg_id)
+
+        async def nap(_):
+            pass
+        asyncio.run(admin_prepay.heart_entered(client, db, sleep=nap))
+        asyncio.run(admin_prepay.heart_entered(client, db, sleep=nap))
+        self.assertEqual(sent, [1, 2])
+
 
 class FakeAlt:
     """Altegio as the «Продать» sale sees it."""

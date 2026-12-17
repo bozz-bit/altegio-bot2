@@ -12,6 +12,7 @@ the client is found by phone only, and a client-day that already has a certifica
 (made by Мика or anyone else) is never entered again. A write whose result is unknown is never
 repeated automatically.
 """
+import asyncio
 import json
 import logging
 import re
@@ -162,6 +163,8 @@ def ensure_tables(db):
         db.execute('''CREATE TABLE IF NOT EXISTS admin_prepay_sales(id INTEGER PRIMARY KEY, location INTEGER, day TEXT, phone TEXT,
             client INTEGER, amount INTEGER, state TEXT, document INTEGER, detail TEXT, at REAL)''')
         db.execute('CREATE TABLE IF NOT EXISTS admin_prepay_runs(day TEXT, stage TEXT, at REAL, PRIMARY KEY(day,stage))')
+        db.execute('''CREATE TABLE IF NOT EXISTS admin_prepay_hearts(group_id INTEGER, message_id INTEGER, state TEXT, at REAL,
+            PRIMARY KEY(group_id,message_id))''')
 
 
 # ---------------------------------------------------------------- Altegio
@@ -444,3 +447,32 @@ async def run_pass(client, db, tz, notify, *, now=None, alt_factory=None, groups
                 await notify(f'💳 Предоплаты админов за {day:%d.%m.%Y}\n' + '\n'.join(lines))
             except Exception:
                 logging.warning('Admin prepayment summary not delivered')
+    await heart_entered(client, db)
+
+
+async def heart_entered(client, db, *, sleep=asyncio.sleep, limit=3):
+    """Owner 18.12.2026: a heart on every prepayment message that is in Altegio (entered by the bot
+    or already there). A few per pass, like report hearts; FloodWait goes to the reader's backoff."""
+    from telethon import functions, types, errors
+    from night_close import HEART, HEART_PAUSE
+    ensure_tables(db)
+    rows = db.execute('''SELECT m.group_id, m.message_id FROM admin_prepay_messages m
+        JOIN admin_prepay_sales s ON m.state = 'sale:' || s.id
+        WHERE s.state IN ('done','already') AND NOT EXISTS(SELECT 1 FROM admin_prepay_hearts h
+            WHERE h.group_id=m.group_id AND h.message_id=m.message_id)
+        ORDER BY m.at LIMIT ?''', (limit,)).fetchall()
+    sent = 0
+    for group_id, message_id in rows:
+        try:
+            await client(functions.messages.SendReactionRequest(
+                peer=group_id, msg_id=message_id, reaction=[types.ReactionEmoji(emoticon=HEART)]))
+            state = 'sent'
+            sent += 1
+        except errors.FloodWaitError:
+            raise
+        except Exception as exc:  # deleted message, reactions off: never retry this one
+            state = 'failed:' + type(exc).__name__
+        with db:
+            db.execute('INSERT OR REPLACE INTO admin_prepay_hearts VALUES (?,?,?,?)', (group_id, message_id, state, time.time()))
+        await sleep(HEART_PAUSE)
+    return sent
