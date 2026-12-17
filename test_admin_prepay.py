@@ -20,6 +20,8 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(receipt_amount("10:00 alif 50 000 so'm ARTEM"), 50000)
         self.assertIsNone(receipt_amount('Списано 350 ₽ Зачислено получателю 45 426,83 UZS'))
         self.assertIsNone(receipt_amount("100 000 so'm и 200 000 so'm"))
+        self.assertEqual(receipt_amount('Перевод выполнен 17 дек 19:22 50 000 cyM Комиссия:990 cyM click'), 50000)
+        self.assertEqual(receipt_amount("ötkazildi 50 000 UZS **Komissiya:** 250 so'm **Hisobdan yeçildi:** 50 250 so'm"), 50000)
 
     def test_messages_of_17_12(self):
         cases = {
@@ -175,6 +177,26 @@ class DayTest(unittest.TestCase):
         real = self.patches[-1].temp_original  # setUp replaces near_client for the other tests
         self.assertEqual(asyncio.run(real(Alt(), '998507025957', 'Нилюфар', DAY))['id'], 9)
         self.assertIsNone(asyncio.run(real(Alt(), '998507025957', 'Мадина', DAY)))
+
+    def test_shared_group_branch_by_client_and_start_day(self):
+        homes = {1095098: {'998934230696': [{'id': 7}]}, 1344725: {'998901112233': [{'id': 8}]}}
+
+        async def find(alt, phone):
+            return homes.get(alt.location_id, {}).get(phone, [])
+        spec = {GROUP: {'title': 'Ташкент (общая группа)', 'from': '2026-12-17', 'locations': [1095098, 1344725]}}
+        msgs = [(1, at(10), 'Залина 93 423 06 96 Фуркат 50к', True), (2, at(11), 'Ая 90 111 22 33 пред 50к', True),
+                (3, at(12), 'Гуля 97 000 00 00 пред 50к', True)]
+        with mock.patch.object(admin_prepay, 'find_client', find), mock.patch('sheet_report.branch_name', lambda loc: f'ф{loc % 10}'):
+            lines = asyncio.run(process_day(FakeClient({GROUP: msgs}), self.db, DAY, TZ,
+                                            alt_factory=lambda location_id: SimpleNamespace(location_id=location_id), groups=spec))
+            later = dict(spec); later[GROUP] = dict(spec[GROUP], **{'from': '2026-12-18'})
+            self.assertEqual(asyncio.run(process_day(FakeClient({GROUP: [(9, at(13), 'Нина 93 423 06 96 пред 50к', True)]}), self.db, DAY, TZ,
+                                                     alt_factory=lambda location_id: SimpleNamespace(location_id=location_id), groups=later)), [])
+        self.assertEqual(sorted(s[:2] for s in self.sales), [(7, 50000), (8, 50000)])
+        text = '\n'.join(lines)
+        self.assertIn('Ташкент (общая группа)', text)
+        self.assertIn('ни в одном филиале группы', text)
+        self.assertNotIn('1095098', text)
 
     def test_text_message_with_phone_and_sum_is_a_payment(self):
         self.run_day([(1, at(11), 'Санамхон 50.000\n934230696\nДата: 20.12', False)])

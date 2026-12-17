@@ -29,8 +29,59 @@ START = date.fromisoformat(PARAMETERS.get('admin_prepay_from', '2099-01-01'))
 
 
 def load_groups(path=MAP_PATH):
+    """group → branch id, or for a group shared by several branches {'title', 'locations', 'from'}."""
     data = json.loads(Path(path).read_text(encoding='utf-8'))
-    return {int(k): int(v) for k, v in data['groups'].items()}
+    return {int(k): (int(v) if isinstance(v, (int, str)) else v) for k, v in data['groups'].items()}
+
+
+def group_spec(value):
+    """(branches, first day read or None, title for the owner when the branch is not known)."""
+    if isinstance(value, dict):
+        start = date.fromisoformat(value['from']) if value.get('from') else None
+        return [int(x) for x in value['locations']], start, value.get('title') or 'общая группа'
+    return [int(value)], None, None
+
+
+def place(location, title=None):
+    if location:
+        from sheet_report import branch_name
+        return branch_name(location)
+    return title or 'филиал не определён'
+
+
+async def resolve_location(alt_factory, locations, phone, name, day):
+    """Owner 18.12.2026: Ташкент/Самарканд groups serve several branches. The branch is the one where
+    this phone is a client; among several, the one with the client's booking near the payment day;
+    else one-digit typo match. Returns (branch, client or None, note) or (None, None, reason)."""
+    found = {}
+    for loc in locations:
+        rows = await find_client(alt_factory(location_id=loc), phone)
+        if len(rows) == 1:
+            found[loc] = rows[0]
+    if len(found) > 1:
+        booked = {}
+        for loc, row in found.items():
+            alt = alt_factory(location_id=loc)
+            records = (await alt._request('GET', f'/records/{loc}', params={
+                'client_id': row['id'], 'start_date': (day - timedelta(days=3)).isoformat(),
+                'end_date': (day + timedelta(days=30)).isoformat(), 'count': 50}))['data']
+            if any((r.get('client') or {}).get('id') == row['id'] and not r.get('deleted') for r in records):
+                booked[loc] = row
+        found = booked if len(booked) == 1 else found
+    if len(found) == 1:
+        loc, row = next(iter(found.items()))
+        return loc, row, ''
+    if found:
+        return None, None, 'клиент есть в нескольких филиалах группы, записи рядом с датой нет — филиал не понять'
+    near = {}
+    for loc in locations:
+        row = await near_client(alt_factory(location_id=loc), phone, name, day)
+        if row:
+            near[loc] = row
+    if len(near) == 1:
+        loc, row = next(iter(near.items()))
+        return loc, row, f" (в чате опечатка в номере, в Altegio {row['phone'][3:]})"
+    return None, None, 'клиент с этим телефоном не найден ни в одном филиале группы'
 
 
 # ---------------------------------------------------------------- message text → facts
@@ -146,6 +197,12 @@ def parse_message(text):
         named = [re.fullmatch(r'[А-Яа-яA-Za-zЎўҚқҒғҲҳʻʼ\' ]{2,}\s(\d{1,3}(?:[ .,]\d{3})+)(?:\s*(?:сум|so.?m|uzs)\.?)?', line.strip(), re.I)
                  for line in stripped.splitlines() if not SKIP_LINE.search(line)]
         amounts = [v for v in (_value(m.group(1), None, False) for m in named if m) if v and v >= 10_000]
+    if not amounts:
+        # «Севара 50к Фуркат 16.12» (Ташкент): owner 18.12.2026 — every message with a phone is a payment;
+        # a sum written with к/тыс anywhere outside history lines.
+        amounts = [v for line in stripped.splitlines() if not SKIP_LINE.search(line)
+                   for m in NUMBER.finditer(line) if m.group(2) and not m.group(2).lower().startswith('млн')
+                   for v in [_value(m.group(1), m.group(2), False)] if v]
     distinct = sorted(set(amounts))
     if not distinct:
         result['reason'] = 'сумма не указана в тексте (только на чеке)'
@@ -164,8 +221,9 @@ def parse_message(text):
 # ---------------------------------------------------------------- receipt photo → sum
 
 OCR_MODEL = 'alem/deepseek-ocr'  # owner 18.12.2026: a sum only on the receipt is read from the photo (free alem OCR)
-RECEIPT_SUM = re.compile(r'(\d{1,3}(?:[ .,\u00a0]\d{3})+|\d{4,})(?:[.,]\d{2})?\s*(?:so.?m|сум|sum|uzs)(?![a-zа-я])', re.I)
-RECEIPT_NOT_PAID = re.compile(r'komissiya|комисси|commission|jami|итого|всего|balans|баланс|остаток|qoldiq|keshbek|кешбэк|cashback', re.I)
+RECEIPT_SUM = re.compile(r'(\d{1,3}(?:[ .,\u00a0]\d{3})+|\d{4,})(?:[.,]\d{2})?\s*(?:so.?m|сум|sum|uzs|cym|сyм|cум)(?![a-zа-я])', re.I)  # «cyM»: Click's «сум» read as Latin
+RECEIPT_NOT_PAID = re.compile(r'komissiya|комисси|commission|jami|итого|всего|balans|баланс|остаток|qoldiq|keshbek|кешбэк|cashback'
+                              r'|ye.?childi|yechildi|списано|hisobdan', re.I)  # sum with commission taken from the card
 RECEIPT_MAIN = re.compile(r'summa|сумма|amount|зачислено|o.?tkazma|перевод', re.I)
 
 
@@ -200,11 +258,15 @@ async def ocr_receipt(client, message):
         return ''
     data = await client.download_media(message, file=bytes)
     base = os.getenv('TS_BASE_URL', '').strip() or 'https://ts.ree.kz/api/ai/v1'
-    async with httpx.AsyncClient(timeout=120) as http:
-        response = await http.post(base + '/chat/completions', headers={'Authorization': 'Bearer ' + key}, json={
-            'model': OCR_MODEL, 'max_tokens': 800, 'temperature': 0,
+    body = {'model': OCR_MODEL, 'max_tokens': 800, 'temperature': 0,
             'messages': [{'role': 'user', 'content': [{'type': 'text', 'text': 'OCR this image.'}, {'type': 'image_url',
-                         'image_url': {'url': 'data:image/jpeg;base64,' + base64.b64encode(data).decode()}}]}]})
+                         'image_url': {'url': 'data:image/jpeg;base64,' + base64.b64encode(data).decode()}}]}]}
+    async with httpx.AsyncClient(timeout=120) as http:
+        for pause in (0, 10, 30, 60):  # the gateway answers 429 when receipts come in a burst
+            await asyncio.sleep(pause)
+            response = await http.post(base + '/chat/completions', headers={'Authorization': 'Bearer ' + key}, json=body)
+            if response.status_code != 429:
+                break
     if response.status_code != 200:
         logging.warning('Receipt OCR failed: HTTP %s', response.status_code)
         return ''
@@ -405,13 +467,16 @@ def link(group_id, message_id):
 async def process_day(client, db, day, tz, *, alt_factory=None, groups=None):
     """Enter every new admin payment of `day`; returns report lines per branch (empty if nothing new)."""
     from altegio import AltegioError
-    from locations import short_title, LOCATIONS
     if alt_factory is None:
         from altegio import Altegio as alt_factory
     ensure_tables(db)
     groups = groups or load_groups()
     by_client, other = {}, []
-    for group_id, location in groups.items():
+    resolved = {}  # (location, phone) → client found while choosing the branch
+    for group_id, spec in groups.items():
+        locations, start, group_title = group_spec(spec)
+        if start and day < start:
+            continue  # owner 18.12.2026: Ташкент and Самарканд groups only from that day
         for message in await day_messages(client, group_id, day, tz):
             if db.execute('SELECT 1 FROM admin_prepay_messages WHERE group_id=? AND message_id=?', (group_id, message.id)).fetchone():
                 continue
@@ -428,9 +493,19 @@ async def process_day(client, db, day, tz, *, alt_factory=None, groups=None):
                     facts.update(kind='payment', amount=amount, reason='', receipt=True)
                 else:
                     facts['reason'] = 'сумму не удалось прочитать ни в тексте, ни на чеке'
+            location = locations[0] if len(locations) == 1 else None
+            if facts['kind'] == 'payment' and location is None:
+                try:
+                    location, found, note = await resolve_location(alt_factory, locations, facts['phone'], facts['name'], day)
+                except Exception as exc:
+                    location, found, note = None, None, f'Altegio не ответил ({type(exc).__name__})'
+                if location:
+                    resolved[(location, facts['phone'])] = (found, note)
+                else:
+                    facts.update(kind='unclear', reason=note)
             local = message.date.astimezone(tz)
             row = {'group': group_id, 'message': message.id, 'location': location, 'at': local.replace(tzinfo=None),
-                   'text': clean(message.raw_text), **facts}
+                   'text': clean(message.raw_text), 'group_title': group_title, **facts}
             if facts['kind'] == 'payment':
                 by_client.setdefault((location, facts['phone']), []).append(row)
             else:
@@ -442,7 +517,7 @@ async def process_day(client, db, day, tz, *, alt_factory=None, groups=None):
     done, already, failed = [], [], []
     for (location, phone), rows in sorted(by_client.items()):
         amount = sum(r['amount'] for r in rows)
-        title = short_title(location) if location in LOCATIONS else str(location)
+        title = place(location)
         label = f"{title}: {rows[0]['name'] or 'клиент'} {phone[3:]} — {amount:,}".replace(',', ' ')
         if any(r.get('receipt') for r in rows):
             label += ' (сумма с чека)'
@@ -457,7 +532,11 @@ async def process_day(client, db, day, tz, *, alt_factory=None, groups=None):
                            [(r['group'], r['message'], location, day.isoformat(), 'payment', phone, r['amount'], f'sale:{sale_id}', '', time.time()) for r in rows])
         client_id = None
         try:
-            clients = await find_client(alt, phone)
+            if (location, phone) in resolved:
+                found, note = resolved[(location, phone)]
+                clients, label = [found], label + note
+            else:
+                clients = await find_client(alt, phone)
             if not clients and (near := await near_client(alt, phone, rows[0]['name'], day)):
                 clients = [near]
                 label += f" (в чате опечатка в номере, в Altegio {near['phone'][3:]})"
@@ -512,7 +591,7 @@ async def process_day(client, db, day, tz, *, alt_factory=None, groups=None):
     refunds = [r for r in other if r['kind'] == 'refund']
     unclear = [r for r in other if r['kind'] != 'refund']
     def describe(r):
-        title = short_title(r['location']) if r['location'] in LOCATIONS else str(r['location'])
+        title = place(r['location'], r.get('group_title'))
         first = ' '.join(r['text'].split())[:90]
         return f"• {title}, {r['at']:%H:%M}: «{first}» {link(r['group'], r['message'])}".rstrip()
     if refunds:
