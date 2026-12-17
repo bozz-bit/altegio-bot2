@@ -14,6 +14,13 @@ DAY = date(2026, 12, 17)
 
 
 class ParseTest(unittest.TestCase):
+    def test_receipt_amount(self):
+        from admin_prepay import receipt_amount
+        self.assertEqual(receipt_amount("Summa 50 000 so'm Komissiya 225 so'm Jami 50 225 so'm"), 50000)
+        self.assertEqual(receipt_amount("10:00 alif 50 000 so'm ARTEM"), 50000)
+        self.assertIsNone(receipt_amount('Списано 350 ₽ Зачислено получателю 45 426,83 UZS'))
+        self.assertIsNone(receipt_amount("100 000 so'm и 200 000 so'm"))
+
     def test_messages_of_17_12(self):
         cases = {
             'Диера Назарова 20.12 10:00\n97.9821006 \nЗона L за 332.000\nПредоплата 100.000\n\n5.12 была предоплата 232.000 по номеру 93.4907071': ('998979821006', 100000),
@@ -91,6 +98,7 @@ class DayTest(unittest.TestCase):
             mock.patch.object(admin_prepay, 'prepare_sale', self.prepare),
             mock.patch.object(admin_prepay, 'membership_sales', self.members),
             mock.patch.object(admin_prepay, 'quick_sale', self.sell),
+            mock.patch.object(admin_prepay, 'ocr_receipt', self.no_receipt),
         ]
         for p in self.patches:
             p.start()
@@ -99,6 +107,9 @@ class DayTest(unittest.TestCase):
     def tearDown(self):
         for p in self.patches:
             p.stop()
+
+    async def no_receipt(self, client, message):
+        return ''
 
     async def find_client(self, alt, phone):
         return self.clients.get(phone, [])
@@ -123,6 +134,28 @@ class DayTest(unittest.TestCase):
     def run_day(self, messages):
         return asyncio.run(process_day(FakeClient({GROUP: messages}), self.db, DAY, TZ,
                                        alt_factory=lambda location_id: SimpleNamespace(location_id=location_id), groups={GROUP: LOC}))
+
+    def test_sum_only_on_receipt_is_read_from_photo(self):
+        async def ocr(client, message):
+            return "O'tkazma yuborildi 150 000 so'm Komissiya 1050 so'm"
+        with mock.patch.object(admin_prepay, 'ocr_receipt', ocr):
+            lines = self.run_day([(1, at(9, 25), 'Мафтуна +998 93 423-06-96\nБыла пред админу 50.000\nПеревела оставшуюся сумму', True),
+                                  (2, at(9, 30), 'Это 1 оплата или 2?', False)])
+        self.assertEqual(self.sales, [(7, 150000, datetime(2026, 12, 17, 9, 25))])
+        self.assertIn('(сумма с чека)', '\n'.join(lines))
+        self.assertNotIn('Это 1 оплата', '\n'.join(lines))
+
+    def test_unreadable_receipt_goes_to_owner(self):
+        async def ocr(client, message):
+            return 'Зачислено 45 426,83 UZS'
+        with mock.patch.object(admin_prepay, 'ocr_receipt', ocr):
+            lines = self.run_day([(1, at(9), 'Нилюфар 93 423 06 96\nАкц бикини', True)])
+        self.assertEqual(self.sales, [])
+        self.assertIn('ни в тексте, ни на чеке', '\n'.join(lines))
+
+    def test_text_message_with_phone_and_sum_is_a_payment(self):
+        self.run_day([(1, at(11), 'Санамхон 50.000\n934230696\nДата: 20.12', False)])
+        self.assertEqual([s[:2] for s in self.sales], [(7, 50000)])
 
     def test_new_payment_is_sold_on_payment_day_with_message_time(self):
         lines = self.run_day([(1, at(10, 15), 'Залина\n+998 93 423-06-96\nПред 50', True)])
@@ -179,7 +212,7 @@ class DayTest(unittest.TestCase):
         self.assertEqual(self.sales, [])
         self.assertIn('клиент с этим телефоном не найден', text)
         self.assertIn('Возвраты', text)
-        self.assertIn('сумма не указана', text)
+        self.assertIn('ни в тексте, ни на чеке', text)
         self.assertNotIn('Да проведем', text)
 
     def test_failed_write_is_unknown_and_not_repeated(self):

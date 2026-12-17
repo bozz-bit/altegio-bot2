@@ -161,6 +161,56 @@ def parse_message(text):
     return result
 
 
+# ---------------------------------------------------------------- receipt photo → sum
+
+OCR_MODEL = 'alem/deepseek-ocr'  # owner 18.12.2026: a sum only on the receipt is read from the photo (free alem OCR)
+RECEIPT_SUM = re.compile(r'(\d{1,3}(?:[ .,\u00a0]\d{3})+|\d{4,})(?:[.,]\d{2})?\s*(?:so.?m|сум|sum|uzs)(?![a-zа-я])', re.I)
+RECEIPT_NOT_PAID = re.compile(r'komissiya|комисси|commission|jami|итого|всего|balans|баланс|остаток|qoldiq|keshbek|кешбэк|cashback', re.I)
+RECEIPT_MAIN = re.compile(r'summa|сумма|amount|зачислено|o.?tkazma|перевод', re.I)
+
+
+def receipt_amount(text):
+    """The transferred sum from a receipt's OCR text, or None when it is not one clear whole sum.
+    The OCR model only transcribes; the sum is chosen here: amounts in so'm/сум/UZS, not commission
+    or totals with commission; an amount on a «Summa/Сумма» line wins."""
+    found = []
+    for m in RECEIPT_SUM.finditer(clean(text)):
+        before = text[max(0, m.start() - 25):m.start()]
+        if RECEIPT_NOT_PAID.search(before):
+            continue
+        whole = m.group(0)
+        if re.search(r'[.,]\d{2}\s*\D*$', whole) and not re.fullmatch(r'[.,]00', re.search(r'[.,]\d{2}(?=\s*\D*$)', whole).group(0)):
+            return None  # kopecks: a converted sum (rubles), not a whole payment
+        value = int(re.sub(r'\D', '', m.group(1)))
+        found.append((bool(RECEIPT_MAIN.search(before)), value))
+    main = {v for flag, v in found if flag}
+    values = main or {v for _, v in found}
+    if len(values) != 1:
+        return None
+    amount = values.pop()
+    return amount if amount >= 1000 and amount % 1000 == 0 else None
+
+
+async def ocr_receipt(client, message):
+    """Receipt photo → OCR text through the alem gateway; '' when it cannot be read."""
+    import base64, os
+    import httpx
+    key = os.getenv('TS_API_KEY', '').strip()
+    if not key or not message.photo:
+        return ''
+    data = await client.download_media(message, file=bytes)
+    base = os.getenv('TS_BASE_URL', '').strip() or 'https://ts.ree.kz/api/ai/v1'
+    async with httpx.AsyncClient(timeout=120) as http:
+        response = await http.post(base + '/chat/completions', headers={'Authorization': 'Bearer ' + key}, json={
+            'model': OCR_MODEL, 'max_tokens': 800, 'temperature': 0,
+            'messages': [{'role': 'user', 'content': [{'type': 'text', 'text': 'OCR this image.'}, {'type': 'image_url',
+                         'image_url': {'url': 'data:image/jpeg;base64,' + base64.b64encode(data).decode()}}]}]})
+    if response.status_code != 200:
+        logging.warning('Receipt OCR failed: HTTP %s', response.status_code)
+        return ''
+    return response.json()['choices'][0]['message']['content'] or ''
+
+
 def client_name(body):
     for line in body.splitlines():
         words = re.sub(r'[\d+()\-.,:/]', ' ', PHONE.sub(' ', line)).split()
@@ -313,14 +363,15 @@ async def quick_sale(alt, client_id, amount, when, comment, prepared):
 # ---------------------------------------------------------------- one day
 
 async def day_messages(client, group_id, day, tz):
-    """Messages of the payment day with a photo (receipt); albums count once, by their captioned photo."""
+    """Messages of the payment day with text (owner 18.12.2026: every message with a phone is a
+    payment, except «возврат»); albums count once, by their captioned photo."""
     start = datetime.combine(day, dtime(0, 0), tz)
     end = datetime.combine(day + timedelta(days=1), dtime(0, 0), tz)
     found = []
     async for message in client.iter_messages(group_id, offset_date=start, reverse=True):
         if message.date >= end:
             break
-        if message.photo and (message.raw_text or '').strip():
+        if (message.raw_text or '').strip() and not getattr(message, 'action', None):
             found.append(message)
     return found
 
@@ -346,6 +397,18 @@ async def process_day(client, db, day, tz, *, alt_factory=None, groups=None):
             if db.execute('SELECT 1 FROM admin_prepay_messages WHERE group_id=? AND message_id=?', (group_id, message.id)).fetchone():
                 continue
             facts = parse_message(message.raw_text)
+            if facts['kind'] == 'unclear' and not facts['phone'] and not message.photo:
+                continue  # chatter without a client phone or receipt: not a payment message
+            if facts['kind'] == 'unclear' and facts['phone'] and facts['amount'] is None and message.photo:
+                try:
+                    amount = receipt_amount(await ocr_receipt(client, message))
+                except Exception as exc:
+                    logging.warning('Receipt OCR failed: %s', type(exc).__name__)
+                    amount = None
+                if amount:
+                    facts.update(kind='payment', amount=amount, reason='', receipt=True)
+                else:
+                    facts['reason'] = 'сумму не удалось прочитать ни в тексте, ни на чеке'
             local = message.date.astimezone(tz)
             row = {'group': group_id, 'message': message.id, 'location': location, 'at': local.replace(tzinfo=None),
                    'text': clean(message.raw_text), **facts}
@@ -362,6 +425,8 @@ async def process_day(client, db, day, tz, *, alt_factory=None, groups=None):
         amount = sum(r['amount'] for r in rows)
         title = short_title(location) if location in LOCATIONS else str(location)
         label = f"{title}: {rows[0]['name'] or 'клиент'} {phone[3:]} — {amount:,}".replace(',', ' ')
+        if any(r.get('receipt') for r in rows):
+            label += ' (сумма с чека)'
         refs = ', '.join(link(r['group'], r['message']) or f"{r['at']:%H:%M}" for r in rows)
         state, detail, document = 'owner', '', None
         alt = alt_factory(location_id=location)
