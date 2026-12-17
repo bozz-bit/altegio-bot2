@@ -322,9 +322,10 @@ class FakeAlt:
     """Altegio as the «Продать» sale sees it."""
     location_id = LOC
 
-    def __init__(self, cash_only=False):
+    def __init__(self, cash_only=False, reject_lines=0):
         self.posts, self.cards, self.items, self.paid = [], [], {}, []
         self.cash_only = cash_only
+        self.reject_lines = reject_lines  # certificate lines Altegio answers with 400 first
 
     async def _request(self, method, path, **kw):
         body = kw.get('json')
@@ -338,6 +339,9 @@ class FakeAlt:
         if path.startswith('/loyalty/generate_code'):
             return {'data': {'code': f'C{len(self.items)}'}}
         if method == 'POST' and path.endswith(f'/goods_transactions/{LOC}'):
+            if self.reject_lines:
+                self.reject_lines -= 1
+                raise AltegioError('Altegio вернул ошибку 400.')
             key = 900 + len(self.items)
             self.items[key] = {'id': key, 'document_id': body['document_id'], 'client_id': body['client_id'], 'good_id': body['product_id'],
                                'master_id': body['team_member_id'], 'type_id': 1, 'cost': body['cost']}
@@ -358,7 +362,7 @@ class FakeAlt:
         accounts = [{'slug': 'account', 'account_id': 1, 'is_applicable': True, 'applicable_amount': left, 'account': {'is_cash': True}}]
         if not self.cash_only:
             accounts.append({'slug': 'account', 'account_id': 2, 'is_applicable': True, 'applicable_amount': left, 'account': {'is_cash': False}})
-        return {'payment_methods': accounts, 'state': {'items': [], 'payment_transactions': list(self.paid), 'loyalty_transactions': []}}
+        return {'payment_methods': accounts, 'state': {'items': list(self.items.values()), 'payment_transactions': list(self.paid), 'loyalty_transactions': []}}
 
 
 class QuickSaleTest(unittest.TestCase):
@@ -373,6 +377,14 @@ class QuickSaleTest(unittest.TestCase):
         self.assertEqual([b['team_member_id'] for p, b in alt.posts if 'goods_transactions' in p], [11, 11])
         self.assertEqual(alt.paid, [{'id': 1, 'amount': 120000, 'account_id': 2}])
         self.assertEqual(len(result['certificates']), 2)
+
+    def test_rejected_certificate_line_is_retried_once_with_new_code(self):
+        alt = FakeAlt(reject_lines=1)
+        result = asyncio.run(quick_sale(alt, 7, 120000, datetime(2026, 12, 17, 10, 15), 'c', self.prepared))
+        self.assertEqual(len(result['certificates']), 2)
+        self.assertEqual(alt.paid[0]['amount'], 120000)
+        with self.assertRaises(AltegioError):
+            asyncio.run(quick_sale(FakeAlt(reject_lines=2), 7, 120000, datetime(2026, 12, 17, 10, 15), 'c', self.prepared))
 
     def test_no_transfer_account_stops_before_payment(self):
         alt = FakeAlt(cash_only=True)

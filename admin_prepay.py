@@ -405,14 +405,22 @@ async def quick_sale(alt, client_id, amount, when, comment, prepared):
         fail('Дата документа продажи не совпала с днём оплаты.')
     items = []
     for coin in coins:
-        code = (await alt._request('GET', f'/loyalty/generate_code/{alt.location_id}/{coin["product"]}'))['data']
-        code = str(code.get('code') or '').strip() if isinstance(code, dict) else ''
-        if not code:
-            fail('Не получен код сертификата.')
-        row = (await alt._request('POST', f'/storage_operations/goods_transactions/{alt.location_id}', json={
-            'document_id': document, 'product_id': coin['product'], 'amount': 1, 'cost_per_unit': coin['amount'],
-            'cost': coin['amount'], 'discount': 0, 'unit_id': coin['unit'], 'team_member_id': staff,
-            'client_id': client_id, 'paid': False, 'good_special_number': code}))['data']
+        for attempt in (1, 2):
+            code = (await alt._request('GET', f'/loyalty/generate_code/{alt.location_id}/{coin["product"]}'))['data']
+            code = str(code.get('code') or '').strip() if isinstance(code, dict) else ''
+            if not code:
+                fail('Не получен код сертификата.')
+            try:
+                row = (await alt._request('POST', f'/storage_operations/goods_transactions/{alt.location_id}', json={
+                    'document_id': document, 'product_id': coin['product'], 'amount': 1, 'cost_per_unit': coin['amount'],
+                    'cost': coin['amount'], 'discount': 0, 'unit_id': coin['unit'], 'team_member_id': staff,
+                    'client_id': client_id, 'paid': False, 'good_special_number': code}))['data']
+                break
+            except Exception:
+                # т2 Айбек 18.12: a 400 on the certificate line, then the same line with a fresh code went in.
+                # Retry once, only if the document shows the line was not added.
+                if attempt == 2 or len((await alt._sale(document))['state']['items']) != len(items):
+                    raise
         item = integer(row.get('id'), positive=True)
         tx = (await alt._request('GET', f'/storage_operations/goods_transactions/{alt.location_id}/{item}'))['data']
         if any(tx.get(k) != v for k, v in {'id': item, 'document_id': document, 'client_id': client_id,
