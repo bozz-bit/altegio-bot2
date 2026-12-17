@@ -142,3 +142,44 @@ class BranchNameTests(unittest.TestCase):
         book = {'spreadsheets': [{'title': 'Самарканд', 'id': 'x', 'sheets': [{'name': 'Мастера 2 2026 ', 'location': 1285969, 'masters': {}}]}]}
         self.assertEqual(branch_name(1285969, book), 'Самарканд (Мастера 2 2026)')
         self.assertNotIn('1285969', branch_name(1285969, book))
+
+
+class RevenueCheckTests(unittest.TestCase):
+    """Owner 18.12.2026: «Выручка со всех клиентов» vs Altegio income, next morning."""
+    BOOK = {'spreadsheets': [{'title': 'Б', 'id': 'b', 'sheets': [
+        {'name': 'Фергана 2026', 'location': 1302760, 'masters': {}},
+        {'name': 'Коканд 2026', 'location': 1323705, 'masters': {}}]}]}
+
+    def run_check(self, results, income, unclosed=None):
+        import asyncio
+        from unittest import mock
+        import sheet_report
+
+        async def read(entries):
+            self.assertTrue(all(e['kind'] == 'read_revenue' and e['date'] == '16.12.2026' for e in entries))
+            return results
+
+        class Alt:
+            def __init__(self, location_id):
+                self.location_id = location_id
+
+        async def revenue(alt, loc, day):
+            return income[loc]
+
+        async def left(alt, loc, day):
+            return (unclosed or {}).get(loc, 0)
+        with mock.patch.object(sheet_report, 'altegio_revenue', revenue), mock.patch.object(sheet_report, 'day_unclosed', left):
+            return asyncio.run(sheet_report.revenue_mismatches(date(2026, 12, 16), self.BOOK, read=read, alt_factory=Alt))
+
+    def test_only_differing_branches_are_listed(self):
+        lines, unclosed = self.run_check([{'ok': True, 'value': 2743000}, {'ok': True, 'value': '1 000 000,00'}],
+                                         {1302760: 2743000, 1323705: 1050000}, {1323705: 2})
+        self.assertEqual(len(lines), 1)
+        self.assertIn('в таблице 1 000 000, в Altegio 1 050 000 (разница -50 000)', lines[0])
+        self.assertNotIn('1323705', lines[0])
+        self.assertEqual(list(unclosed.values()), [2])
+
+    def test_old_script_asks_to_redeploy_once(self):
+        lines, _ = self.run_check([{'ok': False, 'error': 'неполные данные'}] * 2, {1302760: 1, 1323705: 1})
+        self.assertEqual(len(lines), 1)
+        self.assertIn('обновите скрипт', lines[0])

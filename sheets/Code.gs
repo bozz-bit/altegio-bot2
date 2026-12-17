@@ -12,6 +12,10 @@
  * Запись kind = 'admins' (владелец 17.12.2026): одна ячейка графы «Админы» —
  * сумма предоплат админов за день. Столбец ищется по заголовку «Админы» в строках 1–5
  * (ровно один), строка — по дате; пишется число; при 0 ячейка не меняется. Формулы не трогает.
+ *
+ * Запись kind = 'read_revenue' (владелец 18.12.2026): только чтение. Возвращает значение графы
+ * «Выручка со всех клиентов» (заголовок в строках 1–5, ровно один) в строке даты — для утренней
+ * сверки с выручкой в Altegio. Ничего не пишет.
  */
 function doPost(e) {
   var body;
@@ -38,6 +42,7 @@ function doPost(e) {
 
 function writeEntry(x, books) {
   if (x && x.kind === 'admins') return writeAdmins(x, books);
+  if (x && x.kind === 'read_revenue') return readRevenue(x, books);
   try {
     if (!x || !x.spreadsheet || !x.sheet || !x.date || !(x.column > 1) || !(x.label_column > 1)
         || !Array.isArray(x.values) || x.values.length !== 7
@@ -104,6 +109,33 @@ function writeAdmins(x, books) {
     var before = cell.getValue();
     if (x.value > 0) cell.setValue(x.value);  // 0: hand-entered values stay as they are
     return { ok: true, row: rows[0], column: columns[0], before: [before] };
+  } catch (err) {
+    return { ok: false, error: String(err).slice(0, 200) };
+  }
+}
+
+function findHeader(sheet, title) {
+  var head = sheet.getRange(1, 1, 5, sheet.getLastColumn()).getDisplayValues();
+  var columns = [];
+  for (var r = 0; r < head.length; r++) {
+    for (var c = 0; c < head[r].length; c++) {
+      if (String(head[r][c]).replace(/\s+/g, ' ').trim() === title) columns.push(c + 1);
+    }
+  }
+  return columns;
+}
+
+function readRevenue(x, books) {
+  try {
+    if (!x.spreadsheet || !x.sheet || !x.date) return { ok: false, error: 'неполные данные' };
+    var book = books[x.spreadsheet] || (books[x.spreadsheet] = SpreadsheetApp.openById(x.spreadsheet));
+    var sheet = book.getSheetByName(x.sheet);
+    if (!sheet) return { ok: false, error: 'нет листа «' + x.sheet + '»' };
+    var columns = findHeader(sheet, 'Выручка со всех клиентов');
+    if (columns.length !== 1) return { ok: false, error: 'заголовок «Выручка со всех клиентов» найден ' + columns.length + ' раз' };
+    var rows = findDateRow(sheet, x.date);
+    if (rows.length !== 1) return { ok: false, error: 'строка «' + x.date + '» найдена ' + rows.length + ' раз' };
+    return { ok: true, row: rows[0], column: columns[0], value: sheet.getRange(rows[0], columns[0]).getValue() };
   } catch (err) {
     return { ok: false, error: String(err).slice(0, 200) };
   }

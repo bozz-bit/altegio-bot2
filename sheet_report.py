@@ -17,6 +17,9 @@ script refuses cells that hold formulas. Rules (owner, 14–15.12.2026):
 - «Админы» (owner 17.12.2026) = money paid that day in certificate-only sales sold on «Мика»
   (admin prepayments entered from the «Предоплаты» groups). Once that column is written, this
   money is no longer added to a master's new-client revenue.
+- revenue check (owner 18.12.2026): the next morning, once the branch's visits are closed, the
+  sheet's «Выручка со всех клиентов» for the day is compared with the day's income in Altegio
+  (analytics «overall», all money received); the owner gets the list of branches that differ.
 """
 import asyncio
 import json
@@ -32,6 +35,9 @@ PREPAYMENT_COUNTED = 200_000
 REPEAT_OFFSET = 10  # repeat-client block starts 10 columns after the new-client block
 DAILY_TIME = (23, 30)  # owner 15.12.2026: fill at 23:30 local time
 RECHECK_DAYS = 2  # earlier days re-read from Altegio: visits closed late change them
+REVENUE_CHECK_FROM = (9, 0)  # next morning: compare once every branch has closed its visits
+REVENUE_CHECK_LATEST = (13, 0)  # then compare anyway and name the branches still open
+REVENUE_CHECK_EVERY = 30 * 60
 ADMIN_SELLER = 'Мика'  # admin prepayments are sold on her (admin_prepay.py)
 
 
@@ -127,6 +133,26 @@ async def admin_money(alt, goods):
     return round(total)
 
 
+def count_unclosed(records):
+    """Visits of the day that are neither arrived nor no-show (waiting list ignored)."""
+    return sum(1 for r in records if (r.get('client') or {}).get('id') and not r.get('deleted')
+               and r.get('attendance') not in (1, -1)
+               and 'ожидани' not in ((r.get('staff') or {}).get('name') or '').lower())
+
+
+async def day_unclosed(alt, loc, day):
+    records = (await _retry(lambda: alt._request('GET', f'/records/{loc}', params={
+        'start_date': day.isoformat(), 'end_date': day.isoformat(), 'count': 300})))['data']
+    return count_unclosed(records)
+
+
+async def altegio_revenue(alt, loc, day):
+    """All money received in the branch that day, as Altegio's analytics shows it."""
+    data = (await _retry(lambda: alt._request('GET', f'/company/{loc}/analytics/overall/', params={
+        'date_from': day.isoformat(), 'date_to': day.isoformat()})))['data']
+    return round(float(data['income_total_stats']['current_sum']))
+
+
 async def client_rows(alt, loc, day, *, admins_written=False):
     """One row per arrived client of the day: master, new/repeat and the money facts."""
     from loyalty_data import client_loyalty
@@ -137,9 +163,7 @@ async def client_rows(alt, loc, day, *, admins_written=False):
         if (r.get('client') or {}).get('id') and not r.get('deleted') and r.get('attendance') == 1:
             by_client.setdefault(r['client']['id'], []).append(r)
     rows = []
-    alt.sheet_unclosed = sum(1 for r in records if (r.get('client') or {}).get('id') and not r.get('deleted')
-                             and r.get('attendance') not in (1, -1)
-                             and 'ожидани' not in ((r.get('staff') or {}).get('name') or '').lower())
+    alt.sheet_unclosed = count_unclosed(records)
     for cid, rs in by_client.items():
         rs.sort(key=lambda r: r.get('datetime') or '')
         new = any((s.get('title') or '').lower().startswith('акция') for r in rs for s in r.get('services', []))
@@ -431,8 +455,83 @@ async def fill_day(day, *, recheck=False):
     return '\n'.join(lines)
 
 
+def money(value):
+    return f'{value:,}'.replace(',', ' ')
+
+
+async def revenue_mismatches(day, sheet_map=None, *, read=None, alt_factory=None):
+    """Branches whose «Выручка со всех клиентов» differs from Altegio's income for `day`.
+    Returns (lines, unclosed {branch: visits}); lines are empty when everything matches."""
+    if alt_factory is None:
+        from altegio import Altegio as alt_factory
+    sheet_map = sheet_map or load_map()
+    read = read or send
+    targets = [(book['id'], sheet['name'], sheet['location']) for book in sheet_map['spreadsheets'] for sheet in book['sheets']]
+    results = await read([{'kind': 'read_revenue', 'spreadsheet': book, 'sheet': name, 'date': day.strftime('%d.%m.%Y')}
+                          for book, name, _ in targets])
+    lines, refused, unclosed = [], {}, {}
+    for (book, name, loc), result in zip(targets, results):
+        title = branch_name(loc, sheet_map)
+        if not result.get('ok'):
+            refused.setdefault(result.get('error'), []).append(title)
+            continue
+        try:
+            alt = alt_factory(location_id=loc)
+            altegio = await altegio_revenue(alt, loc, day)
+            if left := await day_unclosed(alt, loc, day):
+                unclosed[title] = left
+        except Exception as exc:
+            lines.append(f'⚠️ {title}: Altegio не ответил ({str(exc)[:100]})')
+            continue
+        sheet = _number(result.get('value'))
+        if sheet is None:
+            lines.append(f"⚠️ {title}: в таблице не число — «{str(result.get('value'))[:40]}»")
+        elif sheet != altegio:
+            lines.append(f'• {title}: в таблице {money(sheet)}, в Altegio {money(altegio)} (разница {money(sheet - altegio)})')
+    for error, titles in refused.items():
+        if len(titles) == len(targets):
+            lines.append(f'⚠️ Таблицы не прочитаны ({error}): обновите скрипт таблиц sheets/Code.gs.')
+        else:
+            lines.append(f"⚠️ Не прочитано ({error}): {', '.join(titles)}")
+    return lines, unclosed
+
+
+async def revenue_check_due(day, *, now_time, alt_factory=None):
+    """True once every branch has closed the day's visits, or after REVENUE_CHECK_LATEST."""
+    if now_time >= REVENUE_CHECK_LATEST:
+        return True
+    if alt_factory is None:
+        from altegio import Altegio as alt_factory
+    for loc in sorted({s['location'] for book in load_map()['spreadsheets'] for s in book['sheets']}):
+        try:
+            if await day_unclosed(alt_factory(location_id=loc), loc, day):
+                return False
+        except Exception:
+            return False  # Altegio silent: try again later, compare anyway at the latest time
+    return True
+
+
+async def revenue_report(day):
+    """Refresh the day's blocks from Altegio (late closings), then compare the revenue column."""
+    parts = []
+    try:
+        refill = await fill_day(day, recheck=True)
+        if refill:
+            parts.append(refill)
+    except Exception as exc:
+        parts.append(f'❌ Сверка блоков за {day:%d.%m.%Y} не выполнена: {exc}')
+    lines, unclosed = await revenue_mismatches(day)
+    head = f'💰 Выручка за {day:%d.%m.%Y}: таблицы и Altegio'
+    body = ['Не совпадает:', *lines] if lines else ['всё совпадает.']
+    if unclosed:
+        body.append('Ещё не закрыты визиты: ' + ', '.join(f'{k} — {v}' for k, v in unclosed.items()))
+    parts.append(head + '\n' + '\n'.join(body))
+    return '\n\n'.join(parts)
+
+
 def journal(db):
     db.execute('CREATE TABLE IF NOT EXISTS sheet_report_days(day TEXT PRIMARY KEY, done_at TEXT, report TEXT)')
+    db.execute('CREATE TABLE IF NOT EXISTS sheet_revenue_checks(day TEXT PRIMARY KEY, done_at TEXT, report TEXT)')
 
 
 async def fill_with_recheck(today):
@@ -456,9 +555,29 @@ async def fill_with_recheck(today):
 async def run_daily(store, bot, owners, tz):
     """Every day at 23:30 local time: write today, recheck earlier days, report to the owner once."""
     journal(store.db)
+    next_revenue_try = 0
     while True:
         now = datetime.now(tz)
         day = now.date()
+        yesterday = day - timedelta(days=1)
+        checked = store.db.execute('SELECT 1 FROM sheet_revenue_checks WHERE day=?', (yesterday.isoformat(),)).fetchone()
+        if ((now.hour, now.minute) >= REVENUE_CHECK_FROM and not checked and os.getenv('SHEETS_WEBAPP_URL')
+                and now.timestamp() >= next_revenue_try):
+            next_revenue_try = now.timestamp() + REVENUE_CHECK_EVERY
+            try:
+                ready = await revenue_check_due(yesterday, now_time=(now.hour, now.minute))
+                report = await revenue_report(yesterday) if ready else None
+            except Exception as exc:
+                logging.exception('Revenue check failed')
+                report = f'❌ Сверка выручки за {yesterday:%d.%m.%Y} не выполнена: {exc}'
+            if report:
+                store.db.execute('INSERT OR REPLACE INTO sheet_revenue_checks VALUES(?,?,?)', (yesterday.isoformat(), now.isoformat(), report))
+                store.db.commit()
+                for owner in owners:
+                    try:
+                        await bot.send_message(owner, report[:4000])
+                    except Exception:
+                        logging.exception('Revenue check message failed')
         done = store.db.execute('SELECT 1 FROM sheet_report_days WHERE day=?', (day.isoformat(),)).fetchone()
         if (now.hour, now.minute) >= DAILY_TIME and not done and os.getenv('SHEETS_WEBAPP_URL'):
             report = await fill_with_recheck(day)
