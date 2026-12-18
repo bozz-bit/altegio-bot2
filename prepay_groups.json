@@ -1,5 +1,5 @@
 {
- "comment": "Owner 17.12.2026: Telegram folder «Предоплаты» — admins post a receipt, phone and name; the bot enters each payment as a quick sale of certificates on «Мика». Only Uzbekistan branches; Kazakhstan groups (Байтурсынова, Шакарима, Сагадат, Семей) are not read. Owner 18.12.2026: «Ташкент предоплата/возврат» and «Самарканд предоплата/возврат» serve several branches (branch found by the client phone) and are read from 17.12.",
+ "comment": "Owner 17.12.2026: Telegram folder «Предоплаты» — admins post a receipt, phone and name; the bot enters each payment as a quick sale of certificates on «Мика». Only Uzbekistan branches; Kazakhstan groups (Байтурсынова, Шакарима, Сагадат, Семей) are not read. Owner 18.12.2026 (evening): the 9 unwatched branches (Ташкент т1–т6, Самарканд 1–3) are not handled at all — their shared groups are not read.",
  "groups": {
   "-4637169484": 1304220,
   "-5154732024": 1345570,
@@ -15,27 +15,6 @@
   "-1003907388763": 1309808,
   "-1004393035783": 1357307,
   "-1004478007483": 1339453,
-  "-1005631043221": 1323705,
-  "-1002312559353": {
-   "title": "Ташкент (общая группа)",
-   "from": "2026-12-17",
-   "locations": [
-    1095098,
-    1188295,
-    1285968,
-    1313023,
-    1344725,
-    1349845
-   ]
-  },
-  "-1003571541385": {
-   "title": "Самарканд (общая группа)",
-   "from": "2026-12-17",
-   "locations": [
-    1270080,
-    1285969,
-    1313025
-   ]
-  }
+  "-1005631043221": 1323705
  }
 }
