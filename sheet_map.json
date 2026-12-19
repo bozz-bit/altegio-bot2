@@ -1,5 +1,5 @@
 {
- "comment": "Which Google Sheets block each Altegio master fills. column = 1-based first column of the master's block (row 1 label); new clients start there, repeat clients 10 columns later.",
+ "comment": "Which Google Sheets block each Altegio master fills. column = 1-based first column of the master's block (row 1 label); new clients start there, repeat clients 10 columns later. keys = names searched in row 1 headers (owner 18.12.2026): the script writes into the one block whose header contains a key and has «Кол-во клиентов» in row 4, so edited headers and inserted columns do not stop the writing.",
  "spreadsheets": [
   {
    "title": "Ташкент Малика Отчетность контролера",
@@ -11,15 +11,27 @@
      "masters": {
       "2898854": {
        "label": "Наг/нилюфар с 17.05",
-       "column": 2
+       "column": 2,
+       "keys": [
+        "Наргиза",
+        "Наг"
+       ]
       },
       "2898866": {
        "label": "Ш",
-       "column": 62
+       "column": 62,
+       "keys": [
+        "Шахзода",
+        "Ш"
+       ]
       },
       "2987197": {
        "label": "Сара",
-       "column": 82
+       "column": 82,
+       "keys": [
+        "Сарвиноз",
+        "Сара"
+       ]
       }
      }
     },
@@ -29,15 +41,24 @@
      "masters": {
       "3001647": {
        "label": "Нилюфар",
-       "column": 2
+       "column": 2,
+       "keys": [
+        "Нилюфар"
+       ]
       },
       "3009763": {
        "label": "Шахзода",
-       "column": 42
+       "column": 42,
+       "keys": [
+        "Шахзода"
+       ]
       },
       "3001642": {
        "label": "Фазилат",
-       "column": 62
+       "column": 62,
+       "keys": [
+        "Фазилат"
+       ]
       }
      }
     },
@@ -47,15 +68,25 @@
      "masters": {
       "3041412": {
        "label": "Наргиза",
-       "column": 2
+       "column": 2,
+       "keys": [
+        "Наргиза"
+       ]
       },
       "3070552": {
        "label": "Ниг",
-       "column": 22
+       "column": 22,
+       "keys": [
+        "Нигора",
+        "Ниг"
+       ]
       },
       "3081709": {
        "label": "Хуснора",
-       "column": 62
+       "column": 62,
+       "keys": [
+        "Хуснора"
+       ]
       }
      }
     }
@@ -71,11 +102,17 @@
      "masters": {
       "2871722": {
        "label": "Сафия",
-       "column": 2
+       "column": 2,
+       "keys": [
+        "Сафия"
+       ]
       },
       "2846371": {
        "label": "Азиза",
-       "column": 22
+       "column": 22,
+       "keys": [
+        "Азиза"
+       ]
       }
      }
     },
@@ -85,11 +122,17 @@
      "masters": {
       "3133178": {
        "label": "Мухаё",
-       "column": 2
+       "column": 2,
+       "keys": [
+        "Мухаё"
+       ]
       },
       "2896177": {
        "label": "Феруза",
-       "column": 22
+       "column": 22,
+       "keys": [
+        "Феруза"
+       ]
       }
      }
     },
@@ -99,11 +142,17 @@
      "masters": {
       "3118246": {
        "label": "Марьям17.10",
-       "column": 2
+       "column": 2,
+       "keys": [
+        "Марьям"
+       ]
       },
       "2981225": {
        "label": "Сабина",
-       "column": 102
+       "column": 102,
+       "keys": [
+        "Сабина"
+       ]
       }
      }
     }
@@ -119,63 +168,18 @@
      "masters": {
       "3094357": {
        "label": "Мадина/Элнора 01.09",
-       "column": 42
+       "column": 42,
+       "keys": [
+        "Эльнора",
+        "Элнора"
+       ]
       },
       "2908268": {
        "label": "Мария",
-       "column": 64
-      }
-     }
-    }
-   ]
-  },
-  {
-   "title": "Самарканд",
-   "id": "1I3PGyGj3SGvBB8Tx-6bsVsYrIJmtwDyXG9zdACe6snU",
-   "sheets": [
-    {
-     "name": "Мастера 2026",
-     "location": 1270080,
-     "masters": {
-      "2810232": {
-       "label": "Саб",
-       "column": 42
-      },
-      "3144773": {
-       "label": "Нилю/Умид с 13.03/Камола/Мастона 20.11",
-       "column": 82
-      }
-     }
-    },
-    {
-     "name": "Мастера 2 2026 ",
-     "location": 1285969,
-     "masters": {
-      "3152866": {
-       "label": "Кам/Назокат с 16.06 /Хадича/Диера 02.10/Сангина 15.12",
-       "column": 2
-      },
-      "3152853": {
-       "label": "Севара/Рушшон с 6.06/Зарина 16.12",
-       "column": 102
-      }
-     }
-    },
-    {
-     "name": "Мастера 3 2026 ",
-     "location": 1313025,
-     "masters": {
-      "3144777": {
-       "label": "Мохинур 17.11",
-       "column": 122
-      },
-      "3144775": {
-       "label": "Наз/севара с 22.05/ Фарангис/Виктория 22.10",
-       "column": 42
-      },
-      "3152166": {
-       "label": "Наз/севара с 22.05/ Фарангис/Виктория 22.10",
-       "column": 42
+       "column": 64,
+       "keys": [
+        "Мария"
+       ]
       }
      }
     }
@@ -191,101 +195,17 @@
      "masters": {
       "3027828": {
        "label": "Севара с 13.05",
-       "column": 62
+       "column": 62,
+       "keys": [
+        "Севара"
+       ]
       },
       "3146054": {
        "label": "Наг\\Гульназ с 30.11",
-       "column": 82
-      }
-     }
-    }
-   ]
-  },
-  {
-   "title": "Ташкент",
-   "id": "1xSMqu_E5QENbTN0iKHYIAx5Ran3V86lUdvKgTnTsVMs",
-   "sheets": [
-    {
-     "name": "т1 Мастера Фуркат 2026",
-     "location": 1095098,
-     "masters": {
-      "2776031": {
-       "label": "Альбин/Фатима",
-       "column": 22
-      },
-      "2560096": {
-       "label": "Вика",
-       "column": 42
-      }
-     }
-    },
-    {
-     "name": "т2 Мастера Айбек 2 2026",
-     "location": 1188295,
-     "masters": {
-      "2782649": {
-       "label": "Рамзия",
-       "column": 42
-      },
-      "3150960": {
-       "label": "Aйша/Рухсора 26.11",
-       "column": 62
-      }
-     }
-    },
-    {
-     "name": "т 3Ташкент Мирзо Улугбек 3 2026",
-     "location": 1285968,
-     "masters": {
-      "2845625": {
-       "label": "Mарго",
-       "column": 42
-      },
-      "3151010": {
-       "label": "Гав/Дильнура с 6.08.2026/Нилуфар 15.11",
-       "column": 62
-      }
-     }
-    },
-    {
-     "name": "т4 Ташкент Амира Темура 4 2026",
-     "location": 1313023,
-     "masters": {
-      "3120221": {
-       "label": "Гавхар/M c 07.05/Гав с 8.06/Насиба/Аграфена а.а 16.10",
-       "column": 42
-      },
-      "2868190": {
-       "label": "Раиса",
-       "column": 62
-      }
-     }
-    },
-    {
-     "name": "Ташкент Чиланзар 5",
-     "location": 1344725,
-     "masters": {
-      "3095273": {
-       "label": "Ай/Гул c 02.02/Шахз с 25.02/ НАСИБА",
-       "column": 62
-      },
-      "3045284": {
-       "label": "Рам/Альб с 01.03/Мал с 16.04/Гав с 14.06",
-       "column": 102
-      }
-     }
-    },
-    {
-     "name": "Ташкент 6 Серега",
-     "location": 1349845,
-     "masters": {
-      "2998364": {
-       "label": "Айнура",
-       "column": 62
-      },
-      "3100012": {
-       "label": "Di",
-       "column": 102
+       "column": 82,
+       "keys": [
+        "Гульназ"
+       ]
       }
      }
     }
@@ -301,7 +221,11 @@
      "masters": {
       "3137894": {
        "label": "Di",
-       "column": 62
+       "column": 62,
+       "keys": [
+        "Диера",
+        "Di"
+       ]
       }
      }
     }
@@ -317,15 +241,25 @@
      "masters": {
       "3092690": {
        "label": "Гузаля",
-       "column": 2
+       "column": 2,
+       "keys": [
+        "Гузаля"
+       ]
       },
       "3032345": {
        "label": "Ойдина/зилола/Диля с 14.03/Барно с 16.05",
-       "column": 62
+       "column": 62,
+       "keys": [
+        "Барно"
+       ]
       },
       "2995989": {
        "label": "Айша",
-       "column": 82
+       "column": 82,
+       "keys": [
+        "Айше",
+        "Айша"
+       ]
       }
      }
     }
@@ -341,11 +275,18 @@
      "masters": {
       "2871076": {
        "label": "3ебо",
-       "column": 42
+       "column": 42,
+       "keys": [
+        "Зебо",
+        "Зебо"
+       ]
       },
       "2861191": {
        "label": "Екатерина",
-       "column": 82
+       "column": 82,
+       "keys": [
+        "Екатерина"
+       ]
       }
      }
     },
@@ -355,11 +296,18 @@
      "masters": {
       "3004826": {
        "label": "Тулкинова / Камила",
-       "column": 62
+       "column": 62,
+       "keys": [
+        "Камила"
+       ]
       },
       "3035808": {
        "label": "Нарг/Настяи с 2.06",
-       "column": 82
+       "column": 82,
+       "keys": [
+        "Анастасия",
+        "Настя"
+       ]
       }
      }
     }
@@ -375,19 +323,31 @@
      "masters": {
       "3128771": {
        "label": "Ширин",
-       "column": 2
+       "column": 2,
+       "keys": [
+        "Ширин"
+       ]
       },
       "3142825": {
        "label": "Гулсим/Зийуар",
-       "column": 66
+       "column": 66,
+       "keys": [
+        "Зийуар"
+       ]
       },
       "3142821": {
        "label": "Фатима с 1.09.2026/Милана",
-       "column": 108
+       "column": 108,
+       "keys": [
+        "Милана"
+       ]
       },
       "3148870": {
        "label": "Севара/Динара 28.09/Айгуль",
-       "column": 22
+       "column": 22,
+       "keys": [
+        "Айгуль"
+       ]
       }
      }
     }
@@ -403,11 +363,18 @@
      "masters": {
       "3111040": {
        "label": "Сабрина",
-       "column": 22
+       "column": 22,
+       "keys": [
+        "Сабрина"
+       ]
       },
       "3150933": {
        "label": "Нигина/АМАЛИЯ/Дилдора",
-       "column": 62
+       "column": 62,
+       "keys": [
+        "Дилноза",
+        "Дил"
+       ]
       }
      }
     }
@@ -423,11 +390,17 @@
      "masters": {
       "2981069": {
        "label": "Tata (Нигина)",
-       "column": 62
+       "column": 62,
+       "keys": [
+        "Нигина"
+       ]
       },
       "3144661": {
        "label": "Нигора",
-       "column": 102
+       "column": 102,
+       "keys": [
+        "Нигора"
+       ]
       }
      }
     }

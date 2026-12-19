@@ -88,7 +88,8 @@ async def recover_membership_booking(store, alt, key, owner, chat, *, apply=Fals
         # Применяем уточнённый пользователем формат также к старому подтверждённому плану.
         if template.startswith("{balance}"):
             template = "ост " + template
-        comment = template.replace("{balance}", balance)
+        from closing_policy import finished_membership
+        comment = finished_membership(template.replace("{balance}", balance))
         manifest = {"balance": balance, "debt": finance["debt"], "next_at": dt.isoformat(), "staff_id": target["staff"], "comment": comment}
         if not apply:
             return manifest
@@ -154,7 +155,8 @@ async def reconcile_existing_booking(store, alt, key, owner, chat):
         template = plan.steps[-1].args["comment_template"]
         if template.startswith("{balance}"):
             template = "ост " + template
-        comment = template.replace("{balance}", balance)
+        from closing_policy import finished_membership
+        comment = finished_membership(template.replace("{balance}", balance))
         if (created.team_member_id != quote["next"]["staff"] or created.attendance != 0
                 or created_raw.get("comment") != comment or created_raw.get("seance_length") != quote["next"]["duration"]
                 or sorted((s["id"], s["price"]) for s in created.services) != sorted((s["id"], s["price"]) for s in quote["next"]["services"])):

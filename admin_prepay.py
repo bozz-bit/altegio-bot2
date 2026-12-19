@@ -87,7 +87,8 @@ async def resolve_location(alt_factory, locations, phone, name, day):
 # ---------------------------------------------------------------- message text → facts
 
 def clean(text):
-    return (text or '').replace('\xa0', ' ').replace(' ', ' ').replace('‑', '-').replace('–', '-').replace('ё', 'е').replace('Ё', 'Е')
+    text = (text or '').replace('\xa0', ' ').replace(' ', ' ').replace('‑', '-').replace('–', '-').replace('ё', 'е').replace('Ё', 'Е')
+    return re.sub(r'(?<=\d)([.,])\1+(?=\d)', r'\1', text)  # «1..169.000» (Камола 18.12) = 1.169.000
 
 
 PHONE = re.compile(r'(?<![\d.,])(?:\+?\s*998[\s\-.()]*)?\(?([2-9]\d)\)?[\s\-.]*(\d{3})[\s\-.]*(\d{2})[\s\-.]*(\d{2})(?![\d])')
@@ -97,6 +98,14 @@ KEYWORD = re.compile(r'предоплат\w*|пред(?![а-я])|залог\w*|�
 SHORT_KEYS = re.compile(r'^(?:предоплат|пред|залог|по)', re.I)
 SKIP_LINE = re.compile(r'^\s*(?:остаток|акц|ранее|стоимост|к\s*оплате|след|цена)|оплатит|к\s*оплате|стоимост|ранее|была\s+пред|без\s+пред', re.I)
 REFUND = re.compile(r'возврат|верн(?:ул|ут)', re.I)
+# Owner 18.12.2026: «Продажа Дилноза» — the sale is put on that employee; «продажа администратора» = Мика.
+SALE_BY = re.compile(r'продаж[аи]\s+([А-Яа-яЁёA-Za-zЎўҚқҒғҲҳ]+)', re.I)
+NOT_A_SELLER = re.compile(r'^(?:админ|администр|абонем|сертиф|акци|аб$|пред)', re.I)
+
+
+def sale_by(body):
+    m = SALE_BY.search(body)
+    return None if not m or NOT_A_SELLER.match(m.group(1)) else m.group(1)
 RUBLES = re.compile(r'^\s*(?:р|руб\w*|rub)(?![а-яa-z])', re.I)
 PAREN_SUM = re.compile(r'\(\s*(\d{1,3}(?:[ .,]\d{3})+|\d+)\s*(тысяч\w*|тыс\.?|т(?![а-я])|к(?![а-я])|k(?![a-z]))?\s*(?:сум)?\s*\)', re.I)
 
@@ -132,7 +141,7 @@ def _value(token, unit, short_ok):
 def parse_message(text):
     """{'kind': 'payment'|'refund'|'unclear', 'phone', 'amount', 'name', 'reason'} from an admin message."""
     body = clean(text)
-    result = {'kind': 'unclear', 'phone': None, 'amount': None, 'name': client_name(body), 'reason': ''}
+    result = {'kind': 'unclear', 'phone': None, 'amount': None, 'name': client_name(body), 'reason': '', 'seller': sale_by(body)}
     # Owner 18.12.2026 (Диера): a phone on a «была предоплата … по номеру …» line is history, not the client.
     found = phones('\n'.join(line for line in body.splitlines() if not SKIP_LINE.search(line))) or phones(body)
     stripped = PHONE.sub(' ', body)
@@ -221,7 +230,7 @@ def parse_message(text):
 # ---------------------------------------------------------------- receipt photo → sum
 
 OCR_MODEL = 'alem/deepseek-ocr'  # owner 18.12.2026: a sum only on the receipt is read from the photo (free alem OCR)
-RECEIPT_SUM = re.compile(r'(\d{1,3}(?:[ .,\u00a0]\d{3})+|\d{4,})(?:[.,]\d{2})?\s*(?:so.?m|сум|sum|swm|uzs|cym|сyм|cум)(?![a-zа-я])', re.I)  # «cyM»: Click's «сум» read as Latin
+RECEIPT_SUM = re.compile(r'(?<![\d.,])(\d{1,4}(?:[ .,\u00a0]\d{3})+|\d{4,})(?:[.,]\d{2})?\s*(?:so.?m|сум|sum|swm|uzs|cym|сyм|cум)(?![a-zа-я])', re.I)  # «cyM»: Click's «сум» read as Latin
 RECEIPT_NOT_PAID = re.compile(r'komissiya|комисси|commission|jami|итого|всего|balans|баланс|остаток|qoldiq|keshbek|кешбэк|cashback'
                               r'|ye.?childi|yechildi|списано|hisobdan|ayina|лимит|limit', re.I)  # sum with commission taken from the card
 RECEIPT_MAIN = re.compile(r'summa|сумма|amount|зачислено|o.?tkazma|перевод', re.I)
@@ -243,6 +252,11 @@ def receipt_amount(text):
         found.append((bool(RECEIPT_MAIN.search(before)), value))
     main = {v for flag, v in found if flag}
     values = main or {v for _, v in found}
+    if len(values) != 1 and not main:
+        # Xazna (Гулхатиша 18.12): labels and values in separate columns. Sum + commission = total:
+        # the sum is the larger of the two that add up to a third.
+        sums = {int(re.sub(r'\D', '', m.group(1))) for m in re.finditer(r'(?<![\d.,])(\d{1,4}(?:[ ,.]\d{3})+)(?:[.,]00)?(?![\d])', clean(text))}
+        values = {a for a in sums for b in sums if b < a and a + b in sums}
     if len(values) != 1:
         return None
     amount = values.pop()
@@ -291,6 +305,9 @@ def ensure_tables(db):
         db.execute('''CREATE TABLE IF NOT EXISTS admin_prepay_sales(id INTEGER PRIMARY KEY, location INTEGER, day TEXT, phone TEXT,
             client INTEGER, amount INTEGER, state TEXT, document INTEGER, detail TEXT, at REAL)''')
         db.execute('CREATE TABLE IF NOT EXISTS admin_prepay_runs(day TEXT, stage TEXT, at REAL, PRIMARY KEY(day,stage))')
+        # Owner 18.12.2026: every payment from the prepayment groups goes to the sheet's «Админы» column,
+        # whoever the seller is: the sale documents entered (or found already entered) are kept here.
+        db.execute('CREATE TABLE IF NOT EXISTS admin_prepay_documents(document INTEGER PRIMARY KEY, location INTEGER, day TEXT, at REAL)')
         db.execute('''CREATE TABLE IF NOT EXISTS admin_prepay_hearts(group_id INTEGER, message_id INTEGER, state TEXT, at REAL,
             PRIMARY KEY(group_id,message_id))''')
 
@@ -322,8 +339,21 @@ async def near_client(alt, phone, name, day):
     return next(iter(found.values())) if len(found) == 1 else None
 
 
-async def seller(alt):
-    found = [k for k, name in (await alt.team_members()).items() if name.strip() == SELLER]
+def _norm(name):
+    return (name or '').strip().lower().replace('ё', 'е')
+
+
+async def seller(alt, name=None):
+    members = await alt.team_members()
+    if name:
+        want = _norm(name)
+        found = [k for k, n in members.items() if _norm(n) == want] or \
+                [k for k, n in members.items() if _norm(n).split()[:1] == [want] or _norm(n).startswith(want)]
+        if len(found) != 1:
+            from visit_closing import fail
+            fail(f'«продажа {name}»: в филиале ' + ('нет такого сотрудника' if not found else 'несколько таких сотрудников'))
+        return found[0]
+    found = [k for k, n in members.items() if n.strip() == SELLER]
     if len(found) != 1:
         from visit_closing import fail
         fail(f'В филиале не найден единственный сотрудник «{SELLER}».')
@@ -376,11 +406,11 @@ async def membership_sales(alt, client_id, day):
     return sorted(days)
 
 
-async def prepare_sale(alt, client_id, amount):
+async def prepare_sale(alt, client_id, amount, seller_name=None):
     """Checks before any write: seller, exact certificate denominations, the client's cards now."""
     from visit_checkout import bridge_products
     from loyalty_data import client_loyalty
-    staff = await seller(alt)
+    staff = await seller(alt, seller_name)
     coins = await bridge_products(alt, amount, staff)
     before = {c['id'] for c in (await client_loyalty(alt, client_id, certificate_statuses=['created', 'active', 'expired', 'redeemed']))['certificates']}
     return {'staff': staff, 'coins': coins, 'before': before}
@@ -558,6 +588,9 @@ async def process_day(client, db, day, tz, *, alt_factory=None, groups=None):
             earlier = sorted(when for when, total in sales.values() if when != day and total == amount)
             if same_day == amount:
                 state, detail = 'already', 'уже внесено'
+                with db:
+                    db.executemany('INSERT OR IGNORE INTO admin_prepay_documents VALUES (?,?,?,?)',
+                                   [(d, location, day.isoformat(), time.time()) for d, (when, total) in sales.items() if when == day and isinstance(d, int)])
                 already.append(label)
             elif same_day:
                 raise AltegioError(f'у клиента в этот день уже есть продажа сертификатов на {same_day:,}, а в чате {amount:,}'.replace(',', ' '))
@@ -566,13 +599,18 @@ async def process_day(client, db, day, tz, *, alt_factory=None, groups=None):
             elif members := await membership_sales(alt, client_id, day):
                 raise AltegioError(f'клиенту {members[-1]:%d.%m} продан абонемент вне визита — возможно, оплата уже в нём; проверьте, бот не вносил')
             else:
-                prepared = await prepare_sale(alt, client_id, amount)
+                who = next((r['seller'] for r in rows if r.get('seller')), None)
+                if who:
+                    label += f' (продажа {who})'
+                prepared = await prepare_sale(alt, client_id, amount, who)
                 with db:
                     db.execute("UPDATE admin_prepay_sales SET client=?,state='started',at=? WHERE id=?", (client_id, time.time(), sale_id))
                 state = 'started'
                 when = datetime.combine(day, rows[0]['at'].time())
                 result = await quick_sale(alt, client_id, amount, when, f'lalaser-admin-prepay-{location}-{rows[0]["group"]}-{rows[0]["message"]}', prepared)
                 state, document = 'done', result['document']
+                with db:
+                    db.execute('INSERT OR IGNORE INTO admin_prepay_documents VALUES (?,?,?,?)', (document, location, day.isoformat(), time.time()))
                 done.append(label)
         except Exception as exc:
             reason = str(exc) if isinstance(exc, AltegioError) else type(exc).__name__

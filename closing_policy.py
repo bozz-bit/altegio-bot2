@@ -19,6 +19,18 @@ def debt_suffix(amount):
     return f' долг {amount}' if amount is not None and amount >= COMMENT_MINIMUM else ''
 
 
+# Owner 18.12.2026: never «ост 0/7» — a finished membership is written «абонемент закончился».
+FINISHED_MEMBERSHIP = 'абонемент закончился'
+
+
+def finished_membership(comment):
+    import re
+    if not comment:
+        return comment
+    comment = re.sub(r'(?:ост\s*)?(?<!\d)0/\d+\+(\d+)', lambda m: f'{FINISHED_MEMBERSHIP}, подарок {m.group(1)}', comment)
+    return re.sub(r'(?:ост\s*)?(?<!\d)0/\d+', FINISHED_MEMBERSHIP, comment).strip()
+
+
 def meaningful_prepayment(amount):
     return amount if amount is not None and amount >= COMMENT_MINIMUM else None
 

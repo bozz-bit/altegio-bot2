@@ -611,3 +611,12 @@ class ClosingTests(unittest.IsolatedAsyncioTestCase):
         await prepare_plan(plan, self.alt)
         self.assertNotIn("auto_time", plan.steps[-1].args)
         self.assertEqual(plan.steps[-1].args["dt"].strftime("%H:%M"), "09:00")
+
+
+def test_finished_membership_comment_owner_1812():
+    from closing_policy import finished_membership
+    assert finished_membership('ост 0/7') == 'абонемент закончился'
+    assert finished_membership('ост 0/7 долг 300000') == 'абонемент закончился долг 300000'
+    assert finished_membership('ост 0/5+1') == 'абонемент закончился, подарок 1'
+    assert finished_membership('ост 3/7 долг 5000') == 'ост 3/7 долг 5000'
+    assert finished_membership('ост 10/10') == 'ост 10/10'

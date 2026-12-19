@@ -163,13 +163,16 @@ async def execute_prepared_steps(plan, alt, store, appt, prepared, *, start_numb
                     await finish(alt,appt)
                 await alt.mark_attended(appt)
             elif step.kind == "create_next":
-                comment = args["comment_template"].replace("{balance}", balance).strip()
+                from closing_policy import finished_membership
+                comment = finished_membership(args["comment_template"].replace("{balance}", balance).strip())
                 await alt.create_appointment(appt, prepared.team_member_id, prepared.service, prepared.dt, comment, "waiting")
                 if prepared.uses_waiting_list:
                     text += " (нет мастера в расписании: Лист ожидания)"
                 elif prepared.overbook:
                     text += " (свободного окна нет: записано к мастеру по расписанию поверх занятого времени)"
                 text=text.replace('{balance}',balance)
+                from closing_policy import finished_membership
+                text=finished_membership(text)
             store.event(alt.location_id, appt.id, number, step.kind, "done")
             if alt.last_result:
                 store.result(alt.location_id, appt.id, number, alt.last_result)

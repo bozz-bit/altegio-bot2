@@ -117,14 +117,28 @@ async def day_goods_sales(alt, loc, day):
     raise RuntimeError('Продажи товаров за день загружены не полностью.')
 
 
-def admin_sale(good):
-    return ((good.get('master') or {}).get('title') or '').strip() == ADMIN_SELLER
+def admin_documents(location):
+    """Owner 18.12.2026: sale documents of payments from the prepayment groups (admin_prepay.py), any seller."""
+    import sqlite3
+    try:
+        db = sqlite3.connect(os.getenv('BOT_DB_PATH') or str(Path(__file__).with_name('data') / 'bot.sqlite3'))
+        try:
+            return {d for (d,) in db.execute('SELECT document FROM admin_prepay_documents WHERE location=?', (location,))}
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return set()
 
 
-async def admin_money(alt, goods):
-    """Money paid in the day's certificate-only sales sold on «Мика» (admin prepayments)."""
+def admin_sale(good, documents=frozenset()):
+    return ((good.get('master') or {}).get('title') or '').strip() == ADMIN_SELLER or good.get('document_id') in documents
+
+
+async def admin_money(alt, goods, documents=frozenset()):
+    """Money paid in the day's certificate-only sales from the prepayment groups: sold on «Мика» or
+    entered by the bot from those groups on another employee («продажа …»)."""
     total = 0
-    for document in sorted({g['document_id'] for g in goods if admin_sale(g) and g.get('loyalty_certificate_id') and g.get('document_id')}):
+    for document in sorted({g['document_id'] for g in goods if admin_sale(g, documents) and g.get('loyalty_certificate_id') and g.get('document_id')}):
         sale = await _retry(lambda: alt._sale(document))
         state = sale['state']
         if any(i.get('good_id') is None or kind(i.get('title')) != 'cert' for i in state['items']):
@@ -147,10 +161,12 @@ async def day_unclosed(alt, loc, day):
 
 
 async def altegio_revenue(alt, loc, day):
-    """All money received in the branch that day, as Altegio's analytics shows it."""
-    data = (await _retry(lambda: alt._request('GET', f'/company/{loc}/analytics/overall/', params={
-        'date_from': day.isoformat(), 'date_to': day.isoformat()})))['data']
-    return round(float(data['income_total_stats']['current_sum']))
+    """Owner: only money that came into the cash accounts that day: visits and quick sales
+    (admin prepayments). Not analytics' income: it adds goods paid by certificates (Коканд 18.12:
+    6 580 280 against 1 455 000 in the journal)."""
+    rows = (await _retry(lambda: alt._request('GET', f'/transactions/{loc}', params={
+        'start_date': day.isoformat(), 'end_date': day.isoformat(), 'count': 1000})))['data']
+    return round(sum(float(t['amount']) for t in rows if float(t['amount']) > 0))
 
 
 async def client_rows(alt, loc, day, *, admins_written=False):
@@ -239,7 +255,8 @@ async def client_rows(alt, loc, day, *, admins_written=False):
         rows.append({'client': cid, 'name': rs[0]['client'].get('name'), 'time': (rs[0].get('datetime') or '')[11:16],
                      'staff': staff.get('id'), 'staff_name': staff.get('name'), 'new': new, 'money': round(money),
                      'prep': prep, 'ab_n': ab_n, 'ab_money': round(ab_money), 'ab_cert': ab_cert, 'rebooked': rebooked})
-    rows += await prepayment_only_rows(alt, loc, day, [g for g in goods if not (admins_written and admin_sale(g))], set(by_client))
+    documents = admin_documents(loc) if admins_written else frozenset()
+    rows += await prepayment_only_rows(alt, loc, day, [g for g in goods if not (admins_written and admin_sale(g, documents))], set(by_client))
     return rows
 
 
@@ -295,7 +312,10 @@ def entries_for(sheet_map, location, day, rows):
                 if not target:
                     by_block.setdefault(('?', r['staff']), []).append(r)
                     continue
-                targets[target['column']] = target
+                targets.setdefault(target['column'], dict(target, keys=[]))
+                for name in target.get('keys', []):
+                    if name not in targets[target['column']]['keys']:
+                        targets[target['column']]['keys'].append(name)  # one block may serve several masters
                 by_block.setdefault(target['column'], []).append(r)
             for key, rs in by_block.items():
                 if isinstance(key, tuple):
@@ -304,9 +324,34 @@ def entries_for(sheet_map, location, day, rows):
                 target = targets[key]
                 for offset, new in ((0, True), (REPEAT_OFFSET, False)):
                     entries.append({'spreadsheet': spreadsheet['id'], 'sheet': sheet['name'], 'date': day.strftime('%d.%m.%Y'),
-                                    'label': target['label'], 'label_column': target['column'],
+                                    'label': target['label'], 'label_column': target['column'], 'keys': target['keys'],
                                     'column': target['column'] + offset, 'values': block(rs, new)})
     return entries, unmapped
+
+
+def block_moves(entries, results):
+    """Blocks the script found under another header or column (owner 18.12.2026: the sheets are
+    edited by many people; the script finds the master's block by name). One item per block."""
+    moves = {}
+    for entry, result in zip(entries, results):
+        column, label = result.get('label_column'), result.get('label')
+        if result.get('ok') and column and label is not None and (column, label) != (entry['label_column'], entry['label']):
+            moves[(entry['spreadsheet'], entry['sheet'], entry['label_column'])] = (entry['label'], column, label)
+    return moves
+
+
+def remember_moves(moves, path=MAP_PATH):
+    """Store the new header and column in sheet_map.json so the next write finds them at once."""
+    if not moves:
+        return
+    sheet_map = load_map(path)
+    for book in sheet_map['spreadsheets']:
+        for sheet in book['sheets']:
+            for target in sheet['masters'].values():
+                move = moves.get((book['id'], sheet['name'], target['column']))
+                if move:
+                    target['column'], target['label'] = move[1], move[2]
+    Path(path).write_text(json.dumps(sheet_map, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
 
 
 def admin_targets(sheet_map, location):
@@ -321,7 +366,7 @@ async def admin_entries(day, sheet_map=None):
     for loc in sorted({s['location'] for book in sheet_map['spreadsheets'] for s in book['sheets']}):
         try:
             alt = Altegio(location_id=loc)
-            value = await admin_money(alt, await day_goods_sales(alt, loc, day))
+            value = await admin_money(alt, await day_goods_sales(alt, loc, day), admin_documents(loc))
         except Exception as exc:
             errors.append(f'{branch_name(loc, sheet_map)}: {str(exc)[:120]}')
             continue
@@ -431,6 +476,14 @@ async def fill_day(day, *, recheck=False):
     if entries:
         results = await send(entries)
         written = sum(1 for r in results if r.get('ok'))
+        moves = block_moves(entries, results)
+        for (_, sheet, old_column), (old_label, column, label) in moves.items():
+            where = f'столбец {old_column} → {column}' if column != old_column else f'столбец {column}'
+            lines.append(f'📝 {sheet}: заголовок блока «{old_label}» → «{label}» ({where}); записал туда и запомнил.')
+        try:
+            remember_moves(moves)
+        except Exception:
+            logging.exception('sheet_map update failed')
         for entry, result in zip(entries, results):
             if not result.get('ok'):
                 lines.append(f"⚠️ {entry['sheet']}, {entry['label']}: {result.get('error')}")

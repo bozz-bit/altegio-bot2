@@ -5,7 +5,8 @@
  * Скрипт пишет ТОЛЬКО эти 7 ячеек и только если:
  *  - секрет совпал (Свойства проекта → BOT_SECRET);
  *  - строка с этой датой в столбце A одна;
- *  - в строке 1 над блоком стоит ожидаемый мастер, а в строке 4 — «Кол-во клиентов»;
+ *  - блок мастера найден (см. locateBlock: по прежнему заголовку или по имени мастера в строке 1),
+ *    а в строке 4 над ним стоит «Кол-во клиентов»;
  *  - ни в одной из 7 ячеек нет формулы.
  * Иначе ничего не меняет и возвращает причину.
  *
@@ -52,13 +53,10 @@ function writeEntry(x, books) {
     var book = books[x.spreadsheet] || (books[x.spreadsheet] = SpreadsheetApp.openById(x.spreadsheet));
     var sheet = book.getSheetByName(x.sheet);
     if (!sheet) return { ok: false, error: 'нет листа «' + x.sheet + '»' };
-    var label = String(sheet.getRange(1, x.label_column).getDisplayValue()).trim();
-    if (label !== String(x.label).trim()) {
-      return { ok: false, error: 'над столбцом ' + x.label_column + ' стоит «' + label + '», а не «' + x.label + '»' };
-    }
-    if (String(sheet.getRange(4, x.column).getDisplayValue()).trim() !== 'Кол-во клиентов') {
-      return { ok: false, error: 'столбец ' + x.column + ' не начинает блок «Кол-во клиентов»' };
-    }
+    var offset = x.column - x.label_column;
+    var found = locateBlock(sheet, x, offset);
+    if (found.error) return { ok: false, error: found.error };
+    x.column = found.column + offset;
     var dates = sheet.getRange(1, 1, sheet.getLastRow(), 1).getDisplayValues();
     var rows = [];
     for (var i = 0; i < dates.length; i++) {
@@ -71,10 +69,57 @@ function writeEntry(x, books) {
     }
     var before = range.getValues()[0];
     range.setValues([x.values]);
-    return { ok: true, row: rows[0], before: before };
+    return { ok: true, row: rows[0], before: before, label_column: found.column, label: found.label };
   } catch (err) {
     return { ok: false, error: String(err).slice(0, 200) };
   }
+}
+
+/**
+ * Блок мастера (владелец 18.12.2026): таблицу правят многие, поэтому блок ищется так —
+ *  1) над прежним столбцом прежний заголовок;
+ *  2) среди блоков, чей заголовок в строке 1 содержит одно из имён x.keys
+ *     (регистр, ё/е и похожие латинские буквы не важны), — прежний столбец;
+ *  3) ровно один блок с прежним заголовком (вставили столбец);
+ *  4) ровно один блок с именем мастера.
+ * Блок = в строке 4 «Кол-во клиентов» и в начале, и через offset (повторные клиенты).
+ * Иначе ничего не пишет и называет причину.
+ */
+function locateBlock(sheet, x, offset) {
+  var width = sheet.getLastColumn();
+  var head = sheet.getRange(1, 1, 4, width).getDisplayValues();
+  var label = String(x.label || '').trim();
+  function isBlock(c) {  // c: 1-based
+    return c + offset <= width
+      && String(head[3][c - 1]).trim() === 'Кол-во клиентов'
+      && String(head[3][c - 1 + offset]).trim() === 'Кол-во клиентов';
+  }
+  function title(c) { return String(head[0][c - 1]).trim(); }
+  if (x.label_column <= width && isBlock(x.label_column) && title(x.label_column) === label) {
+    return { column: x.label_column, label: label };
+  }
+  var keys = (x.keys || []).map(normName).filter(function (k) { return k; });
+  var byKey = [], byLabel = [];
+  for (var c = 1; c <= width; c++) {
+    if (!title(c) || !isBlock(c)) continue;
+    var t = normName(title(c));
+    if (keys.some(function (k) { return t.indexOf(k) >= 0; })) byKey.push(c);
+    if (title(c) === label) byLabel.push(c);
+  }
+  var pick = byKey.indexOf(x.label_column) >= 0 ? x.label_column
+    : byLabel.length === 1 ? byLabel[0]
+    : byKey.length === 1 ? byKey[0] : 0;
+  if (pick) return { column: pick, label: title(pick) };
+  if (!byKey.length) {
+    return { error: 'блок «' + label + '» не найден: в заголовках строки 1 нет имени ' + (x.keys || []).join(' / ') };
+  }
+  return { error: 'имя ' + (x.keys || []).join(' / ') + ' есть в нескольких блоках: '
+    + byKey.map(function (c) { return '«' + title(c) + '»'; }).join(', ') };
+}
+
+function normName(s) {
+  var latin = { a: 'а', b: 'в', c: 'с', e: 'е', h: 'н', k: 'к', m: 'м', o: 'о', p: 'р', t: 'т', x: 'х', y: 'у', '3': 'з' };
+  return String(s || '').toLowerCase().replace(/ё/g, 'е').replace(/[abcehkmoptxy3]/g, function (ch) { return latin[ch]; });
 }
 
 function findDateRow(sheet, date) {

@@ -22,7 +22,13 @@ class ParseTest(unittest.TestCase):
         self.assertIsNone(receipt_amount("100 000 so'm и 200 000 so'm"))
         self.assertEqual(receipt_amount('Перевод выполнен 17 дек 19:22 50 000 cyM Комиссия:990 cyM click'), 50000)
         self.assertEqual(receipt_amount('paynet Otkeriwler komissiyasiz Ayina 3 000 000 sum Operatsiya atqarildi 100 000 swm 17.Jeddi'), 100000)
+        self.assertEqual(receipt_amount('Перевод на карту click Сумма списания 1169 000 сум Успешно'), 1169000)
+        self.assertEqual(receipt_amount('Summa: Komissiya: To\'lov sunmasi: GULKATISHA 18.12.2026 07:16:45 512084974 286,000.00 1,716.00 UZS 287,716.00 UZS'), 286000)
         self.assertEqual(receipt_amount("ötkazildi 50 000 UZS **Komissiya:** 250 so'm **Hisobdan yeçildi:** 50 250 so'm"), 50000)
+
+    def test_double_dot_in_sum(self):
+        facts = parse_message('Камола\n+998 91 137-61-55\nНа 25.12 в 12:30\nОплатила 1..169.000 1/3 часть за аб n5 на 3 сеанса\nОплатила 18.12')
+        self.assertEqual((facts['kind'], facts['amount']), ('payment', 1169000))
 
     def test_messages_of_17_12(self):
         cases = {
@@ -129,7 +135,7 @@ class DayTest(unittest.TestCase):
     async def members(self, alt, client, day):
         return self.memberships.get(client, [])
 
-    async def prepare(self, alt, client, amount):
+    async def prepare(self, alt, client, amount, seller_name=None):
         return {}
 
     async def sell(self, alt, client, amount, when, comment, prepared):
@@ -423,3 +429,10 @@ class SheetAdminsTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_sale_by_owner_1812():
+    from admin_prepay import parse_message
+    assert parse_message('Амина\n+998 93 005-64-44\nПред 300к\nПродажа Дилноза')['seller'] == 'Дилноза'
+    assert parse_message('Амина\n+998 93 005-64-44\nПред 300к\nПродажа администратора')['seller'] is None
+    assert parse_message('Амина\n+998 93 005-64-44\nПред 300к')['seller'] is None

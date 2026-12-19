@@ -39,6 +39,34 @@ class SheetReportTests(unittest.TestCase):
         self.assertEqual([(e['column'], e['values'][:2]) for e in entries], [(42, [0, 0]), (52, [2, 300])])
         self.assertEqual(unmapped, [])
 
+    def test_block_keys_of_all_its_masters_are_sent(self):
+        shared = {'spreadsheets': [{'id': 'book', 'sheets': [{'name': 'С3', 'location': 1313025, 'masters': {
+            '1': {'label': 'Виктория/Альбина 12.12', 'column': 42, 'keys': ['Виктория']},
+            '2': {'label': 'Виктория/Альбина 12.12', 'column': 42, 'keys': ['Альбина']}}}]}]}
+        entries, _ = entries_for(shared, 1313025, date(2026, 12, 12), [row(staff=1), row(staff=2)])
+        self.assertEqual([e['keys'] for e in entries], [['Виктория', 'Альбина']] * 2)
+
+    def test_moved_block_is_reported_once_and_remembered(self):
+        import json, tempfile
+        from pathlib import Path
+        from sheet_report import block_moves, load_map, remember_moves
+        entries = [{'spreadsheet': 'book', 'sheet': 'С3', 'label': 'Наз/Виктория', 'label_column': 42, 'column': 42 + k} for k in (0, 10)]
+        results = [{'ok': True, 'label_column': 44, 'label': 'Наз/Виктория/Альбина'}] * 2
+        moves = block_moves(entries, results)
+        self.assertEqual(moves, {('book', 'С3', 42): ('Наз/Виктория', 44, 'Наз/Виктория/Альбина')})
+        self.assertEqual(block_moves(entries, [{'ok': True, 'label_column': 42, 'label': 'Наз/Виктория'}] * 2), {})
+        self.assertEqual(block_moves(entries, [{'ok': True}] * 2), {})  # old script: nothing to learn
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'map.json'
+            path.write_text(json.dumps({'spreadsheets': [{'id': 'book', 'sheets': [{'name': 'С3', 'location': 1, 'masters': {
+                '1': {'label': 'Наз/Виктория', 'column': 42, 'keys': ['Виктория']},
+                '2': {'label': 'Наз/Виктория', 'column': 42, 'keys': ['Альбина']},
+                '3': {'label': 'Мохинур', 'column': 122, 'keys': ['Мохинур']}}}]}]}), encoding='utf-8')
+            remember_moves(moves, path)
+            masters = load_map(path)['spreadsheets'][0]['sheets'][0]['masters']
+            self.assertEqual([(m['column'], m['label']) for m in masters.values()],
+                             [(44, 'Наз/Виктория/Альбина'), (44, 'Наз/Виктория/Альбина'), (122, 'Мохинур')])
+
     def test_other_branch_writes_nothing(self):
         self.assertEqual(entries_for(MAP, 1, date(2026, 12, 12), [row()]), ([], []))
 
