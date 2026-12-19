@@ -206,6 +206,63 @@ async def scan_once(client, inbox, folder_name='МЫ', allowed=None, entity_cach
                 break
         with inbox.db:
             inbox.db.execute('UPDATE watch_scans SET checked=?,caught_up=? WHERE group_id=?', (time.time(),int(accepted and count<100),key))
+        try:
+            await recheck_edited(client, inbox, group)
+        except Exception as exc:
+            logging.warning('Edited reports recheck paused: %s', type(exc).__name__)
+
+
+EDIT_RECHECK_INTERVAL = 300
+EDIT_WATCH_UNTIL_HOUR = 9  # Owner 19.12.2026: a day's reports are watched for edits until 09:00 of the next day.
+_edit_checked = {}
+
+
+def edit_window_start(now=None):
+    import os
+    from datetime import datetime, time as dtime, timedelta
+    from zoneinfo import ZoneInfo
+    tz = ZoneInfo(os.getenv('BUSINESS_TIMEZONE', 'Asia/Tashkent'))
+    local = datetime.fromtimestamp(now if now is not None else time.time(), tz)
+    day = local.date() - timedelta(days=1) if local.hour < EDIT_WATCH_UNTIL_HOUR else local.date()
+    return datetime.combine(day, dtime(0, 0), tz).timestamp()
+
+
+async def recheck_edited(client, inbox, group, limit=60, *, force=False):
+    """Owner 19.12.2026: masters post a photo first and add the report text later by editing it
+    (Мина/Мадина Навои, Фазилат Gold). The cursor already passed such a message, so edited
+    messages of the current work day (yesterday's until 09:00) are read again: a missing report is queued; a changed text of a not yet closed case is re-read."""
+    key,owner,_,location,cursor = group
+    if cursor is None or not inbox.in_scope(owner,key,location):
+        return
+    now = time.time()
+    if not force and now - _edit_checked.get(key, 0) < EDIT_RECHECK_INTERVAL:
+        return
+    _edit_checked[key] = now
+    start = edit_window_start(now)
+    async for message in client.iter_messages(key, limit=limit):
+        if message.date.timestamp() < start:
+            break
+        if not message.edit_date or message.id > cursor:
+            continue
+        text = message.raw_text or ''
+        if not report_candidate(text):
+            continue
+        row = inbox.db.execute('SELECT id,body FROM watch_reports WHERE group_id=? AND message_id=?', (key,message.id)).fetchone()
+        with inbox.db:
+            if row is None:
+                inbox.db.execute('''INSERT OR IGNORE INTO watch_reports
+                    (group_id,message_id,owner,location,body,source_date) VALUES (?,?,?,?,?,?)''',
+                    (key,message.id,owner,location,text,message.date.isoformat()))
+                logging.info('Edited report queued: %s/%s', key, message.id)
+                continue
+            if (row[1] or '') == text:
+                continue
+            inbox.db.execute('UPDATE watch_reports SET body=? WHERE id=?', (text,row[0]))
+            if inbox.db.execute("SELECT 1 FROM sqlite_master WHERE name='auto_cases'").fetchone():
+                changed = inbox.db.execute("""UPDATE auto_cases SET next_text=?,state='queued',history='[]',question=NULL,
+                    retry_after=0,updated=? WHERE source_key=? AND state IN ('needs_answer','blocked','queued')""",
+                    (text,now,f'group:{key}:{message.id}')).rowcount
+                logging.info('Edited report re-read: %s/%s case requeued=%s', key, message.id, changed)
 
 
 def auto_owners(db, allowed):

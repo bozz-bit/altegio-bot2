@@ -86,3 +86,27 @@ class ServiceReplacementTests(unittest.IsolatedAsyncioTestCase):
 
 
 if __name__=='__main__':unittest.main()
+
+
+class GiftDiscountTests(unittest.IsolatedAsyncioTestCase):
+ async def test_catalog_price_kept_and_full_discount_verified(self):
+  db=sqlite3.connect(':memory:')
+  self.addCleanup(db.close)
+  ap=NS(id=10,client_id=20,team_member_id=30,dt='2026-12-10T12:00',services=[{'id':40,'price':605000}])
+  record={'comment':'Сохранить','attendance_service_items':[
+      dict(id=70,service_id=40,quantity=1,cost_per_unit=605000,manual_cost=605000,discount_percent=0)]}
+  sale={'state':{'items':[{'service_id':40,'cost_to_pay_total':605000}],'payment_transactions':[],'loyalty_transactions':[]}}
+  alt=NS(location_id=1,get_appointment=AsyncMock(side_effect=lambda key:copy.deepcopy(ap)),validate_actionable=AsyncMock(),
+      _raw_record=AsyncMock(return_value={'documents':[{'id':60,'type_id':7,'record_id':10,'company_id':1}]}),
+      _sale=AsyncMock(side_effect=lambda key:copy.deepcopy(sale)),
+      _request=AsyncMock(return_value={'data':dict(id=40,active=1,is_multi=False,price_min=605000,price_max=605000)}))
+  async def save(alt, changed, field):
+   row=changed[field][0]
+   self.assertEqual((row['cost_per_unit'],row['manual_cost'],row['discount_percent']),(605000,605000,100))
+   record.update(copy.deepcopy(changed))
+   ap.services[0]['price']=sale['state']['items'][0]['cost_to_pay_total']=0
+  with patch('visit_service_correction.read',new=AsyncMock(side_effect=lambda *a:copy.deepcopy(record))),patch('visit_service_correction.save_attendance',new=AsyncMock(side_effect=save)) as write:
+   for _ in range(2):
+    await replace_single_service(alt,ap,NS(db=db),expected_id=40,expected_price=605000,service_id=40,
+                                 price=0,allow_free=True,gift_zone=True,approval='Подтверждённая подарочная зона')
+   write.assert_awaited_once()

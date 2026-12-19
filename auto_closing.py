@@ -483,10 +483,12 @@ class AutoCloser:
                 addons = []
             save_learning(self.store, owner, location, parsed, case['next_text'], history,
                           names=[appt.client_name, appt.team_member_name] if appt else [])
-            from membership_intent import resolve_membership_intent
+            from membership_intent import resolve_membership_intent, apply_visit_rules
+            original_report = parsed
             parsed=await resolve_membership_intent(parsed,appt,alt)
             plan = build_plan(parsed, self.now().date(), location_id=location,
                               skip_next=bool(appt and appt.client_id == 0),self_booking=client_books_self(messages))
+            apply_visit_rules(plan, original_report, parsed, messages)
             plan.membership_session_is_clinic=clinic_visit_number(messages)
             if appt:
                 plan.appointment_id, plan.client_id = appt.id, appt.client_id

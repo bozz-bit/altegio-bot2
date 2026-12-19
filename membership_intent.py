@@ -4,7 +4,7 @@ from decimal import Decimal
 
 from closing_policy import COMMENT_MINIMUM
 from loyalty_data import client_loyalty
-from membership_purchase import certificate_valid
+from membership_purchase import certificate_valid, potentially_redeemable
 from visit_closing import integer
 
 
@@ -66,11 +66,10 @@ async def owner_membership_rule(parsed, appt, alt):
         if any(d>0 for d in debts):
             return dict(parsed,membership_topup=True,membership_purchase=False)
         return parsed
-    if loyalty['abonements'] or not parsed.get('membership_type_name') or not parsed.get('membership_total_visits'):
+    if potentially_redeemable(loyalty['abonements']) or not parsed.get('membership_type_name') or not parsed.get('membership_total_visits'):
         return parsed
-    # Owner 16.12.2026: the session has nowhere to be redeemed, so the reported membership is opened now,
-    # whatever session number the master wrote; with no money today the client's prepayment certificates pay for it
-    # (the 1/3 opening minimum is still checked against the price book before anything is written).
+    # A reported session with no membership becomes session one. The checkout
+    # verifies the client's loyalty and funds again before applying any exception.
     opened=dict(parsed,membership_purchase=True,membership_session=1)
     if not parsed.get('payments') and not parsed.get('certificate_used'):
         prepaid=sum(integer(c.get('balance')) for c in loyalty['certificates'] if certificate_valid(c))
@@ -78,3 +77,22 @@ async def owner_membership_rule(parsed, appt, alt):
             return parsed
         opened['certificate_used']=prepaid
     return opened
+
+
+def apply_visit_rules(plan, original, resolved, messages):
+    """Only a session converted by live loyalty lookup can bypass the minimum."""
+    if (plan.membership_purchase and original.get('membership_visit')
+            and not original.get('membership_purchase') and not original.get('membership_topup')
+            and resolved.get('membership_purchase') and resolved.get('membership_session') == 1
+            and resolved.get('membership_type_name') and resolved.get('membership_total_visits')):
+        plan.membership_purchase['nothing_to_redeem'] = True
+
+    advance = plan.membership_advance
+    if advance and advance.get('promo_price'):
+        # Keep this decision independent of the AI schema. Include original report
+        # and user clarifications, never bot questions containing suggested wording.
+        texts = [m['content'] for m in messages if m.get('role') == 'user']
+        texts.extend(s.get('name') or '' for s in original.get('main_services') or [])
+        repeat = r'\b(?:повтор\w*\s+(?:по\s+)?акци\w*|акци\w*\s+повтор\w*|повторн\w+\s+клиент\w*)\b'
+        if any(re.search(repeat, text, re.I) for text in texts):
+            advance.pop('promo_price')

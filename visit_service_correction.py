@@ -5,7 +5,7 @@ from visit_closing import digest,fail,integer
 from visit_goods import read,save_attendance
 
 
-async def replace_single_service(alt,appt,store,*,expected_id,expected_price,service_id,price,approval,allow_free=False):
+async def replace_single_service(alt,appt,store,*,expected_id,expected_price,service_id,price,approval,allow_free=False,gift_zone=False):
     for value in (expected_id,service_id):integer(value,positive=True)
     integer(expected_price);integer(price)
     if not isinstance(approval,str) or not 10<=len(approval)<=200 or (price==0 and allow_free is not True):
@@ -29,6 +29,13 @@ async def replace_single_service(alt,appt,store,*,expected_id,expected_price,ser
     catalog=(await alt._request('GET',f'/services/{alt.location_id}/{service_id}'))['data']
     if catalog.get('id')!=service_id or catalog.get('active')!=1 or catalog.get('is_multi'):
         fail('Не подтверждена доступность выбранной услуги.')
+    base_price = price
+    if gift_zone:
+        if price != 0 or allow_free is not True:
+            fail('Подарочная зона требует подтверждения и нулевого итога.')
+        base_price = integer(catalog.get('price_min'), positive=True)
+        if integer(catalog.get('price_max')) != base_price:
+            fail('Для подарочной зоны нужна однозначная цена из каталога.')
     raw=await alt._raw_record(appt.id)
     docs=[d for d in raw.get('documents',[]) if d.get('type_id')==7 and d.get('record_id')==appt.id and d.get('company_id')==alt.location_id]
     if len(docs)!=1:fail('Не найден единственный документ текущего визита.')
@@ -40,10 +47,15 @@ async def replace_single_service(alt,appt,store,*,expected_id,expected_price,ser
         fail('Не подтверждена единственная исходная позиция услуги.')
     if digest(await read(alt,fresh))!=digest(record):fail('Перед сохранением изменилась карточка визита.')
     changed=copy.deepcopy(record)
-    changed['attendance_service_items'][0].update(service_id=service_id,cost_per_unit=price,manual_cost=price,discount_percent=0)
+    changed['attendance_service_items'][0].update(service_id=service_id,cost_per_unit=base_price,manual_cost=base_price,discount_percent=100 if gift_zone else 0)
     with db:db.execute("INSERT INTO visit_price_changes VALUES(?,?,?,'started',?,NULL)",(alt.location_id,appt.id,price,digest(record)))
     await save_attendance(alt,changed,'attendance_service_items')
     verified=await read(alt,fresh);after=await alt.get_appointment(appt.id)
+    if gift_zone:
+        rows = verified['attendance_service_items']
+        if (len(rows) != 1 or integer(rows[0].get('cost_per_unit')) != base_price
+                or integer(rows[0].get('discount_percent')) != 100):
+            fail('Не подтверждены цена и скидка подарочной зоны. Не повторять до сверки.')
     def stable(value):
         value=copy.deepcopy(value)
         for row in value['attendance_service_items']:

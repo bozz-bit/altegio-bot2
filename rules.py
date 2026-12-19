@@ -418,7 +418,7 @@ def service_purchase_plan(plan,r,today):
     service_payments=[p.model_dump() for p in r.payments]
     normal.membership_advance={'amount':r.pledge,'service_payment':paid,'deposit':0,'service_payments':service_payments,
                                'payments':service_payments+membership,'purchase':purchase}
-    if r.promo:
+    if r.promo and r.pledge >= PROMO_MIN_PLEDGE:
         from visit_addons import ADDONS
         core=[x for x in r.main_services if not any(p.search(x.name or '') for p in ADDONS.values())]
         if len(core)!=1 or not core[0].price:

@@ -138,7 +138,7 @@ class ScanTests(unittest.IsolatedAsyncioTestCase):
             yield message(12,'Служебное сообщение')
         self.client.iter_messages=MagicMock(side_effect=stream)
         await scan_once(self.client,self.inbox,allowed={1})
-        self.client.iter_messages.assert_called_once_with(-10,min_id=10,reverse=True,limit=100)
+        self.client.iter_messages.assert_any_call(-10,min_id=10,reverse=True,limit=100)
         self.assertEqual(len(self.inbox.queued(1)),1)
         self.assertEqual(self.inbox.groups()[0][-1],12)
         self.client.send_message.assert_not_awaited()
@@ -162,3 +162,33 @@ class ScanTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(TelegramFolderError):await scan_once(self.client,self.inbox)
         self.assertEqual(self.inbox.groups(),[])
         self.client.get_messages.assert_not_awaited()
+
+
+class EditedReportTests(unittest.TestCase):
+    def test_edited_photo_caption_is_queued_owner_1912(self):
+        import asyncio, sqlite3, time
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+        from report_watch import ReportInbox, recheck_edited
+        db = sqlite3.connect(':memory:'); inbox = ReportInbox(db)
+        inbox.in_scope = lambda *a: True
+        now = datetime.now(timezone.utc)
+        text = 'Визит по абонементу\nМина, 14:30\n965.000 - оплата наличными\nследующая запись: 21 января, 16:00'
+        msgs = [SimpleNamespace(id=7, date=now, edit_date=now, raw_text=text),
+                SimpleNamespace(id=6, date=now, edit_date=None, raw_text=text)]
+        class Client:
+            async def iter_messages(self, key, limit):
+                for m in msgs: yield m
+        client = Client(); client.iter_messages = Client.iter_messages.__get__(client)
+        asyncio.run(recheck_edited(client, inbox, (-5, 1, 't', 9, 10), force=True))
+        self.assertEqual(db.execute('SELECT message_id FROM watch_reports').fetchall(), [(7,)])
+
+
+    def test_edit_window_until_nine_next_day(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from report_watch import edit_window_start
+        tz = ZoneInfo('Asia/Tashkent')
+        at = lambda *a: datetime(*a, tzinfo=tz).timestamp()
+        self.assertEqual(edit_window_start(at(2026,12,20,8,59)), at(2026,12,19,0,0))
+        self.assertEqual(edit_window_start(at(2026,12,20,9,0)), at(2026,12,20,0,0))

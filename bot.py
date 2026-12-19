@@ -583,10 +583,12 @@ async def handle_report(m: Message):
                 parsed = dict(parsed, questions=[*parsed.get("questions", []), str(exc)])
         if appointment:
             parsed = bind_report(parsed, appointment)
-        from membership_intent import resolve_membership_intent
+        from membership_intent import resolve_membership_intent, apply_visit_rules
+        original_report = parsed
         parsed=await resolve_membership_intent(parsed,appointment,Altegio(location_id=location_id))
         plan = build_plan(parsed, today, location_id=location_id,
                           skip_next=bool(appointment and appointment.client_id == 0),self_booking=client_books_self(messages))
+        apply_visit_rules(plan, original_report, parsed, messages)
         from bonus_balances import clinic_visit_number
         plan.membership_session_is_clinic=clinic_visit_number(messages)
         if appointment:

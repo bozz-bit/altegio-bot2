@@ -19,7 +19,7 @@ script refuses cells that hold formulas. Rules (owner, 14–15.12.2026):
   money is no longer added to a master's new-client revenue.
 - revenue check (owner 18.12.2026): the next morning, once the branch's visits are closed, the
   sheet's «Выручка со всех клиентов» for the day is compared with the day's income in Altegio
-  (analytics «overall», all money received); the owner gets the list of branches that differ.
+  (positive transactions by cash date); the owner gets the list of branches that differ.
 """
 import asyncio
 import json
@@ -120,14 +120,23 @@ async def day_goods_sales(alt, loc, day):
 def admin_documents(location):
     """Owner 18.12.2026: sale documents of payments from the prepayment groups (admin_prepay.py), any seller."""
     import sqlite3
-    try:
-        db = sqlite3.connect(os.getenv('BOT_DB_PATH') or str(Path(__file__).with_name('data') / 'bot.sqlite3'))
-        try:
-            return {d for (d,) in db.execute('SELECT document FROM admin_prepay_documents WHERE location=?', (location,))}
-        finally:
-            db.close()
-    except sqlite3.Error:
+    path = Path(os.getenv('BOT_DB_PATH') or Path(__file__).with_name('data') / 'bot.sqlite3')
+    if not path.exists():
         return set()
+    db = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)
+    try:
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        docs = set()
+        if 'admin_prepay_documents' in tables:
+            docs.update(r[0] for r in db.execute(
+                'SELECT document FROM admin_prepay_documents WHERE location=?', (location,)))
+        if 'admin_prepay_sales' in tables:
+            docs.update(r[0] for r in db.execute(
+                "SELECT document FROM admin_prepay_sales WHERE location=? AND state='done' "
+                "AND document IS NOT NULL", (location,)))
+        return docs
+    finally:
+        db.close()
 
 
 def admin_sale(good, documents=frozenset()):
@@ -160,16 +169,115 @@ async def day_unclosed(alt, loc, day):
     return count_unclosed(records)
 
 
+async def cash_receipts(alt, loc, day):
+    """One line per actual cash transaction, by posting date, never by goods date."""
+    seen = {}
+    for page in range(1, 101):
+        payload = await _retry(lambda: alt._request('GET', f'/transactions/{loc}', params={
+            'start_date': day.isoformat(), 'end_date': day.isoformat(), 'count': 1000, 'page': page}))
+        rows = payload['data']
+        before = len(seen)
+        for row in rows:
+            key = row['id']
+            if not key or (key in seen and seen[key] != row):
+                raise ValueError('Неоднозначная кассовая операция')
+            seen[key] = row
+        total = (payload.get('meta') or {}).get('total_count')
+        if (total is not None and len(seen) >= int(total)) or (total is None and len(rows) < 1000):
+            return [t for t in seen.values() if float(t['amount']) > 0]
+        if len(seen) == before:
+            break
+    raise ValueError('Не удалось получить все страницы кассовых операций')
+
+
 async def altegio_revenue(alt, loc, day):
-    """Owner: only money that came into the cash accounts that day: visits and quick sales
-    (admin prepayments). Not analytics' income: it adds goods paid by certificates (Коканд 18.12:
-    6 580 280 against 1 455 000 in the journal)."""
-    rows = (await _retry(lambda: alt._request('GET', f'/transactions/{loc}', params={
-        'start_date': day.isoformat(), 'end_date': day.isoformat(), 'count': 1000})))['data']
-    return round(sum(float(t['amount']) for t in rows if float(t['amount']) > 0))
+    return round(sum(float(t['amount']) for t in await cash_receipts(alt, loc, day)))
 
 
-async def client_rows(alt, loc, day, *, admins_written=False):
+def unique_payments(payments, seen):
+    """Altegio may return the same visit-level payments for multiple records."""
+    result = []
+    for payment in payments:
+        key = payment.get('id')
+        if key is not None:
+            if key in seen:
+                if seen[key] != payment['amount']:
+                    raise ValueError('Разные суммы одной операции')
+                continue
+            seen[key] = payment['amount']
+        result.append(payment)
+    return result
+
+
+async def allocate_cash(alt, loc, day, rows, goods, receipts, documents):
+    """Rebuild revenue from the cash journal, preserving non-revenue visit metrics."""
+    visits = {row['client']: row for row in rows}
+    for row in rows:
+        row['money'] = 0
+    by_doc = {}
+    for good in goods:
+        by_doc.setdefault(good.get('document_id'), []).append(good)
+    admin = 0
+    for t in receipts:
+        doc = t.get('document_id')
+        cid = (t.get('client') or {}).get('id')
+        amount = float(t['amount'])
+        if not cid or not doc:
+            raise ValueError('Поступление без клиента или документа. Нужна сверка кассы.')
+        if t.get('visit_id') or t.get('record_id'):
+            if cid not in visits:
+                raise ValueError('Оплата визита без подтверждённого посещения за этот день')
+            visits[cid]['money'] += amount
+            continue
+        # The certificate can have been issued the following day. Check the
+        # document registered by the bot before relying on a warehouse date.
+        if doc in documents:
+            admin += amount
+            continue
+        if doc not in by_doc:
+            for shift in (-1, 1):
+                for g in await day_goods_sales(alt, loc, day + timedelta(days=shift)):
+                    if g.get('document_id') == doc:
+                        by_doc.setdefault(doc, []).append(g)
+                if doc in by_doc:
+                    break
+        items = by_doc.get(doc, [])
+        if not items or any((g.get('client') or {}).get('id') != cid for g in items):
+            raise ValueError('Не подтверждена отдельная продажа по кассовой операции')
+        cert = all(g.get('loyalty_certificate_id') for g in items)
+        membership = all(g.get('loyalty_abonement_id') for g in items)
+        if cert and all(admin_sale(g) for g in items):
+            admin += amount
+        elif cid in visits:
+            visits[cid]['money'] += amount
+        else:
+            seller = items[0].get('master') or {}
+            if membership and admin_sale(items[0]):
+                admin += amount
+                continue
+            if membership and 'ожидани' in (seller.get('title') or '').lower():
+                raise ValueError('Продажа абонемента без мастера. Проверьте группу предоплат и документ.')
+            if cert:
+                future = (await _retry(lambda: alt._request('GET', f'/records/{loc}', params={
+                    'client_id': cid, 'start_date': (day + timedelta(days=1)).isoformat(),
+                    'end_date': (day + timedelta(days=730)).isoformat(), 'count': 50})))['data']
+                next_visit = min((r for r in future if not r.get('deleted')
+                                  and (r.get('client') or {}).get('id') == cid
+                                  and 'ожидани' not in ((r.get('staff') or {}).get('name') or '').lower()),
+                                 key=lambda r: r.get('datetime') or '', default={})
+                seller = next_visit.get('staff') or seller
+            if not seller.get('id') or not (cert or membership):
+                raise ValueError('У отдельной продажи нет подтверждённого мастера или типа')
+            rows.append(dict(client=cid, staff=seller['id'], staff_name=seller.get('name') or seller.get('title'),
+                             money=amount, new=cert, prepayment_only=True))
+    for row in rows:
+        row['money'] = round(row['money'])
+    if sum(r['money'] for r in rows) + round(admin) != round(sum(float(t['amount']) for t in receipts)):
+        raise ValueError('Сумма по мастерам и администраторам не равна кассовым поступлениям')
+    return round(admin)
+
+
+async def client_rows(alt, loc, day, *, admins_written=False, receipts=None):
     """One row per arrived client of the day: master, new/repeat and the money facts."""
     from loyalty_data import client_loyalty
     goods = await day_goods_sales(alt, loc, day)
@@ -192,12 +300,17 @@ async def client_rows(alt, loc, day, *, admins_written=False):
         ab_cert = False
         certmap = balmap = None
         pending, seen_items = sorted(docs), set()
+        seen_payments, sale_states = {}, set()
         while pending:
             document = pending.pop(0)
             sale = await _retry(lambda: alt._sale(document))
             state = sale['state']
-            seen_items.update(i['id'] for i in state['items'])
-            pays = state['payment_transactions']
+            item_ids = frozenset(i['id'] for i in state['items'])
+            pays = unique_payments(state['payment_transactions'], seen_payments)
+            if item_ids and item_ids in sale_states and not pays:
+                continue
+            sale_states.add(item_ids)
+            seen_items.update(item_ids)
             money += sum(p['amount'] for p in pays)
             own = [i for i in state['items'] if i.get('good_id') is not None and kind(i.get('title')) == 'cert']
             if own and certmap is None:
@@ -255,6 +368,9 @@ async def client_rows(alt, loc, day, *, admins_written=False):
         rows.append({'client': cid, 'name': rs[0]['client'].get('name'), 'time': (rs[0].get('datetime') or '')[11:16],
                      'staff': staff.get('id'), 'staff_name': staff.get('name'), 'new': new, 'money': round(money),
                      'prep': prep, 'ab_n': ab_n, 'ab_money': round(ab_money), 'ab_cert': ab_cert, 'rebooked': rebooked})
+    if receipts is not None:
+        alt.sheet_admin = await allocate_cash(alt, loc, day, rows, goods, receipts, admin_documents(loc))
+        return rows
     documents = admin_documents(loc) if admins_written else frozenset()
     rows += await prepayment_only_rows(alt, loc, day, [g for g in goods if not (admins_written and admin_sale(g, documents))], set(by_client))
     return rows
@@ -358,44 +474,36 @@ def admin_targets(sheet_map, location):
     return [(book['id'], sheet['name']) for book in sheet_map['spreadsheets'] for sheet in book['sheets'] if sheet['location'] == location]
 
 
-async def admin_entries(day, sheet_map=None):
-    """One «Админы» cell per branch sheet; errors per branch."""
-    from altegio import Altegio
-    sheet_map = sheet_map or load_map()
-    entries, errors = [], []
-    for loc in sorted({s['location'] for book in sheet_map['spreadsheets'] for s in book['sheets']}):
-        try:
-            alt = Altegio(location_id=loc)
-            value = await admin_money(alt, await day_goods_sales(alt, loc, day), admin_documents(loc))
-        except Exception as exc:
-            errors.append(f'{branch_name(loc, sheet_map)}: {str(exc)[:120]}')
-            continue
-        for spreadsheet, sheet in admin_targets(sheet_map, loc):
-            entries.append({'kind': 'admins', 'spreadsheet': spreadsheet, 'sheet': sheet, 'date': day.strftime('%d.%m.%Y'),
-                            'value': value, 'location': loc})
-    return entries, errors
+async def branch_entries(alt, loc, day, sheet_map):
+    receipts = await cash_receipts(alt, loc, day)
+    rows = await client_rows(alt, loc, day, receipts=receipts)
+    entries, missing = entries_for(sheet_map, loc, day, rows)
+    if missing:
+        raise ValueError('Нет привязки мастера: ' + ', '.join(missing))
+    targets = admin_targets(sheet_map, loc)
+    if len(targets) != 1:
+        raise ValueError('Нет единственного листа филиала')
+    book, sheet = targets[0]
+    if sum(e['values'][1] for e in entries) + alt.sheet_admin != round(sum(float(t['amount']) for t in receipts)):
+        raise ValueError('Сумма к записи не совпадает с кассой')
+    return [dict(kind='admins', spreadsheet=book, sheet=sheet, date=day.strftime('%d.%m.%Y'),
+                 value=alt.sheet_admin, location=loc), *entries]
 
 
-async def collect(day, sheet_map=None, admins_written=frozenset()):
+async def collect(day, sheet_map=None):
     from altegio import Altegio
     sheet_map = sheet_map or load_map()
-    locations = sorted({s['location'] for book in sheet_map['spreadsheets'] for s in book['sheets']})
-    entries, unmapped, errors = [], [], []
-    unclosed = {}
+    locations = sorted({t['location'] for b in sheet_map['spreadsheets'] for t in b['sheets']})
+    entries, errors, unclosed = [], [], {}
     for loc in locations:
         try:
             alt = Altegio(location_id=loc)
-            rows = await client_rows(alt, loc, day, admins_written=loc in admins_written)
+            entries.extend(await branch_entries(alt, loc, day, sheet_map))
+            if alt.sheet_unclosed:
+                unclosed[loc] = alt.sheet_unclosed
         except Exception as exc:
             errors.append(f'{branch_name(loc, sheet_map)}: {str(exc)[:120]}')
-            continue
-        if getattr(alt, 'sheet_unclosed', 0):
-            unclosed[loc] = alt.sheet_unclosed
-        found, missing = entries_for(sheet_map, loc, day, rows)
-        entries += found
-        unmapped += missing
-    collect.unclosed = unclosed
-    return entries, unmapped, errors
+    return entries, errors, unclosed
 
 
 async def send(entries):
@@ -420,6 +528,8 @@ async def send(entries):
                 raise RuntimeError(f'Скрипт таблицы ответил не JSON (HTTP {response.status_code}). Проверьте публикацию веб-приложения.')
             if not data.get('ok'):
                 raise RuntimeError(f"Скрипт таблицы отказал: {data.get('error')}")
+            if len(data['results']) != len(idx) or not all(isinstance(r, dict) for r in data['results']):
+                raise RuntimeError('Неполный ответ скрипта таблиц. Сначала проверьте результат записи.')
             for i, result in zip(idx, data['results']):
                 results[i] = result
     return results
@@ -449,30 +559,24 @@ async def fill_day(day, *, recheck=False):
     On a recheck only blocks whose numbers changed in Altegio are reported."""
     lines = [f"{'Сверка' if recheck else 'Таблицы контролера'} за {day:%d.%m.%Y}:"]
     changed = 0
-    admins, admin_errors = await admin_entries(day)
-    written_admins = set()
+    batch, errors, unclosed = await collect(day)
+    admins = [e for e in batch if e.get('kind') == 'admins']
+    entries = [e for e in batch if e.get('kind') != 'admins']
+    accepted = set()
     if admins:
-        results = await send(admins)
-        refused = {}
-        for entry, result in zip(admins, results):
-            if result.get('ok'):
-                written_admins.add(entry['location'])
-                before = _number((result.get('before') or [''])[0]) or 0
-                if entry['value'] and before != entry['value'] and (recheck or before):
-                    changed += 1
-                    lines.append(f"✏️ {entry['sheet']}, Админы: было {before}, стало {entry['value']}")
-            else:
-                refused.setdefault(result.get('error'), []).append(entry['sheet'])
-        for error, sheets in refused.items():
-            if len(sheets) == len(admins):
-                lines.append(f'⚠️ Графа «Админы» не записана ({error}): обновите скрипт таблиц sheets/Code.gs. '
-                             'Пока деньги админов остаются в выручке мастеров.')
-            else:
-                lines.append(f"⚠️ «Админы» не записаны ({error}): {', '.join(sheets)}")
-    for item in admin_errors:
-        lines.append(f'⚠️ «Админы»: Altegio не ответил по филиалу {item}')
-    entries, unmapped, errors = await collect(day, admins_written=frozenset(written_admins))
-    unclosed = getattr(collect, 'unclosed', {})
+        for entry, result in zip(admins, await send(admins)):
+            if not result or not result.get('ok'):
+                errors.append(f"{entry['sheet']}: графа Админы недоступна, блоки мастеров пропущены")
+                continue
+            before = _number((result.get('before') or [''])[0]) or 0
+            if before and not entry['value']:
+                errors.append(f"{entry['sheet']}: в графе Админы {before}, по кассе 0, нужна проверка")
+                continue
+            accepted.add((entry['spreadsheet'], entry['sheet']))
+            if entry['value'] != before:
+                changed += 1
+                lines.append(f"✏️ {entry['sheet']}, Админы: было {before}, стало {entry['value']}")
+        entries = [e for e in entries if (e['spreadsheet'], e['sheet']) in accepted]
     if entries:
         results = await send(entries)
         written = sum(1 for r in results if r.get('ok'))
@@ -489,20 +593,34 @@ async def fill_day(day, *, recheck=False):
                 lines.append(f"⚠️ {entry['sheet']}, {entry['label']}: {result.get('error')}")
                 continue
             before = [_number(v) for v in result.get('before', [])]
-            if any(before) and before != entry['values']:
+            if before != entry['values'] and (recheck or any(before)):
                 changed += 1
                 part = 'новые' if (entry['column'] - entry['label_column']) == 0 else 'повторные'
                 lines.append(f"✏️ {entry['sheet']}, {entry['label']} ({part}): было {before}, стало {entry['values']}")
         if not recheck:
             lines.append(f'записано блоков: {written} из {len(entries)}.')
-        elif not changed and written == len(entries):
-            return None  # nothing changed in Altegio for this day
+
     elif not recheck:
         lines.append('нечего записывать.')
-    for item in unmapped:
-        lines.append(f'⚠️ Мастер без столбца в таблице, не записан: {item}')
+    # Compare the actual formula with the complete cash total, including
+    # stale blocks that may no longer appear among today's working masters.
+    checks = [dict(kind='read_revenue', spreadsheet=e['spreadsheet'], sheet=e['sheet'],
+                   date=e['date']) for e in admins if (e['spreadsheet'], e['sheet']) in accepted]
     for item in errors:
-        lines.append(f'⚠️ Altegio не ответил по филиалу {item}')
+        lines.append(f'⚠️ Филиал пропущен: {item}')
+    if checks:
+        for query, result in zip(checks, await send(checks)):
+            key = query['spreadsheet'], query['sheet']
+            expected = sum(e['value'] if e.get('kind') == 'admins' else e['values'][1]
+                           for e in batch if (e['spreadsheet'], e['sheet']) == key)
+            amount = _number(result.get('value')) if result.get('ok') else None
+            if amount is None or result.get('value') in (None, ''):
+                lines.append(f"⚠️ {query['sheet']}: итог после записи не прочитан")
+            elif amount != expected:
+                lines.append(f"⚠️ {query['sheet']}: в таблице {money(amount)}, в кассе {money(expected)}. "
+                             "Проверьте старые блоки мастеров и формулу итога.")
+    if recheck and len(lines) == 1 and not unclosed:
+        return None
     for loc, count in unclosed.items():
         lines.append(f'⚠️ {branch_name(loc)}: незакрытых визитов {count} — после закрытия цифры обновятся при следующей сверке.')
     return '\n'.join(lines)
